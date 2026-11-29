@@ -1,0 +1,120 @@
+import xml.etree.ElementTree as ET
+
+import pytest
+
+from siicl import cli, paths, roadmap
+
+SVG = "{http://www.w3.org/2000/svg}"
+
+DOC = """# Roadmap
+
+Text before the milestones.
+
+## Parity
+
+| Stage | Not a milestone | Status |
+|---|---|---|
+| 1. Ignored | x | Unknown |
+
+## Milestone 0: groundwork
+
+### Stages
+
+| Stage | Work | Done when | Status |
+|---|---|---|---|
+| 1. Readers | Read a \\| b | Tests | Done |
+| 2. The `scan` command | [Scan](scan.md) | Tests | In progress |
+
+## Milestone 1: the first frame
+
+### What "done" means
+
+| Stage | Not the stage table |
+|---|---|
+| 9. x | y |
+
+### Stages
+
+| Stage | Work | Status |
+|:---|---|---:|
+| 1. Loader <&> | Place the modules | Planned |
+
+### Risks
+
+- None.
+"""
+
+
+def test_parse_reads_milestones_and_stages():
+    ms = roadmap.parse(DOC)
+    assert [(m.number, m.name) for m in ms] == [(0, "Groundwork"), (1, "The first frame")]
+    assert ms[0].stages == (
+        roadmap.Stage(1, "Readers", roadmap.DONE),
+        roadmap.Stage(2, "The scan command", roadmap.IN_PROGRESS),
+    )
+    assert ms[1].stages == (roadmap.Stage(1, "Loader <&>", roadmap.PLANNED),)
+    assert roadmap.summary(ms) == "1 of 3 stages done. In progress: milestone 0, stage 2 (The scan command)."
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        ("| Planned |", "| Started |", "unknown status 'Started'"),
+        ("| 1. Loader", "| 2. Loader", "stage 2 of milestone 1 follows stage 0"),
+        ("Milestone 1: the first", "Milestone 2: the first", "milestone 2 follows milestone 0"),
+        ("| Stage | Work | Status |", "| Stage | Work | State |", "its last is 'Status'"),
+        ("| 1. Loader <&>", "| Loader <&>", "not of the form 'N. name'"),
+        ("| Place the modules |", "| Place | the modules |", "4 cells in a table of 3 columns"),
+        (
+            "### Stages\n\n| Stage | Work | Status |",
+            "### Plan\n\n| Stage | Work | Status |",
+            "milestone 1 has no stage",
+        ),
+    ],
+)
+def test_parse_refuses_a_table_it_cannot_read(old, new, message):
+    assert old in DOC
+    with pytest.raises(roadmap.RoadmapError, match=message):
+        roadmap.parse(DOC.replace(old, new))
+
+
+def test_svg_draws_one_block_for_each_stage():
+    root = ET.fromstring(roadmap.render_svg(roadmap.parse(DOC)))
+    marks = [r for r in root.iter(SVG + "rect") if "mark" in r.get("class", "").split()]
+    assert [m.get("class") for m in marks] == ["mark done", "mark progress", "mark planned"]
+    titles = [g.find(SVG + "title").text for g in root.iter(SVG + "g")]
+    assert titles == [
+        "Milestone 0, stage 1: Readers. Done.",
+        "Milestone 0, stage 2: The scan command. In progress.",
+        "Milestone 1, stage 1: Loader <&>. Planned.",
+    ]
+    texts = [t.text for t in root.iter(SVG + "text")]
+    assert "In progress: 2. The scan command" in texts
+    assert ["1 of 2", "0 of 1"] == [t for t in texts if t and t.endswith(("of 2", "of 1"))]
+    assert root.find(SVG + "desc").text.endswith(
+        "Milestone 0, Groundwork: 1 of 2 stages done, 1 in progress. Milestone 1, The first frame: 0 of 1 stages done."
+    )
+
+
+def test_cli_writes_and_checks_the_drawing(tmp_path, capsys):
+    doc, out = tmp_path / "roadmap.md", tmp_path / "roadmap.svg"
+    doc.write_text(DOC)
+    args = ["roadmap", "--doc", str(doc), "--out", str(out)]
+    assert cli.main([*args, "--check"]) == 1
+    assert cli.main(args) == 0
+    assert cli.main([*args, "--check"]) == 0
+    doc.write_text(DOC.replace("| Planned |", "| Done |"))
+    capsys.readouterr()
+    assert cli.main([*args, "--check"]) == 1
+    assert "does not match" in capsys.readouterr().err
+    doc.write_text(DOC.replace("| Planned |", "| Started |"))
+    assert cli.main(args) == 1
+    assert "unknown status" in capsys.readouterr().err
+
+
+def test_docs_roadmap_svg_matches_the_stage_tables():
+    docs = paths.project_root() / "docs"
+    drawn = roadmap.render_svg(roadmap.parse((docs / "roadmap.md").read_text()))
+    assert drawn == (docs / "roadmap.svg").read_text(), (
+        "docs/roadmap.svg does not match the stage tables in docs/roadmap.md. Run: uv run siicl roadmap"
+    )

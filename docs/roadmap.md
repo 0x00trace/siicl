@@ -2,6 +2,8 @@
 
 siicl's goal is to run the sample, a dump of a Switch 2 game from its owner's console, on Linux with 1:1 parity with the console: the same images, the same frame rate and frame pacing, the same sound and the same response to input, from the start of the game to its end. This roadmap divides the work into seven milestones, from the research tools that came first to that parity. Each milestone is a list of stages. Each stage is a stack of pull requests, and it ends at a point that both the tests and the sample can check.
 
+![The stages of each milestone, by status. The stage tables below give the same information.](roadmap.svg)
+
 ## Parity with the console
 
 Parity is measured against the console, not judged by eye. siicl reaches it on a route through the game when every measure below is within its limit. The limit for each measure is the difference between two recordings of the same route on the console: a difference that the console shows between two of its own runs can't be told apart from a difference that siicl makes.
@@ -44,7 +46,7 @@ The reference host is the machine the measurements in these documents are made o
 - The stage tables are the record of the work. The last column of each gives the stage's status: `Done`, `In progress` or `Planned`.
 - A pull request that starts or finishes a stage changes the stage's status in the same pull request. When the boot of the sample gets further, the pull request also updates the progress paragraph of the current milestone.
 - When work shows that a stage is missing, is too large, or belongs to another milestone, a pull request of its own changes the tables, with a `docs(roadmap)` commit.
-- Each stage table has the same form: a `## Milestone N: name` heading, a `### Stages` table under it, stage names of the form `N. name` in the first column, and the status in the last.
+- `uv run siicl roadmap` draws [roadmap.svg](roadmap.svg) from the stage tables. `tests/test_roadmap.py` fails when the drawing doesn't match the tables, and when a table doesn't have the form the drawing reads: a `## Milestone N: name` heading, a `### Stages` table under it, stage names of the form `N. name` in the first column, and the status in the last.
 
 ## Milestone 0: groundwork
 

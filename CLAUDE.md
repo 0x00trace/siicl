@@ -15,6 +15,7 @@ Never commit game files or anything taken from them. This covers dumps, extracte
 ## Rule: keep the roadmap current
 
 - A pull request that starts or finishes a stage of `docs/roadmap.md` changes the stage's status there in the same pull request: `Done`, `In progress` or `Planned`. When the boot of the sample gets further, it also updates the progress paragraph of the current milestone.
+- After a change to a stage table, run `uv run siicl roadmap` to redraw `docs/roadmap.svg`. `tests/test_roadmap.py` fails when the drawing doesn't match the tables.
 - When work shows that a stage is missing, is too large or belongs to another milestone, change the tables in a pull request of its own.
 
 ## Commands
@@ -26,6 +27,7 @@ Never commit game files or anything taken from them. This covers dumps, extracte
 - Boot a dump until it stops, and write `boot.log`: `uv run siicl boot <file.nup>`. It runs on dynarmic when the library below is built, and on Unicorn otherwise; `--cpu unicorn` or `--cpu dynarmic` chooses
 - Read the game data archive: `uv run siicl vzip stats|list|paths|extract|verify|grep|shaders|disasm|buffers|check-decoder <file.nup>`
 - Check the SPIR-V translation of compute programs on the GPU: `uv run siicl vzip check-gpu <file.nup>`
+- Redraw the roadmap chart from the stage tables: `uv run siicl roadmap`. `--check` only reports whether `docs/roadmap.svg` matches them
 - Build the dynarmic backend's C library: `git submodule update --init native/dynarmic`, then `cmake -S native -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release` and `cmake --build build/native`
 
 ## Environment
