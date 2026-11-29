@@ -24,6 +24,7 @@ from siicl import (
     nup,
     nvshader,
     paths,
+    roadmap,
     romfs,
     sass,
     vipr,
@@ -615,6 +616,26 @@ def cmd_vzip_grep(args: argparse.Namespace) -> int:
     return 1 if res.failures else 0
 
 
+def cmd_roadmap(args: argparse.Namespace) -> int:
+    root = paths.project_root()
+    if root is None and not (args.doc and args.out):
+        print("siicl: run this in a siicl checkout, or give --doc and --out", file=sys.stderr)
+        return 1
+    doc = Path(args.doc) if args.doc else root / "docs" / "roadmap.md"
+    out = Path(args.out) if args.out else root / "docs" / "roadmap.svg"
+    milestones = roadmap.parse(doc.read_text())
+    svg = roadmap.render_svg(milestones)
+    if args.check:
+        if out.is_file() and out.read_text() == svg:
+            print(f"{out} matches {doc}")
+            return 0
+        print(f"{out} does not match {doc}. Run: uv run siicl roadmap", file=sys.stderr)
+        return 1
+    out.write_text(svg)
+    print(f"Wrote {out}: {roadmap.summary(milestones)}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="siicl", description="Research tools toward a Switch 2 compatibility layer.")
     sub = p.add_subparsers(dest="command", required=True)
@@ -725,6 +746,12 @@ def build_parser() -> argparse.ArgumentParser:
     v_grep.add_argument("--hex", action="store_true", help="the pattern is hex, such as 424e5348")
     v_grep.add_argument("--jobs", type=int, default=8, help="worker processes (default 8)")
     v_grep.set_defaults(func=cmd_vzip_grep)
+
+    rm = sub.add_parser("roadmap", help="draw docs/roadmap.svg from the stage tables in docs/roadmap.md")
+    rm.add_argument("--check", action="store_true", help="only report whether the drawing matches the tables")
+    rm.add_argument("--doc", help="the roadmap document (default docs/roadmap.md in this checkout)")
+    rm.add_argument("--out", help="the drawing to write (default docs/roadmap.svg in this checkout)")
+    rm.set_defaults(func=cmd_roadmap)
     return p
 
 
@@ -744,6 +771,7 @@ def main(argv: list[str] | None = None) -> int:
         addrspace.AddressSpaceError,
         kernel.ProcessError,
         cpu.CpuError,
+        roadmap.RoadmapError,
         KeyError,
     ) as e:
         print(f"siicl: {e}", file=sys.stderr)
