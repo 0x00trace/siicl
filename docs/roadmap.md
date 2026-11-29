@@ -1,6 +1,66 @@
 # Roadmap
 
-## Milestone 1: the game boots and presents its first frame
+siicl's goal is to run the sample, a dump of a Switch 2 game from its owner's console, on Linux with 1:1 parity with the console: the same images, the same frame rate and frame pacing, the same sound and the same response to input, from the start of the game to its end. This roadmap divides the work into seven milestones, from the research tools that came first to that parity. Each milestone is a list of stages. Each stage is a stack of pull requests, and it ends at a point that both the tests and the sample can check.
+
+## Parity with the console
+
+Parity is measured against the console, not judged by eye. siicl reaches it on a route through the game when every measure below is within its limit. The limit for each measure is the difference between two recordings of the same route on the console: a difference that the console shows between two of its own runs can't be told apart from a difference that siicl makes.
+
+| Measure | How it is measured | Parity |
+|---|---|---|
+| Images | Frames that siicl saves, and frames captured from the console's video output at the same resolution, compared where both show the same scene | The differences are within the limit |
+| Frame rate and frame pacing | How long each frame stays on the display, from siicl's present times and from the capture | The same rate, and each frame held for the same number of display refreshes |
+| Sound | The mixed audio output, recorded from both | The differences are within the limit |
+| Response to input | The time from a button press to the first frame that shows its effect, measured end to end with the same display | No longer than on the console |
+| Game logic | One input script played on both, from the same save data | The game reaches the same states |
+| The whole game | A person plays the game from its start to its end | Every part of the game works, and a session of several hours runs without a crash |
+
+The reference recordings come from the console itself: video and audio through a capture device, and later the input of a device that plays an input script on the console as a controller. They are game content, so they stay outside the repository, like the dumps.
+
+Out of scope for the whole roadmap:
+
+- Games other than the sample. Much of the work applies to other games too, but they aren't tested until the sample is complete.
+- Changes that make the game look or run better than on the console, such as a higher resolution or a higher frame rate. They can follow parity, as options that are off by default.
+- Online play, local wireless play between consoles, voice and video chat, and other features that need Nintendo's servers or a second console.
+
+## Milestones
+
+The milestones are numbered in the order they are expected to finish. Work for a later milestone can start earlier when it doesn't depend on the milestones before it, as the CPU backend of milestone 4 did.
+
+| Milestone | Goal |
+|---|---|
+| [0. Groundwork](#milestone-0-groundwork) | Read the dump, and measure what the game needs from the CPU, the operating system and the GPU |
+| [1. The first frame](#milestone-1-the-first-frame) | The game boots and presents its first frame |
+| [2. The title screen](#milestone-2-the-title-screen) | The game draws its title screen with its own shaders and textures |
+| [3. In game](#milestone-3-in-game) | The game is played from an input script into its gameplay, with sound and save data |
+| [4. Real time](#milestone-4-real-time) | The game runs at the console's frame rate on the reference host, and a person can play it |
+| [5. The whole game](#milestone-5-the-whole-game) | Every part of the game works, from its start to its end |
+| [6. Parity with the console](#milestone-6-parity-with-the-console) | Measured on recorded routes, siicl matches the console |
+
+The reference host is the machine the measurements in these documents are made on: a Ryzen 9 9900X CPU and an RTX 5080 GPU.
+
+## Keeping this roadmap up to date
+
+- The stage tables are the record of the work. The last column of each gives the stage's status: `Done`, `In progress` or `Planned`.
+- A pull request that starts or finishes a stage changes the stage's status in the same pull request. When the boot of the sample gets further, the pull request also updates the progress paragraph of the current milestone.
+- When work shows that a stage is missing, is too large, or belongs to another milestone, a pull request of its own changes the tables, with a `docs(roadmap)` commit.
+- Each stage table has the same form: a `## Milestone N: name` heading, a `### Stages` table under it, stage names of the form `N. name` in the first column, and the status in the last.
+
+## Milestone 0: groundwork
+
+Before any of the game runs, tools that read the dump and measure what the game needs.
+
+### Stages
+
+| Stage | Work | Done when | Status |
+|---|---|---|---|
+| 1. Dump formats | Readers for the NUP container (`siicl info`), the NSO executables, the process descriptor (NPDM), the romfs and the VZIP archive that holds the game's data (`siicl vzip`). See [nup-format.md](nup-format.md) and [vzip-format.md](vzip-format.md). | Tests read synthetic containers and archives. `siicl info` and `siicl vzip` read the sample. | Done |
+| 2. Code scanner | `siicl scan`: the architecture features, SVCs, system registers and services that the game's code uses, and the ones its process descriptor allows. | Tests scan synthetic code for each feature. The scan report of the sample lists what milestone 1 has to implement. | Done |
+| 3. Shader decoder | A decoder for the instruction set of the Switch 2's GPU, and the format of its shader binaries and of the control section of compute programs. See [sass-decoder.md](sass-decoder.md) and [shader-format.md](shader-format.md). | `siicl vzip check-decoder` decodes every shader program in the sample and matches `nvdisasm` on every instruction. | Done |
+| 4. Reference interpreter | Run compute programs on the CPU with exact results, as the reference that translations are checked against. See [interpreter.md](interpreter.md). | Tests run synthetic compute programs. | Done |
+| 5. Compute translation | Translate compute programs to SPIR-V, run them on a Vulkan GPU, and compare the results with the interpreter. See [translation.md](translation.md) and [gpu-check.md](gpu-check.md). | `siicl vzip check-gpu` runs on the sample: the programs that both the translator and the interpreter cover match on every seed. The others stop at instructions that milestone 2 adds. | Done |
+
+## Milestone 1: the first frame
 
 ### What "done" means
 
@@ -32,17 +92,15 @@ The image must come from the game's own GPU commands. If the first image the gam
 
 ### Stages
 
-Each stage is a stack of pull requests. Each ends at a point that both the tests and the sample can check.
+Progress on the sample: the game sets itself up through the applet, time, file system, account and network services, mounts its romfs, starts its engine, boots its graphics system through the graphics supervisor (whose commands siicl learned from the SDK's client code), opens the GPU driver service and the default display, initializes input (the mouse, the touch screen and the controllers), and starts NVN's device setup on the GPU driver: it opens the GPU device and an address space and maps GPU memory. It stops at the next command of the supervisor's GPU memory session (command 213), which siicl does not implement yet. See [boot.md](boot.md).
 
-Status: stages 1 to 3 are done, and stage 4 has started. On the sample, the game sets itself up through the applet, time, file system, account and network services, mounts its romfs, starts its engine, boots its graphics system through the graphics supervisor (whose commands siicl learned from the SDK's client code), opens the GPU driver service and the default display, initializes input (the mouse, the touch screen and the controllers), and starts NVN's device setup on the GPU driver: it opens the GPU device and an address space and maps GPU memory. It stops at the next command of the supervisor's GPU memory session (command 213), which siicl does not implement yet. See [boot.md](boot.md).
-
-| Stage | Work | Done when |
-|---|---|---|
-| 1. Loader | Place the modules (rtld first, then main, the subsdk modules and sdk) in a 39-bit address space, with the right permissions and zeroed BSS. Set up the main thread: stack, thread-local storage and entry registers. | Tests load synthetic NSO files. The sample runs its first instructions in rtld and stops at its first SVC. |
-| 2. Kernel | SVC dispatch. Memory: SetHeapSize, QueryMemory, MapMemory, SetMemoryPermission, SetMemoryAttribute, MapPhysicalMemory. Threads: create, start, exit, sleep, priority and core mask. Synchronization: ArbitrateLock, ArbitrateUnlock, WaitProcessWideKeyAtomic, SignalProcessWideKey, WaitForAddress, SignalToAddress, events and WaitSynchronization. GetInfo, GetSystemTick and the counter register. | Tests run a synthetic program for each SVC. The sample relocates itself and calls ConnectToNamedPort for the service manager. |
-| 3. IPC and services | Read and build IPC messages (CMIF and TIPC, domains, buffers and handles). A service base class that logs every command it does not know and returns an error that the log names. Services in the order the game opens them, starting with sm, set, appletOE, fsp-srv (the game's romfs, read from the NUP container, and empty save data), time, hid, apm, acc, pctl, nifm and lm. | Tests send synthetic messages. The sample finishes its system setup and opens the graphics services. |
-| 4. Graphics services | The Switch 2's graphics supervisor, which the SDK boots the graphics system through (`nn::gsv`, reached with the applet's GetGraphicsSupervisor; its commands are undocumented). nvdrv with the nvmap, nvhost-as-gpu, nvhost-gpu and nvhost-ctrl devices: GPU address spaces, channels and sync points. SVC 0x80, SetGpuMemoryAttribute. The display service and its binder interface: connect, request, dequeue and queue buffers. | The sample submits command buffers and queues its first image for display. The boot log lists the GPU methods it submitted. |
-| 5. GPU commands and the first frame | Read command buffers (GPFIFO entries and methods) and GPU virtual memory. The engines and methods the first frame uses: render targets, clears, copies, inline memory writes and the 3D engine's draw state. Translate the graphics shaders the first frame uses, building on the compute translation. Show the presented image in a window and save it as a PNG. | The window shows the first image the sample presents. |
+| Stage | Work | Done when | Status |
+|---|---|---|---|
+| 1. Loader | Place the modules (rtld first, then main, the subsdk modules and sdk) in a 39-bit address space, with the right permissions and zeroed BSS. Set up the main thread: stack, thread-local storage and entry registers. | Tests load synthetic NSO files. The sample runs its first instructions in rtld and stops at its first SVC. | Done |
+| 2. Kernel | SVC dispatch. Memory: SetHeapSize, QueryMemory, MapMemory, SetMemoryPermission, SetMemoryAttribute, MapPhysicalMemory. Threads: create, start, exit, sleep, priority and core mask. Synchronization: ArbitrateLock, ArbitrateUnlock, WaitProcessWideKeyAtomic, SignalProcessWideKey, WaitForAddress, SignalToAddress, events and WaitSynchronization. GetInfo, GetSystemTick and the counter register. | Tests run a synthetic program for each SVC. The sample relocates itself and calls ConnectToNamedPort for the service manager. | Done |
+| 3. IPC and services | Read and build IPC messages (CMIF and TIPC, domains, buffers and handles). A service base class that logs every command it does not know and returns an error that the log names. Services in the order the game opens them, starting with sm, set, appletOE, fsp-srv (the game's romfs, read from the NUP container, and empty save data), time, hid, apm, acc, pctl, nifm and lm. | Tests send synthetic messages. The sample finishes its system setup and opens the graphics services. | Done |
+| 4. Graphics services | The Switch 2's graphics supervisor, which the SDK boots the graphics system through (`nn::gsv`, reached with the applet's GetGraphicsSupervisor; its commands are undocumented). nvdrv with the nvmap, nvhost-as-gpu, nvhost-gpu and nvhost-ctrl devices: GPU address spaces, channels and sync points. SVC 0x80, SetGpuMemoryAttribute. The display service and its binder interface: connect, request, dequeue and queue buffers. | The sample submits command buffers and queues its first image for display. The boot log lists the GPU methods it submitted. | In progress |
+| 5. GPU commands and the first frame | Read command buffers (GPFIFO entries and methods) and GPU virtual memory. The engines and methods the first frame uses: render targets, clears, copies, inline memory writes and the 3D engine's draw state. Translate the graphics shaders the first frame uses, building on the compute translation. Show the presented image in a window and save it as a PNG. | The window shows the first image the sample presents. | Planned |
 
 ### Risks
 
@@ -50,3 +108,129 @@ Status: stages 1 to 3 are done, and stage 4 has started. On the sample, the game
 - The Switch 2 boots its graphics system through a graphics supervisor whose commands no public documentation describes. siicl has to learn them from the SDK's client code in the sample, which takes longer than implementing a documented interface.
 - The first frame may need graphics shaders with texture instructions, which the translator does not handle yet: 30 of the 48 compute programs in the sample stop at one. If so, stage 5 grows.
 - The game may wait on threads, events or timing that one host thread does not reproduce. The scheduler stays simple at first and changes only when a boot log shows a hang.
+
+## Milestone 2: the title screen
+
+### What "done" means
+
+`siicl boot <dump.nup>` shows the sample's title screen in a window, the first screen that waits for the player. On the way it shows the images before the title screen, starting with the first one that has the game's draws and textures in it, such as a logo. The game's own draws, shaders and textures make the image, and the window keeps showing the frames the game presents until the run ends. A comparison tool compares a frame that siicl saves with a frame of the same screen captured from the console, and reports where they differ. Milestone 2 doesn't require the two to match; the comparison starts the measurements that milestone 6 needs.
+
+### Out of scope for milestone 2
+
+- Speed, sound and input, as in milestone 1.
+
+### Stages
+
+| Stage | Work | Done when | Status |
+|---|---|---|---|
+| 1. Graphics shaders | Translate the vertex and fragment programs, and any other graphics stages the title screen uses, to SPIR-V with their inputs and outputs. Add the texture instructions (`TEX`, `TLD`, `TLD4`, `TXQ` and the others) to the translator and the interpreter, and the other instructions that stop the compute check now ([gpu-check.md](gpu-check.md)). | The GPU check covers graphics programs and texture instructions, and every program that the title screen uses matches the interpreter. | Planned |
+| 2. Textures and surfaces | The texture and sampler descriptors the GPU reads, the GPU's memory layouts (pitch and block-linear), the formats of the game's textures and render targets, including the compressed ones, read and written in GPU memory. | Tests decode synthetic textures in each layout and format, and compare them with images the test builds. | Planned |
+| 3. The 3D engine | The draw state: vertex and index buffers, constant buffers, blending, depth and stencil, the rasterizer, viewports and scissors. The draw commands (indexed, instanced and indirect), as Vulkan pipelines. The queries and sync points the game waits on. | Tests submit synthetic command buffers that draw known images. The title screen draws with no unimplemented method in the boot log. | Planned |
+| 4. Presentation | Show each frame the game queues through the display service in the window, at the swap interval the game sets, at the output resolution of handheld mode. Save chosen frames as PNG files outside the repository. | The window shows the frames of a run, one after another. | Planned |
+| 5. Frame comparison | A tool that aligns a frame that siicl saves with a frame captured from the console, and reports the differences by region. Both stay outside the repository. | The title screen is compared with a capture of it from the console, and the result is described in `docs/` in general terms. | Planned |
+
+### Risks
+
+- The title screen may need much more of the GPU than the first frame: more shader instructions, formats and engine methods. Each one found is added as a stage of work in this milestone.
+- Public documentation of NVIDIA's command formats covers older GPUs than the Switch 2's. Methods that differ have to be learned from the SDK's code in the sample, as for the graphics supervisor in milestone 1.
+
+## Milestone 3: in game
+
+### What "done" means
+
+An input script plays the sample from its title screen into its gameplay, to its first save, with sound. A second run starts from that save. Any speed counts: the repeatable mode plays the script the same way at any speed, so the two runs give the same boot log and the same frames each time.
+
+### Out of scope for milestone 3
+
+- Speed. A person can play with a host controller, but slowly.
+- Docked mode. The game runs in handheld mode.
+
+### Stages
+
+| Stage | Work | Done when | Status |
+|---|---|---|---|
+| 1. Input | The shared memory of the input services: buttons, sticks, the mouse function of the controllers and the touch screen. A host controller, the mouse and the keyboard, read from Linux's input devices. Input scripts: siicl records the input of each frame of a run, and plays a script back in the repeatable mode. | Tests play synthetic scripts. A script recorded from a person playing the sample plays back to the same frames. | Planned |
+| 2. Save data | Save data that stays between runs, outside the repository, with the file system service's commit behaviour, and the user account it belongs to. | The sample saves, and a new run loads the save. | Planned |
+| 3. Sound | The audio services the game uses, which accept data and discard it in milestone 1. Render the game's sound, decode the formats it uses, and play it through the host's sound server. Save the sound of a run as a file outside the repository. | Tests render synthetic sound commands and compare the samples with the expected ones. The sample plays its sound. | Planned |
+| 4. Gameplay graphics | The shader instructions, formats and engine methods that gameplay uses beyond the title screen. | The script from the title screen to the first save draws with no unimplemented method in the boot log. | Planned |
+| 5. Gameplay services | Each service command that the run from the title screen to the first save sends, found through the boot log. | The script runs to the first save with no unimplemented call. | Planned |
+
+### Risks
+
+- The sample's process descriptor doesn't list the Switch 1's audio renderer service, so its sound goes through other audio services, which siicl has to learn, likely from the SDK's code in the sample.
+- Input scripts depend on the repeatable mode. If the game reads anything that differs between runs, such as the host's clock, the runs drift apart. The boot log comparison shows where.
+
+## Milestone 4: real time
+
+### What "done" means
+
+On the reference host, siicl plays an input script through a route of the sample at the frame rate the console reaches on the same route, and a person can play the game with a host controller. siicl writes the time of each present, so the frame times of a run can be measured. Compiling shaders makes no frame late.
+
+### Out of scope for milestone 4
+
+- Matching the console's frame pacing exactly. That is milestone 6; milestone 4 measures it.
+
+### Design decisions
+
+- **CPU.** dynarmic, from siicl's fork, with one host thread for each guest core. Unicorn stays as the reference in tests. See [cpu-backend.md](cpu-backend.md), whose stages 1 to 4 are stages 1 to 4 here.
+- **Two modes.** The repeatable mode of the earlier milestones stays, for accuracy work and input scripts. A real-time mode uses the host clock, for play.
+- **The language of the kernel and the services** is chosen in stage 4, from the number of SVCs and service commands a frame makes and the costs measured in cpu-backend.md.
+
+### Stages
+
+| Stage | Work | Done when | Status |
+|---|---|---|---|
+| 1. A C library for dynarmic | Stage 1 of [cpu-backend.md](cpu-backend.md): dynarmic as a git submodule, and a C library that Python calls through `ctypes`. | Tests run synthetic programs on dynarmic from Python. | Done |
+| 2. The missing instructions | Stage 2 of cpu-backend.md: the fork adds `LDAPR`, the pointer authentication forms, the LSE atomics and `CNTVCT_EL0`. | The instruction groups of the scan report give the same results on dynarmic as on Unicorn, except where Unicorn is wrong. | Done |
+| 3. The backend for `siicl boot` | Stage 3 of cpu-backend.md: `siicl boot` runs the game on dynarmic, by default. | The sample boots on dynarmic to the same point as on Unicorn, 9.4 times faster inside the CPU. | Done |
+| 4. Parallel cores and real time | Stage 4 of cpu-backend.md: one host thread for each guest core, with the shared exclusive monitor and a scheduler for each core, and the real-time mode beside the repeatable mode. | The sample runs with its threads on several host threads, and two runs in the repeatable mode still give the same boot log. | Planned |
+| 5. GPU speed | Process GPU commands on host threads of their own. Compile every shader program in the game's archive before play, using the Vulkan features that keep shaders apart from the draw state, and keep the result between runs. Keep GPU memory on the host GPU between frames, and copy only what the game changed. | A run of the route compiles no shader during play, and the GPU commands of a frame take less time than a frame lasts. | Planned |
+| 6. Frame times | Present frames at the display's refresh, with the game's swap interval. Write the time of each present, and a tool that reports the frame times of a run and of a capture from the console. | The frame times of a route are reported for siicl and for the console, and siicl reaches the console's frame rate. | Planned |
+
+### Risks
+
+- Compiling every shader program of the archive may take minutes on the first start. Stage 5 measures it.
+- The game writes GPU data from its CPU threads. Finding those writes without copying all GPU memory each frame needs page protection or the GPU driver's sync points, and either can cost more than a frame allows.
+
+## Milestone 5: the whole game
+
+### What "done" means
+
+A person plays the sample from the start of the game to its end, in real time, in handheld and docked mode. Over the whole game, every service command it sends is implemented, so the boot log has no unimplemented call. A session of four hours runs without a crash and without growing memory use. The playthrough is recorded as input scripts, one for each part of the game, which become the routes of milestone 6.
+
+### Stages
+
+| Stage | Work | Done when | Status |
+|---|---|---|---|
+| 1. Operation modes | Handheld and docked mode, and changing between them while the game runs: the output resolution, the performance mode the game is told about, and the notifications it receives. | The sample changes mode in a run and keeps running in both. | Planned |
+| 2. System features used offline | The system applets and services the game calls without a network: for example the software keyboard, the error and controller applets, the shared fonts, add-on content the owner has dumped, and screenshots, which go to a folder outside the repository. | Each one the game calls during the playthrough works. | Planned |
+| 3. Video | Videos the game plays, through the system's video decoder services if it uses them. | Every video of the playthrough plays with its sound. | Planned |
+| 4. Long sessions | Sleep and wake, the home menu taking focus and giving it back, and memory use over hours. | A four-hour session, with sleep and focus changes, ends without a crash and with the memory use it had after the first hour. | Planned |
+| 5. The playthrough | Play the game from its start to its end, and fix what each part of it needs. Record each part as an input script. | The game is complete, and each part's input script plays back. | Planned |
+
+### Risks
+
+- The amount of work depends on how many system features the game uses, which only the playthrough shows in full.
+
+## Milestone 6: parity with the console
+
+### What "done" means
+
+On every route recorded in milestone 5, each measure in [Parity with the console](#parity-with-the-console) is within its limit.
+
+### Stages
+
+| Stage | Work | Done when | Status |
+|---|---|---|---|
+| 1. Reference recordings | A capture device for the console's video and audio output, and a device that plays an input script on the console as a controller. Record each route twice on the console, and store the recordings outside the repository. | Every route has two recordings from the console, and the differences between them set the limits. | Planned |
+| 2. Comparison tools | Compare a run of siicl with the recordings of its route: images, frame times, sound and response to input. Build on the frame comparison of milestone 2 and the frame times of milestone 4. | A run of each route produces a report of every measure against its limit. | Planned |
+| 3. GPU accuracy | Shader arithmetic as the console's GPU computes it, including fused multiply-add, rounding, subnormal numbers, NaNs and the approximations of `MUFU`. Texture filtering and sampling, format conversions, blending, and any upscaling the game uses. | The images of every route are within the limit. | Planned |
+| 4. Timing | The timing the game sees: GPU times and queries, the system clock, and how the kernel schedules threads on cores, as on the console, so the game makes the same choices, such as its dynamic resolution. Frame pacing and response to input as on the console. | The frame times and the response to input on every route are within the limits. | Planned |
+| 5. Sound accuracy | Mixing, resampling and effects as the console computes them. | The sound of every route is within the limit. | Planned |
+| 6. CPU accuracy | The instructions still missing from dynarmic (half-precision arithmetic, the performance monitor registers and memory tagging), floating point as the console's CPU computes it, and whatever the game logic comparison shows. | An input script played on siicl and on the console reaches the same states on every route. | Planned |
+
+### Risks
+
+- A faster host GPU makes a game with dynamic resolution choose higher resolutions than on the console. Parity then needs siicl to report the console's GPU times to the game, not the host's. Stage 4 decides how.
+- If the game uses an upscaler that runs a neural network on the console's GPU, its output depends on that network. Parity then needs the same network on the host, or images that the comparison can't tell apart from its output.
+- Some differences can't be seen from outside the console. The measures cover what the recordings show: images, sound, frame times and response to input.
