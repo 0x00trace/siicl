@@ -1,6 +1,6 @@
 # SIICL
 
-Research tools toward a Switch 2 compatibility layer (SIICL) that runs the user's own Switch 2 game dumps on Linux. The repo holds readers for the dump formats, a scanner that measures what a game's code needs from the CPU and the OS, a GPU shader translator, and the start of the layer itself (`siicl boot`). The current goal and its stages are in `docs/roadmap.md`.
+Research tools toward a Switch 2 compatibility layer (SIICL) that runs the user's own Switch 2 game dumps on Linux. The repo holds readers for the dump formats, a scanner that measures what a game's code needs from the CPU and the OS, a GPU shader translator, and the start of the layer itself (`siicl boot`). `docs/roadmap.md` plans the work from the research tools to running the sample with 1:1 parity with the console, in milestones and stages, and records the status of each stage.
 
 ## Rule: no game content in this repository
 
@@ -11,6 +11,11 @@ Never commit game files or anything taken from them. This covers dumps, extracte
 - Tests use synthetic data that the test builds itself. Never point a test at a real dump.
 - The pre-commit hook in `.githooks/` refuses such files. Enable it in each clone with `git config core.hooksPath .githooks`.
 - Describe formats in `docs/` in general terms. Don't name the game a sample came from, and don't copy its file names or values.
+
+## Rule: keep the roadmap current
+
+- A pull request that starts or finishes a stage of `docs/roadmap.md` changes the stage's status there in the same pull request: `Done`, `In progress` or `Planned`. When the boot of the sample gets further, it also updates the progress paragraph of the current milestone.
+- When work shows that a stage is missing, is too large or belongs to another milestone, change the tables in a pull request of its own.
 
 ## Commands
 

@@ -1,6 +1,6 @@
 # SIICL
 
-SIICL is a research project toward a Switch 2 compatibility layer for Linux, to run your own Switch 2 game dumps. It measures what a game needs, and has started on the layer itself: `siicl boot` loads a game and runs it until it reaches something siicl does not implement yet. The goal it works towards is in [docs/roadmap.md](docs/roadmap.md): boot a game and show the first frame it presents.
+SIICL is a research project toward a Switch 2 compatibility layer for Linux, to run your own Switch 2 game dumps. It measures what a game needs, and has started on the layer itself: `siicl boot` loads a game and runs it until it reaches something siicl does not implement yet. [docs/roadmap.md](docs/roadmap.md) plans the work from these tools to running a game with 1:1 parity with the console. The current milestone is to boot the game and show the first frame it presents.
 
 ## What it does today
 
@@ -66,6 +66,7 @@ git config core.hooksPath .githooks
 
 ## Formats
 
+- [docs/roadmap.md](docs/roadmap.md): the milestones from the research tools to parity with the console, and the status of each stage
 - [docs/nup-format.md](docs/nup-format.md): the NUP container, as worked out from a sample
 - [docs/vzip-format.md](docs/vzip-format.md): the VZIP archive in a NUP container's romfs
 - [docs/shader-format.md](docs/shader-format.md): the compiled GPU shader binaries in a VZIP archive
