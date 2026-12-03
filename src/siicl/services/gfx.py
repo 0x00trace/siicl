@@ -32,7 +32,7 @@ QUEUE_HEADER = (1, 0, 0x800, 0x40, 0x0, 0x80, 0x40, 0x1000)
 
 # What command 1510 assumes of every window image until siicl knows the formats (see there).
 IMAGE_BYTES_PER_PIXEL = 4
-IMAGE_ALIGNMENT = 0x20000
+IMAGE_ALIGNMENT = 0x1000
 
 # The partitions of the GPU address space the supervisor reports. NVN reserves the GPU addresses that
 # mirror the CPU's (the 39-bit address space from 128 MiB) in the user partition, and then allocates
@@ -516,8 +516,13 @@ class GraphicsSupervisor(Service):
     # zeros. A u32 follows (1 in the sample), probably the number of images. The client reads the size
     # and the alignment (u64s after the result), raises the alignment to at least 0x1000 and rounds the
     # size up to it. siicl does not know the formats yet, so it answers for 4 bytes a pixel in the GPU's
-    # block-linear layout: rows of 64-byte multiples, the height rounded up to 128 rows, and an
-    # alignment of 128 KiB, the GPU's big page.
+    # block-linear layout: rows of 64-byte multiples and the height rounded up to 128 rows.
+    #
+    # The alignment is one 4 KiB page. The window system checks each image the game hands it against
+    # this answer, and refuses the window when the image's memory pool is smaller than the size or the
+    # image's offset in the pool is not a multiple of the alignment. The sample puts its window images
+    # one page into their pools, so the console's alignment is a page at most; with the GPU's big page
+    # (128 KiB) the window was refused and the game read a window that did not exist.
     @command(1510, "command 1510 (image requirement)")
     def ImageRequirement(self, call: Call) -> int:
         words = call.args("16II")

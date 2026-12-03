@@ -235,7 +235,7 @@ def test_the_supervisor_answers_the_memory_a_window_image_needs():
     text, _ = send(p, session, tipc(1510, preference + struct.pack("<I", 2)))
     assert text.startswith("gsv IGraphicsSupervisor command 1510 (image requirement)(100x50, format 3")
     result, size, alignment = struct.unpack_from("<IQQ", p.cpu.read(p.main_thread.tls, 28), 8)
-    assert (result, size, alignment) == (0, 448 * 128 * 2, 0x20000)
+    assert (result, size, alignment) == (0, 448 * 128 * 2, 0x1000)
 
 
 def test_the_supervisor_hands_the_chat_library_a_session_with_an_event():
