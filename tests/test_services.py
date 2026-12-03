@@ -605,3 +605,16 @@ def test_chat_makes_a_camera_service_from_a_u64_and_the_process_id():
     assert text == "chat:u CreateCameraService(0x12, process ID) -> chat camera service"
     assert response(msg)[0] == 0
     assert isinstance(p.handles.get(msg.move_handles[0]).obj, misc.ChatCameraService)
+
+
+def test_chat_state_says_nobody_is_chatting():
+    from siicl.services import misc
+
+    p = process()
+    session = services.Session(misc.Chat(p))
+    buffer = p.main_thread.stack_top - 0x200
+    p.cpu.write(buffer, b"\xff" * 0xF0)
+    text, msg = send(p, session, cmif(11, receive_list=[ipc.Buffer(buffer, 0xF0)]))
+    assert text == "chat:u GetChatState(0xf0 bytes, nobody chatting)"
+    assert response(msg)[0] == 0
+    assert p.cpu.read(buffer, 0xF0) == bytes(0xF0)

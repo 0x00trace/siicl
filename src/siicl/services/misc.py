@@ -145,7 +145,7 @@ class Chat(Service):
 
     The SDK's chat library makes a user service object with command 0 and takes an event from the object's
     command 1. siicl never signals the event: nobody chats. Command 3 makes the virtual camera's object the same way,
-    from a u64 and the process ID.
+    from a u64 and the process ID. Command 11 fills a 0xf0-byte chat state (see GetChatState).
     """
 
     name = "chat:u"
@@ -160,4 +160,14 @@ class Chat(Service):
         (value,) = call.args("Q")
         call.note(f"{value:#x}, process ID")
         call.push_object(ChatCameraService(self.process))
+        return 0
+
+    @command(11)
+    def GetChatState(self, call: Call) -> int:
+        """The SDK's nn::chat::GetChattingUid sends no arguments and one C buffer of 0xf0 bytes, and takes the
+        user ID of the player who is chatting from bytes 24 to 40 when the result is 0. The rest of the state is
+        unknown. An offline console has no chat, so siicl answers zeros: the invalid user ID, nobody chatting."""
+        buffer = call.out_buffer(0)
+        call.write(buffer, bytes(buffer.size))
+        call.note(f"{buffer.size:#x} bytes, nobody chatting")
         return 0
