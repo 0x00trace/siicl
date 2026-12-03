@@ -443,7 +443,7 @@ class VulkanBackend:
         self.textures: dict[tuple[int, bytes], Texture] = {}  # by GPU address and texture header
         self.texture_counts: Counter[str] = Counter()  # formats of the textures uploaded, and failures
         self.epoch = 0  # presents so far: textures are compared with guest memory once in each
-        self.trace = gputrace.Trace.from_environment(self.renderer)  # a debugging trace, when asked for
+        self.trace = gputrace.Trace.from_environment(self.renderer, self.note)  # a debugging trace, when asked for
         # For the trace: the textures, the state and the constant buffers of the draw being prepared,
         # what the dispatch being carried out substituted, the guest memory of each texture when it
         # was last read, and a summary of each compute program by its hash.

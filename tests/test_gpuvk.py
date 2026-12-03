@@ -676,6 +676,35 @@ def test_lines_before_the_first_present_traced_are_numbered_all_the_same(tmp_pat
     assert logs[1] == logs[0][3:]
 
 
+def test_a_trace_that_cannot_write_stops_without_stopping_the_gpu(tmp_path, monkeypatch):
+    """A full disk under the trace: it stops writing and says why once, and copies and dispatches go
+    on as without it."""
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
+
+    class Full:
+        def write(self, text):
+            raise OSError(28, "No space left on device")
+
+        def flush(self):
+            raise OSError(28, "No space left on device")
+
+        def close(self):
+            pass
+
+    backend = gpuvk.VulkanBackend(object(), read=lambda address, size: None)
+    log, backend.trace.log = backend.trace.log, Full()
+    backend.copy_launched(0x1000, 0x2000, 4, 1, 0x181)
+    backend.dispatch(gpu.Dispatch(0x3000, ()))
+    backend.trace.presented("1")
+    backend.copy_launched(0x1000, 0x2000, 4, 1, 0x181)
+    backend.trace.close()
+    log.close()
+    assert backend.counts == {"dispatches not carried out: QMD in memory": 1}
+    assert {text: n for text, n in backend.notes.items() if "trace" in text} == {
+        "the GPU trace stopped: [Errno 28] No space left on device": 1
+    }
+
+
 def test_the_trace_says_when_a_texture_handle_is_not_read(tmp_path, monkeypatch):
     """A dispatch whose program samples a texture through a constant buffer the QMD doesn't bind:
     the trace says the handle is not read, rather than naming the texture header at index 0."""
@@ -1094,23 +1123,24 @@ def test_a_program_taken_for_an_upscale_is_carried_out_as_a_filtered_scaled_copy
     expected = [bilinear(x, y, c) for y in range(4) for x in range(8) for c in range(4)]
     assert max(abs(a - b) for a, b in zip(got, expected, strict=True)) <= 1, (list(got), expected)
     if srgb:
+        # A trace that can't read an image back changes nothing the dispatch did.
+        def fail(desc, what):
+            raise vk.VulkanError("read back failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(backend.trace, "dump", fail)
+            backend.cache = gpuvk.SurfaceCache()
+            run(backend, *inline_launch(words))
+        assert backend.counts["dispatches substituted: scaled copy"] == 3, backend.counts
+        assert backend.cache.find(target_at)[1] == target
+        assert backend.notes.get("the trace of a dispatch failed: read back failed") == 1, backend.notes
         backend.trace.close()
         log = (tmp_path / "trace.log").read_text(encoding="utf-8")
         assert f"\n       texture c[2][0x20] 2D: tic 1 {source_at:#x} R16_G16_B16_A16_FLOAT 4x2 depth 1 " in log
-        assert log.count(f"\n       scaled copy {source_at:#x} R16_G16_B16_A16_FLOAT 4x2 -> {target_at:#x} ") == 2
+        assert log.count(f"\n       scaled copy {source_at:#x} R16_G16_B16_A16_FLOAT 4x2 -> {target_at:#x} ") == 3
         # The images of each copy are numbered as the line of its dispatch, which they follow.
         names = sorted(path.name for path in tmp_path.glob("*-copy-*.png"))
         assert [name.split("-f1-")[0] + " " + name.split("-")[3] for name in names] == [
             "000001 source", "000001 target", "000002 source", "000002 target"
         ]  # fmt: skip
         assert log.index("000001 f1 dispatch") < log.index("000001-f1-copy-source") < log.index("000002 f1 dispatch")
-
-        # A trace that can't read an image back changes nothing the dispatch did.
-        def fail(desc, what):
-            raise vk.VulkanError("read back failed")
-
-        monkeypatch.setattr(backend.trace, "dump", fail)
-        backend.cache = gpuvk.SurfaceCache()
-        run(backend, *inline_launch(words))
-        assert backend.counts["dispatches substituted: scaled copy"] == 3, backend.counts
-        assert backend.cache.find(target_at)[1] == target

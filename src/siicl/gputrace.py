@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import struct
+from collections.abc import Callable
 from pathlib import Path
 
 from siicl import paths, png, surfaces
@@ -124,10 +125,16 @@ class Trace:
     with lines in the log."""
 
     def __init__(
-        self, folder: Path, renderer, presents: tuple[tuple[int, int], ...] = ((1, 1),), start: int = 1
+        self,
+        folder: Path,
+        renderer,
+        presents: tuple[tuple[int, int], ...] = ((1, 1),),
+        start: int = 1,
+        note: Callable[[str], None] | None = None,
     ) -> None:
         self.folder, self.renderer = paths.ensure_outside_repo(Path(folder)), renderer
-        self.presents, self.start = presents, start
+        self.presents, self.start, self.note = presents, start, note
+        self.error: OSError | None = None  # a write that failed, such as on a full disk: the trace stops
         self.folder.mkdir(parents=True, exist_ok=True)
         self.log = open(
             self.log_path(self.folder),
@@ -160,17 +167,17 @@ class Trace:
         return folder
 
     @classmethod
-    def from_environment(cls, renderer) -> Trace | None:
+    def from_environment(cls, renderer, note: Callable[[str], None] | None = None) -> Trace | None:
         folder = cls.folder_from_environment()
         if folder is None:
             return None
         presents = parse_presents(os.environ.get("SIICL_GPU_TRACE_PRESENTS", "1"))
-        return cls(folder, renderer, presents, int(os.environ.get("SIICL_GPU_TRACE_FROM", "1")))
+        return cls(folder, renderer, presents, int(os.environ.get("SIICL_GPU_TRACE_FROM", "1")), note)
 
     @property
     def active(self) -> bool:
         """Whether the present being drawn has lines in the log."""
-        return self.present >= self.start
+        return self.error is None and self.present >= self.start
 
     @property
     def images(self) -> bool:
@@ -182,7 +189,17 @@ class Trace:
         stay the same whichever present that is."""
         self.index += 1
         if self.active:
-            self.log.write(f"{self.index:06d} f{self.present} {text}\n")
+            self._write(lambda: self.log.write(f"{self.index:06d} f{self.present} {text}\n"))
+
+    def _write(self, write: Callable[[], object]) -> None:
+        """Write to the folder; a write that fails stops the trace, which says why once, and the GPU
+        goes on without it."""
+        try:
+            write()
+        except OSError as err:
+            self.error = err
+            if self.note is not None:
+                self.note(f"the GPU trace stopped: {err}")
 
     def skip(self) -> None:
         """Number a line that is not written, before the first present with lines, as line() does
@@ -209,19 +226,26 @@ class Trace:
         step = -(-max(desc.width, desc.height) // MAX_SIDE)
         values = texels(self.renderer.read_back(desc), desc, desc.width, desc.height, step)
         if not values:
-            self.log.write(f"       {name}: not decoded\n")
+            self._write(lambda: self.log.write(f"       {name}: not decoded\n"))
             return
         n, w, h = len(values[0]), -(-desc.width // step), -(-desc.height // step)
         centre = [values[y * w + x] for y in range(h // 4, h - h // 4) for x in range(w // 4, w - w // 4)]
-        self.log.write(f"       {name}.png min/mean/max {_stats(values)} centre {_stats(centre)}\n")
+        self._write(
+            lambda: self.log.write(f"       {name}.png min/mean/max {_stats(values)} centre {_stats(centre)}\n")
+        )
         rgb = b"".join(bytes(_byte(v[c if c < n else 0]) for c in range(3)) for v in values)
-        png.write(self.folder / f"{name}.png", w, h, rgb, channels=3)
+        if self.error is None:
+            self._write(lambda: png.write(self.folder / f"{name}.png", w, h, rgb, channels=3))
 
     def presented(self, text: str) -> None:
         self.flush()
         self.line(f"present {text}")
-        self.log.flush()
+        if self.error is None:
+            self._write(self.log.flush)
         self.present += 1
 
     def close(self) -> None:
-        self.log.close()
+        try:
+            self.log.close()
+        except OSError:  # what is left can't be written: the trace said so if it stopped before
+            pass
