@@ -8,9 +8,9 @@ import pytest
 from siicl import drawstate as ds
 from siicl import gpu, gpuvk, png, surfaces, vk, vkdraw
 from siicl import surfaces as s
-from tests.sassasm import bra_self, exit_, program
+from tests.sassasm import bra_self, exit_, program, s2r
 from tests.test_drawstate import attribute, f
-from tests.test_gpu import THREE_D, bind, write
+from tests.test_gpu import COMPUTE, THREE_D, bind, qmd_words, write
 from tests.test_surfaces import bits
 from tests.test_translate_graphics import PASS_THROUGH, VARYING, ipa, pixel_header, spirv_ops, tex, vertex_header
 
@@ -406,3 +406,68 @@ def test_a_draw_whose_texture_pool_is_not_set_is_skipped(renderer):
     backend = gpuvk.VulkanBackend(renderer, read=read)
     run(backend, *black_clear(), *quad_state(), *texture_state()[2:], *indexed_quad())
     assert backend.counts["draws skipped: texture outside its pool"] == 1
+
+
+def test_surface_words_round_trip_through_half_floats():
+    words = [struct.unpack("<I", struct.pack("<f", v))[0] for v in (1.5, -2.0, 1e6, float("inf"))]
+    data = gpuvk.surface_bytes(words, s.VK_R16G16B16A16_SFLOAT, 4)
+    assert struct.unpack("<4e", data) == (1.5, -2.0, 65504.0, float("inf"))
+    assert gpuvk.surface_words(data, s.VK_R16G16B16A16_SFLOAT, 4) == [*words[:2], 0x477FE000, words[3]]
+
+
+COMPUTE_PROGRAM, PARAMS, CONSTANTS, LUT_TIC, LUT = (
+    MEMORY,
+    MEMORY + 0x1000,
+    MEMORY + 0x1100,
+    MEMORY + 0x1200,
+    MEMORY + 0x2000,
+)
+
+
+def test_an_inline_qmd_launch_writes_a_3d_surface_into_guest_memory(renderer):
+    """A 4x4x4 RGBA16F surface (TIC entry 2) gets (x, y, z, c[3][0]) at each texel from a program
+    whose thread (x, y, z) stores there, launched as 2x1x1 blocks of 2x4x4 threads."""
+    memory, read = guest(0x3000)
+
+    def put(address, data):
+        memory[address - MEMORY : address - MEMORY + len(data)] = data
+
+    def write_memory(address, data):
+        put(address, data)
+
+    put(COMPUTE_PROGRAM, program(
+        s2r(8, "SR_CTAID.X"),
+        s2r(0, "SR_TID.X"),
+        ("IMAD R0, R8, 0x2, R0", 0x824, {16: 0, 24: 8, 32: 2, 64: 0, 73: 1}),
+        s2r(1, "SR_TID.Y"),
+        s2r(2, "SR_TID.Z"),
+        *[(f"I2FP.F32.U32 R{4 + i}, R{i}", 0x245, {16: 4 + i, 32: i, 75: 2, 84: 2}) for i in range(3)],
+        ("MOV R7, c[0x3][0x0]", 0xA02, {16: 7, 38: 0, 54: 3, 72: 0xF}),
+        ("SUST.P.3D.IGN [R0], R4, 0x0, 0x8", 0xB9B, {24: 0, 32: 4, 40: 8, 61: 5, 72: 15}),
+        exit_(),
+        bra_self(11),
+    ))  # fmt: skip
+    put(PARAMS + 0x20, struct.pack("<I", 2))
+    put(CONSTANTS, struct.pack("<f", 0.25))
+    fields = {
+        (6, 0): 0x03, (9, 7): s.FLOAT, (12, 10): s.FLOAT, (15, 13): s.FLOAT, (18, 16): s.FLOAT,
+        (21, 19): s.SOURCE_R, (24, 22): s.SOURCE_G, (27, 25): s.SOURCE_B, (30, 28): s.SOURCE_A,
+        (63, 41): LUT >> 9 & 0x7FFFFF, (79, 64): LUT >> 32, (87, 85): s.HEADER_BLOCKLINEAR,
+        (143, 128): 3, (154, 151): s.TEX_3D, (175, 160): 3, (189, 176): 3, (191, 191): 1,
+    }  # fmt: skip
+    put(LUT_TIC + 32 * 2, bits(fields))
+    words = qmd_words(COMPUTE_PROGRAM, (2, 1, 1), (2, 4, 4), 0, 16, {0: (PARAMS, 0x100), 3: (CONSTANTS, 0x10)})
+    backend = gpuvk.VulkanBackend(renderer, read=read, write=write_memory)
+    run(
+        backend,
+        write(COMPUTE, gpuvk.TIC_POOL, LUT_TIC >> 32, LUT_TIC & 0xFFFF_FFFF, 7),
+        write(COMPUTE, gpu.SET_INLINE_QMD_ADDRESS_A, PARAMS >> 40),
+        write(COMPUTE, gpu.SET_INLINE_QMD_ADDRESS_B, PARAMS >> 8 & 0xFFFF_FFFF),
+        write(COMPUTE, gpu.LOAD_INLINE_QMD_DATA, *words),
+    )
+    assert backend.counts["dispatches carried out"] == 1, backend.counts
+    desc = s.TextureHeader.parse(bits(fields)).desc()
+    linear = s.deswizzle(bytes(memory[LUT - MEMORY :]), desc)
+    texels = struct.unpack(f"<{4 * 64}e", linear[: 8 * 64])
+    expected = [v for z in range(4) for y in range(4) for x in range(4) for v in (x, y, z, 0.25)]
+    assert list(texels) == expected

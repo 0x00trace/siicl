@@ -6,12 +6,15 @@ A draw is decoded from the engine's registers (drawstate), its vertex and pixel 
 to SPIR-V (translate) once per program address and code, and their constant buffers, vertex streams and
 indices are read from guest memory for each draw. The textures they sample are read from the texture
 header and sampler pools (texture_bindings) and uploaded when guest memory changes, or taken from the
-surface the backend rendered there. Draws whose programs use surfaces (storage images) are skipped, and
-dispatches are counted, not yet carried out."""
+surface the backend rendered there. Draws whose programs use surfaces (storage images) are skipped.
+A compute dispatch launched by an inline QMD runs its translated program (vk.Gpu.run) on the storage
+surfaces its parameters name, read from guest memory, and writes them back there in their own format and
+layout, where the draws that sample them read them again; other dispatches are counted, not carried out."""
 
 from __future__ import annotations
 
 import hashlib
+import math
 import struct
 import time
 import zlib
@@ -21,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import astuple, dataclass
 from pathlib import Path
 
-from siicl import drawstate, gpu, gputrace, nvshader, png, sass, surfaces, translate, vk, vkdraw
+from siicl import drawstate, gpu, gputrace, interp, nvshader, png, sass, surfaces, translate, vk, vkdraw
 from siicl.surfaces import SurfaceDesc
 
 # The layout siicl assumes for a window image it reads from memory, when the GPU has not written it.
@@ -57,6 +60,23 @@ MAX_PROGRAM = 0x40000  # bytes of code read before a program without an end is g
 MAX_VERTEX_BYTES = 64 << 20  # vertex data read for one stream of one draw
 MAX_NOTES = 40  # notes the summary lists
 _PAGE = 0x1000
+MAX_SURFACE_WORDS = 1 << 22  # storage surfaces with more 32-bit words than this are not run on
+# The formats a compute program's storage surfaces are carried out in, by Vulkan format: channels, and
+# the struct code of one: a formatted store converts float32 registers to half floats ("e"), floats
+# ("f") or unsigned normalized bytes ("B"), and keeps the bits of integer ones ("I").
+_STORE_FORMATS = {
+    surfaces.VK_R16_SFLOAT: (1, "e"),
+    surfaces.VK_R16G16_SFLOAT: (2, "e"),
+    surfaces.VK_R16G16B16A16_SFLOAT: (4, "e"),
+    surfaces.VK_R32_SFLOAT: (1, "f"),
+    surfaces.VK_R32G32_SFLOAT: (2, "f"),
+    surfaces.VK_R32G32B32A32_SFLOAT: (4, "f"),
+    surfaces.VK_R32_UINT: (1, "I"),
+    surfaces.VK_R32G32_UINT: (2, "I"),
+    surfaces.VK_R32G32B32A32_UINT: (4, "I"),
+    surfaces.VK_R8G8B8A8_UNORM: (4, "B"),
+}
+HALF_MAX = 65504.0
 _DEFAULT_ATTRIBUTE = struct.pack("<4f", 0.0, 0.0, 0.0, 1.0)  # what a vertex program reads from an unset attribute
 _FLOAT4 = 109  # VK_FORMAT_R32G32B32A32_SFLOAT
 _OP_DECORATE, _DESCRIPTOR_SET = 71, 34  # SPIR-V
@@ -106,6 +126,57 @@ def translate_program(data: bytes, kind: str, clip_enable: int = 0xFF) -> Shader
         targets=tuple(header.targets),
         textures=any(b.kind == "texture" for b in tr.bindings),
     )
+
+
+def translate_compute(code: bytes, qmd: gpu.Qmd) -> translate.Translation | str:
+    """Translate a compute program, its code without a header, for a QMD's launch shape, or say
+    why it is not run."""
+    size = nvshader.INSTRUCTION_SIZE
+    try:
+        instructions = [sass.decode(*struct.unpack_from("<QQ", code, i), i) for i in range(0, len(code), size)]
+    except Exception as err:  # a program siicl cannot read is skipped, not fatal
+        return f"instruction not decoded: {type(err).__name__}: {err}"
+    try:
+        info = nvshader.ComputeInfo(qmd.block, qmd.shared_size, qmd.registers, b"")
+        tr = translate.translate(instructions, info)
+    except Exception as err:
+        return f"program not translated: {type(err).__name__}: {err}"
+    if any(b.kind == "texture" for b in tr.bindings):
+        return "program samples textures: not bound for dispatches yet"
+    return tr
+
+
+def surface_bytes(words, vk_format: int, channels: int) -> bytes:
+    """The texels a program stored, `channels` 32-bit words each, in a format of _STORE_FORMATS."""
+    n, code = _STORE_FORMATS[vk_format]
+    values = array("I", words) if code == "I" else array("f", array("I", words).tobytes())
+    if channels != n:
+        values = [values[i + c] if c < channels else 0 for i in range(0, len(values), channels) for c in range(n)]
+    if code == "e":
+        values = [
+            x if -HALF_MAX <= x <= HALF_MAX or x != x or abs(x) == math.inf else math.copysign(HALF_MAX, x)
+            for x in values
+        ]
+        return struct.pack(f"<{len(values)}e", *values)
+    if code == "B":
+        return bytes(0 if x != x else round(min(max(x, 0.0), 1.0) * 255) for x in values)
+    return array(code, values).tobytes()
+
+
+def surface_words(data: bytes, vk_format: int, channels: int) -> list[int]:
+    """Texels in a format of _STORE_FORMATS as a program's surface loads see them: `channels`
+    32-bit words each, floats as float32 bits."""
+    n, code = _STORE_FORMATS[vk_format]
+    if code == "e":
+        values = array("f", struct.unpack(f"<{len(data) // 2}e", data))
+    elif code == "B":
+        values = array("f", (b / 255 for b in data))
+    else:
+        values = array(code, data)
+    words = array("I", values.tobytes()) if code != "I" else values
+    if channels != n:
+        return [words[i + c] if c < n else 0 for i in range(0, len(words), n) for c in range(channels)]
+    return words.tolist()
 
 
 def with_descriptor_set(spirv: bytes, number: int) -> bytes:
@@ -181,6 +252,7 @@ class VulkanBackend:
         *,
         resolve: Callable[[int], int | None] = lambda address: address,
         read: Callable[[int, int], bytes | None] | None = None,
+        write: Callable[[int, bytes], None] | None = None,
         frames_dir: Path | None = None,
         max_frames: int = 10,
         frame_step: int = 150,
@@ -190,7 +262,7 @@ class VulkanBackend:
     ) -> None:
         self.renderer = renderer if renderer is not None else vkdraw.Renderer()
         self.cache = SurfaceCache()
-        self.resolve, self.read = resolve, read
+        self.resolve, self.read, self.write = resolve, read, write
         self.frames_dir, self.max_frames, self.frame_step = frames_dir, max_frames, max(1, frame_step)
         self.frames: list[Path] = []
         # A siicl.window.Window that shows the presented frames, at most one in `window_interval`
@@ -205,6 +277,10 @@ class VulkanBackend:
         self.shader_counts: Counter[str] = Counter()
         self._lengths: dict[int, int] = {}  # bytes of the program last read at a GPU address
         self._missing: dict[tuple[int, str], Shader] = {}  # programs whose end was not found, by address
+        # Compute programs' translations, or why there is none, by GPU address, code hash and the
+        # block size, shared memory size and registers the QMD gives them.
+        self.computes: dict[tuple, translate.Translation | str] = {}
+        self._compute_lengths: dict[int, int] = {}
         self.notes: dict[str, int] = {}  # what was approximated or left out, logged once, with a count
         self.textures: dict[tuple[int, bytes], Texture] = {}  # by GPU address and texture header
         self.texture_counts: Counter[str] = Counter()  # formats of the textures uploaded, and failures
@@ -572,11 +648,11 @@ class VulkanBackend:
                 self.note(f"{kind} program at {address:#x}: {found.error}")
         return found
 
-    def _program(self, address: int) -> bytes | str:
-        """The header and code of the program at a GPU address, up to the BRA to itself after an EXIT
-        that ends it, or why there is none."""
-        data, at, seen_exit = bytearray(), nvshader.SPH_SIZE, False
-        while len(data) < nvshader.SPH_SIZE + MAX_PROGRAM:
+    def _program(self, address: int, header: int = nvshader.SPH_SIZE) -> bytes | str:
+        """The header (of `header` bytes) and code of the program at a GPU address, up to the BRA to
+        itself after an EXIT that ends it, or why there is none."""
+        data, at, seen_exit = bytearray(), header, False
+        while len(data) < header + MAX_PROGRAM:
             here = address + len(data)
             chunk = self._read_gpu(here, _PAGE - here % _PAGE)
             if chunk is None:
@@ -623,8 +699,130 @@ class VulkanBackend:
             address += n
         return b"".join(parts)
 
+    def _write_gpu(self, address: int, data: bytes) -> bool:
+        """Write guest memory at a GPU address; False when some of it is not mapped (nothing is written)."""
+        if self.write is None:
+            return False
+        cpu = self.resolve(address)
+        if cpu is not None and self.resolve(address + len(data) - 1) == cpu + len(data) - 1:
+            self.write(cpu, data)  # mapped in one piece, as far as its ends show
+            return True
+        pieces, at = [], 0
+        while at < len(data):
+            n = min(len(data) - at, _PAGE - (address + at) % _PAGE)
+            if (cpu := self.resolve(address + at)) is None:
+                return False
+            pieces.append((cpu, at, n))
+            at += n
+        view = memoryview(data)
+        for cpu, at, n in pieces:
+            self.write(cpu, view[at : at + n])
+        return True
+
     def dispatch(self, event: gpu.Dispatch) -> None:
-        self.counts["dispatches not carried out"] += 1
+        try:
+            outcome = self._dispatch(event)
+        except (ValueError, vk.VulkanError) as err:
+            self.note(f"a dispatch failed: {err}")
+            outcome = "dispatches that failed"
+        self.counts[outcome] += 1
+
+    def compute(self, qmd: gpu.Qmd) -> translate.Translation | str:
+        """The translation of a compute program, made once for each GPU address, code and QMD
+        shape, or why it is not run."""
+        length = self._compute_lengths.get(qmd.program)
+        code = self._read_gpu(qmd.program, length) if length is not None else None
+        if code is None:
+            code = self._program(qmd.program, header=0)
+            if isinstance(code, str):
+                return f"program {code}"
+            self._compute_lengths[qmd.program] = len(code)
+        key = (qmd.program, hashlib.sha1(code).digest(), qmd.block, qmd.shared_size, qmd.registers)
+        if (found := self.computes.get(key)) is None:
+            found = self.computes[key] = translate_compute(code, qmd)
+            if isinstance(found, str):
+                self.note(f"compute program at {qmd.program:#x}: {found}")
+            self.shader_counts[
+                "compute programs not run" if isinstance(found, str) else "compute programs translated"
+            ] += 1
+        return found
+
+    def _dispatch(self, event: gpu.Dispatch) -> str:
+        if not event.inline:
+            return "dispatches not carried out: QMD in memory"
+        if self.write is None:
+            return "dispatches not carried out: guest memory not writable"
+        qmd = gpu.Qmd.parse(event.qmd)
+        tr = self.compute(qmd)
+        if isinstance(tr, str):
+            return f"dispatches not carried out: {tr.partition(': ')[0]}"
+        cbufs: dict[int, bytes] = {}
+        for bank in {b.bank for b in tr.bindings if b.kind == "cbuf"} | {
+            b.handle[0] for b in tr.bindings if b.kind == "surface"
+        }:
+            if bank not in qmd.cbufs:
+                return f"dispatches not carried out: constant buffer {bank} not bound"
+            data = self._read_gpu(*qmd.cbufs[bank])
+            if data is None:
+                return "dispatches not carried out: constant buffer not mapped"
+            cbufs[bank] = data + bytes(-len(data) % 16 or (16 if not data else 0))
+        regs = event.regs or {}
+        tic_address = (regs.get(TIC_POOL, 0) & 0xFF) << 32 | regs.get(TIC_POOL + 4, 0)
+        stores = {}
+        for b in tr.bindings:
+            if b.kind != "surface":
+                continue
+            bank, word = b.handle
+            tic = int.from_bytes(cbufs[bank][4 * word : 4 * word + 4], "little") & 0xFFFFF
+            if not tic_address or tic > regs.get(TIC_POOL + 8, 0):
+                return "dispatches not carried out: surface outside its pool"
+            found = self._storage(tic_address + 32 * tic, b)
+            if isinstance(found, str):
+                return f"dispatches not carried out: {found}"
+            stores[b.handle] = found
+        launch = interp.Launch(qmd.grid, cbufs, {handle: found[-1] for handle, found in stores.items()})
+        result = self.renderer.gpu.run(tr, launch)
+        if result.status & translate.STATUS_STEP_LIMIT:
+            self.note("a dispatch stopped at the step limit")
+        for desc, data, linear, surface in stores.values():
+            stored = surface_bytes(surface.data, desc.format.vk, surface.channels)
+            out = surfaces.swizzle(stored + linear[len(stored) :], desc, 0, out=bytearray(data))
+            if not self._write_gpu(desc.address, out):
+                return "dispatches that failed"
+            for key in [key for key in self.textures if key[0] == desc.address]:
+                del self.textures[key]  # read again at the next draw that samples it
+        return "dispatches carried out"
+
+    def _storage(self, tic_address: int, binding: translate.Binding) -> tuple | str:
+        """A storage surface's description, guest bytes, linear bytes of level 0 and the interp.Surface
+        that holds them as a program sees them, or why the dispatch is not carried out."""
+        raw = self._read_gpu(tic_address, 32)
+        if raw is None:
+            return "surface pool not mapped"
+        header = surfaces.TextureHeader.parse(raw)
+        if header.format is None or not header.plausible:
+            return "surface header not valid"
+        desc = header.desc()
+        if desc.format.vk not in _STORE_FORMATS:
+            self.note(f"a storage surface of format {desc.format.name}")
+            return "surface format not handled"
+        cpu = self.resolve(desc.address)
+        if cpu is None:
+            return "surface not mapped"
+        if self.cache.find(cpu) is not None:
+            return "surface is a rendered image"
+        data = self._read_gpu(desc.address, surfaces.surface_size(desc))
+        if data is None:
+            return "surface not mapped"
+        arrayed = binding.dim.endswith("ARRAY")
+        depth = desc.layers if arrayed else desc.depth
+        if desc.width * desc.height * depth * binding.channels > MAX_SURFACE_WORDS:
+            return "surface too large"
+        linear = surfaces.deswizzle(data, desc, 0)
+        used = linear[: vkdraw.linear_size(desc, 0) * (desc.layers if arrayed else 1)]
+        words = surface_words(used, desc.format.vk, binding.channels)
+        surface = interp.Surface(desc.width, desc.height, depth, binding.channels, words)
+        return desc, data, linear, surface
 
     def _clear(self, desc: SurfaceDesc, rect, layer: int, clear: Callable) -> None:
         cpu = self.resolve(desc.address)
@@ -773,6 +971,7 @@ def process_backend(process) -> VulkanBackend | None:
         backend = VulkanBackend(
             resolve=resolve,
             read=lambda address, size: process.cpu.read(address, size),
+            write=lambda address, data: process.cpu.write(address, data),
             frames_dir=getattr(process, "frames_dir", None),
             max_frames=getattr(process, "max_frames", 10),
             frame_step=getattr(process, "frame_step", 150),
