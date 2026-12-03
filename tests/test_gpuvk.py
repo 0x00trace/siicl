@@ -2,6 +2,7 @@
 (lavapipe is enough) and skip without one."""
 
 import struct
+from array import array
 
 import pytest
 
@@ -688,6 +689,36 @@ def test_a_depth_or_a_stencil_clear_keeps_the_other_aspect(renderer, vk_format, 
         for y in range(4) for x in range(4)
     )  # fmt: skip
     assert renderer.read_back(desc) == expected
+
+
+def _words_reference(data, vk_format, channels):  # surface_words as one value at a time
+    n, code = gpuvk._STORE_FORMATS[vk_format]
+    if code == "e":
+        values = array("f", struct.unpack(f"<{len(data) // 2}e", data))
+    elif code == "B":
+        values = array("f", (b / 255 for b in data))
+    else:
+        values = array(code, data)
+    words = array("I", values.tobytes()) if code != "I" else values
+    return [words[i + c] if c < n else 0 for i in range(0, len(words), n) for c in range(channels)]
+
+
+@pytest.mark.parametrize("vk_format", sorted(gpuvk._STORE_FORMATS))
+@pytest.mark.parametrize("channels", [1, 2, 3, 4])
+def test_surface_words_and_bytes_keep_the_channels_they_share(vk_format, channels):
+    n, code = gpuvk._STORE_FORMATS[vk_format]
+    size = {"e": 2, "B": 1}.get(code, 4)
+    data = bytes((i * 37 + 11) % 251 for i in range(6 * n * size))
+    if code in "ef":  # finite values only: a NaN's bits may change on the way
+        data = struct.pack(f"<{6 * n}{code}", *(i / 7 - 2 for i in range(6 * n)))
+    words = gpuvk.surface_words(data, vk_format, channels)
+    assert words == _words_reference(data, vk_format, channels)
+    back = gpuvk.surface_bytes(words, vk_format, channels)
+    kept = min(n, channels)
+    for t in range(6):  # the shared channels come back; the others are 0
+        texel = back[t * n * size : (t + 1) * n * size]
+        assert texel[: kept * size] == data[t * n * size : t * n * size + kept * size]
+        assert texel[kept * size :] == bytes((n - kept) * size)
 
 
 def test_surface_words_round_trip_through_half_floats():
