@@ -296,6 +296,37 @@ def test_a_summary_over_the_same_account_keeps_its_advance_and_takes_the_new_wor
     ]
 
 
+def test_moving_a_sentence_between_summary_and_account_is_no_advance(tmp_path):
+    r = Repo(tmp_path / "repo")
+    doc = lambda note: roadmap_doc("Done", "Done", "In progress", note)  # noqa: E731
+    r.commit("feat: start (#1)", {"docs/roadmap.md": doc("it starts. It draws.\n\nThe game starts.")})
+    r.commit("docs: move a sentence (#2)", {"docs/roadmap.md": doc("it starts.\n\nIt draws. The game starts.")})
+    progress = site.history(r.root)["progress"]
+    assert [(p["pr"], p["text"]) for p in progress] == [(1, "It starts.\n\nIt draws. The game starts.")]
+
+
+def test_finishing_a_milestone_takes_its_new_summary_over_the_same_account(tmp_path):
+    r = Repo(tmp_path / "repo")
+    r.commit(
+        "feat: start (#1)",
+        {
+            "docs/roadmap.md": milestones_doc(
+                (None, [("A", "Done")]), ("it starts.", [("B", "In progress")]), (None, [("C", "Planned")])
+            )
+        },
+    )
+    r.commit(
+        "feat: finish (#2)",
+        {
+            "docs/roadmap.md": milestones_doc(
+                (None, [("A", "Done")]), ("it runs.\n\nIt starts.", [("B", "Done")]), (None, [("C", "Planned")])
+            )
+        },
+    )
+    progress = site.history(r.root)["progress"]
+    assert [(p["pr"], p["milestone"], p["text"]) for p in progress] == [(1, 1, "It runs.\n\nIt starts.")]
+
+
 def test_each_advance_marks_what_is_new_in_it(tmp_path):
     r = Repo(tmp_path / "repo")
     doc = lambda note: roadmap_doc("Done", "Done", "In progress", note)  # noqa: E731

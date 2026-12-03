@@ -595,7 +595,8 @@
     const SHOWN = 3;
     const list = h("ol", { class: "updates", id: "update-list" });
     updates.forEach((u, i) => {
-      const [summary, ...account] = u.paragraphs;
+      // A page cached from before the data had paragraphs gives the note's text alone.
+      const [summary, ...account] = u.paragraphs || [[{ text: u.text, new: false }]];
       const label = "Read the whole account" + (account.flat().some((run) => run.new) ? ", its changes underlined" : "");
       list.append(h("li", { class: "update", hidden: i >= SHOWN },
         h("p", { class: "update-meta" },

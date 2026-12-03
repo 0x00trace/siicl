@@ -78,7 +78,6 @@ PROGRESS_LEAD = "Progress on the sample:"
 STATUS_LEAD = "Status:"
 OLD_SAMPLE_LEAD = re.compile(r"\bOn the sample,\s*")
 RULE_CELL = re.compile(r":?-+:?")
-HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 # A line that ends a progress note: a heading, a table row or a list item.
 NOTE_END = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|\||[-*+][ \t]|\d+[.)][ \t])")
 
@@ -138,8 +137,9 @@ def details(text: str) -> Details:
 
     for line in [*text.splitlines(), ""]:
         if paragraph is not None:
-            # A heading ends the paragraph without a blank line before it, and is read below as a heading.
-            if line.strip() and not HEADING.match(line):
+            # A heading, table row or list item ends the paragraph without a blank line before it, and is read
+            # below as what it is.
+            if line.strip() and not NOTE_END.match(line):
                 paragraph.append(line.strip())
                 continue
             note.append(" ".join(paragraph))

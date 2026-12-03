@@ -309,7 +309,8 @@ def _account(note: str) -> str:
 def _same_note(a: tuple[int, str], b: tuple[int, str]) -> bool:
     """Whether two progress notes say the same thing: a change of case, spacing or paragraph breaks is not an
     advance, and neither is a new summary over the same account."""
-    return a[0] == b[0] and _account(a[1]) == _account(b[1])
+    words = (" ".join(note.split()).casefold() for _, note in (a, b))
+    return a[0] == b[0] and (next(words) == next(words) or _account(a[1]) == _account(b[1]))
 
 
 SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[.!?][)\"'`])\s+")
@@ -439,8 +440,11 @@ def history(root: Path) -> dict:
             # The milestones this commit finished, whose notes are no longer the current one.
             for finished in range(was_current, number) if was_current is not None else ():
                 note = (finished, now_notes[finished]) if finished in now_notes else None
+                # A note the same as the last advance still takes the newer wording (see record).
                 if note is not None and (
-                    finished not in was_notes or not _same_note(note, (finished, was_notes[finished]))
+                    finished not in was_notes
+                    or not _same_note(note, (finished, was_notes[finished]))
+                    or (last_note is not None and _same_note(note, last_note))
                 ):
                     record(c, pr, note)
             was_current, was_notes = number, now_notes
