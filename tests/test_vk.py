@@ -80,6 +80,21 @@ def test_a_device_describes_itself_with_its_vulkan_and_driver_versions():
     assert gpu.description() == "GPU, Vulkan 1.4.303, driver 25.3.1"
 
 
+def test_host_buffers_prefer_cached_memory():
+    gpu = object.__new__(vk.Gpu)
+    gpu.memory = vk.MemoryProperties()
+    flags = [vk.MEMORY_DEVICE_LOCAL, 0x2 | 0x4, 0x2 | 0x4 | 0x8]  # NVIDIA lists write-combined memory first
+    gpu.memory.memoryTypeCount = len(flags)
+    for i, f in enumerate(flags):
+        gpu.memory.memoryTypes[i].propertyFlags = f
+    visible = vk.MEMORY_HOST_VISIBLE | vk.MEMORY_HOST_COHERENT
+    assert gpu._memory_type(0b111, visible) == 1
+    assert gpu._memory_type(0b111, visible, prefer=vk.MEMORY_HOST_CACHED) == 2
+    assert gpu._memory_type(0b011, visible, prefer=vk.MEMORY_HOST_CACHED) == 1  # none cached: any will do
+    with pytest.raises(vk.VulkanError):
+        gpu._memory_type(0b001, visible)
+
+
 def test_shader_clip_distance_is_enabled_when_the_device_has_it():
     assert vk.OPTIONAL_FEATURES["shaderClipDistance"] == 37  # its index in VkPhysicalDeviceFeatures
 

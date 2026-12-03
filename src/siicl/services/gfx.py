@@ -25,6 +25,7 @@ number and by what the sample sends:
 
 from __future__ import annotations
 
+import bisect
 import struct
 
 from siicl import gpuvk
@@ -231,6 +232,9 @@ class GpuMemory:
         self.handles: dict[int, tuple[int, int]] = {}  # handle -> (CPU address, size)
         self.next_handle = 1
         self.mappings: dict[int, dict[int, tuple[int, int, int]]] = {}  # space -> GPU address -> (size, handle, offset)
+        # space -> the GPU addresses its mappings start at, sorted. The mappings of a space never
+        # overlap, so the one that holds an address is the last that starts at or before it.
+        self._starts: dict[int, list[int]] = {}
 
     def create(self, address: int, size: int) -> int:
         handle = self.next_handle
@@ -242,35 +246,55 @@ class GpuMemory:
         self.handles.pop(handle, None)
 
     def map(self, space: int, gpu_address: int, size: int, handle: int, offset: int) -> None:
+        """Maps size bytes at a GPU address to the memory of a handle from offset. It replaces what was
+        mapped there, as a new entry in the GPU's page tables does. An empty range maps nothing."""
+        if size <= 0:
+            return
+        self.unmap(space, gpu_address, size)
         self.mappings.setdefault(space, {})[gpu_address] = (size, handle, offset)
+        bisect.insort(self._starts.setdefault(space, []), gpu_address)
 
     def unmap(self, space: int, gpu_address: int, size: int) -> None:
         """Unmaps a range of GPU addresses, keeping the parts of mappings outside it."""
-        mappings = self.mappings.get(space, {})
+        if size <= 0:
+            return
+        mappings, starts = self.mappings.get(space, {}), self._starts.get(space, [])
         end = gpu_address + size
-        for start, (msize, handle, offset) in list(mappings.items()):
+        # The mappings that overlap the range are next to each other in starts: the last that starts
+        # at or before the range, if it reaches into it, and those that start inside it.
+        lo, hi = max(bisect.bisect_right(starts, gpu_address) - 1, 0), bisect.bisect_left(starts, end)
+        if lo < hi and starts[lo] + mappings[starts[lo]][0] <= gpu_address:
+            lo += 1
+        overlapping = starts[lo:hi]
+        del starts[lo:hi]
+        for start in overlapping:
+            msize, handle, offset = mappings.pop(start)
             mend = start + msize
-            if mend <= gpu_address or start >= end:
-                continue
-            del mappings[start]
             if start < gpu_address:
                 mappings[start] = (gpu_address - start, handle, offset)
+                bisect.insort(starts, start)
             if mend > end:
                 mappings[end] = (mend - end, handle, offset + end - start)
+                bisect.insort(starts, end)
 
     def cpu_address(self, space: int, gpu_address: int) -> int | None:
         """The CPU address a GPU address maps to, or None."""
-        for start, (size, handle, offset) in self.mappings.get(space, {}).items():
-            if start <= gpu_address < start + size and handle in self.handles:
-                return self.handles[handle][0] + offset + gpu_address - start
-        return None
+        extent = self.extent(space, gpu_address)
+        return None if extent is None else extent[0]
 
     def extent(self, space: int, gpu_address: int) -> tuple[int, int] | None:
         """The CPU address of a GPU address and the bytes its mapping covers from there, or None."""
-        for start, (size, handle, offset) in self.mappings.get(space, {}).items():
-            if start <= gpu_address < start + size and handle in self.handles:
-                return self.handles[handle][0] + offset + gpu_address - start, start + size - gpu_address
-        return None
+        starts = self._starts.get(space)
+        if not starts:
+            return None
+        i = bisect.bisect_right(starts, gpu_address) - 1
+        if i < 0:
+            return None
+        start = starts[i]
+        size, handle, offset = self.mappings[space][start]
+        if gpu_address >= start + size or handle not in self.handles:
+            return None
+        return self.handles[handle][0] + offset + gpu_address - start, start + size - gpu_address
 
     def read(self, cpu, gpu_address: int, size: int, space: int | None = None) -> bytes | None:
         """The bytes at a GPU address, read through the CPU's memory, or None if any of them is not

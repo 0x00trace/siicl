@@ -13,13 +13,14 @@ layout, where the draws that sample them read them again; other dispatches are c
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import math
 import struct
 import time
 import zlib
 from array import array
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from dataclasses import astuple, dataclass, replace
 from pathlib import Path
@@ -108,6 +109,59 @@ class Texture:
     epoch: int  # the present count when the bytes were last compared
 
 
+_INDEX_TYPES = {1: "B", 2: "H", 4: "I"}
+
+
+def _index_range(raw: bytes, size: int, restart: int | None) -> tuple[int, int, bytes, int] | None:
+    """The lowest and highest of the indices in `raw`, `size` bytes each, but the restart index;
+    the indices as 32-bit words, with Vulkan's restart index for it; and their number. None when
+    every index is the restart index. Remembered for each buffer's bytes: a game draws the same
+    meshes in each frame, with thousands of indices."""
+    indices = array(_INDEX_TYPES[size], raw)
+    if restart is not None and restart in indices:
+        used = [i for i in indices if i != restart]
+        if not used:
+            return None
+        packed = array("I", (_RESTART if i == restart else i for i in indices))
+        return min(used), max(used), packed.tobytes(), len(indices)
+    if not indices:
+        return None
+    return min(indices), max(indices), indices.tobytes() if size == 4 else array("I", indices).tobytes(), len(indices)
+
+
+class _IndexRanges:
+    """The _index_range results of the index buffers drawn last, kept while their bytes and the packed
+    indices fit in a budget, and their number in a limit (each entry costs Python objects besides its
+    bytes). A buffer that doesn't fit alone is answered but not kept."""
+
+    def __init__(self, budget: int, max_entries: int = 4096) -> None:
+        self.budget, self.max_entries, self.used = budget, max_entries, 0
+        self.entries: OrderedDict[tuple[bytes, int, int | None], tuple[int, int, bytes, int] | None] = OrderedDict()
+
+    @staticmethod
+    def _cost(raw: bytes, found: tuple[int, int, bytes, int] | None) -> int:
+        return len(raw) + (len(found[2]) if found is not None else 0)
+
+    def get(self, raw: bytes, size: int, restart: int | None) -> tuple[int, int, bytes, int] | None:
+        key = (raw, size, restart)
+        if key in self.entries:
+            self.entries.move_to_end(key)
+            return self.entries[key]
+        found = _index_range(raw, size, restart)
+        cost = self._cost(raw, found)
+        if cost <= self.budget:
+            self.entries[key] = found
+            self.used += cost
+            while self.used > self.budget or len(self.entries) > self.max_entries:
+                (old, _, _), dropped = self.entries.popitem(last=False)
+                self.used -= self._cost(old, dropped)
+        return found
+
+
+_INDEX_RANGES = _IndexRanges(budget=64 << 20)
+
+
+@functools.lru_cache(maxsize=4096)
 def _has_brx(data: bytes) -> bool:
     """Whether a program, its header followed by its code, has a BRX (opcode 0x949)."""
     start, size = nvshader.SPH_SIZE, nvshader.INSTRUCTION_SIZE
@@ -205,18 +259,29 @@ def scale_factor(source: tuple[int, int], target: tuple[int, int]) -> int | None
     return tw // sw
 
 
+def _rechannel(values: array, have: int, want: int) -> array:
+    """Texels of `have` values each as texels of `want` values: the first ones kept, the rest 0."""
+    out = array(values.typecode, bytes(values.itemsize * (len(values) // have) * want))
+    for c in range(min(have, want)):
+        out[c::want] = values[c::have]
+    return out
+
+
 def surface_bytes(words, vk_format: int, channels: int) -> bytes:
     """The texels a program stored, `channels` 32-bit words each, in a format of _STORE_FORMATS."""
     n, code = _STORE_FORMATS[vk_format]
     values = array("I", words) if code == "I" else array("f", array("I", words).tobytes())
     if channels != n:
-        values = [values[i + c] if c < channels else 0 for i in range(0, len(values), channels) for c in range(n)]
+        values = _rechannel(values, channels, n)
     if code == "e":
-        values = [
-            x if -HALF_MAX <= x <= HALF_MAX or x != x or abs(x) == math.inf else math.copysign(HALF_MAX, x)
-            for x in values
-        ]
-        return struct.pack(f"<{len(values)}e", *values)
+        try:
+            return struct.pack(f"<{len(values)}e", *values)
+        except OverflowError:  # a finite value beyond the largest half: it saturates
+            values = [
+                x if -HALF_MAX <= x <= HALF_MAX or x != x or abs(x) == math.inf else math.copysign(HALF_MAX, x)
+                for x in values
+            ]
+            return struct.pack(f"<{len(values)}e", *values)
     if code == "B":
         return bytes(0 if x != x else round(min(max(x, 0.0), 1.0) * 255) for x in values)
     return array(code, values).tobytes()
@@ -229,13 +294,16 @@ def surface_words(data: bytes, vk_format: int, channels: int) -> list[int]:
     if code == "e":
         values = array("f", struct.unpack(f"<{len(data) // 2}e", data))
     elif code == "B":
-        values = array("f", (b / 255 for b in data))
+        values = array("f", map(_UNORM8.__getitem__, data))
     else:
         values = array(code, data)
     words = array("I", values.tobytes()) if code != "I" else values
     if channels != n:
-        return [words[i + c] if c < n else 0 for i in range(0, len(words), n) for c in range(channels)]
+        words = _rechannel(words, n, channels)
     return words.tolist()
+
+
+_UNORM8 = array("f", (b / 255 for b in range(256)))  # each 8-bit unorm value as a float
 
 
 def capabilities(module: bytes) -> set[int]:
@@ -577,25 +645,25 @@ class VulkanBackend:
         viewport = (*viewport[:4], min(max(viewport[4], 0.0), 1.0), min(max(viewport[5], 0.0), 1.0))
 
         # The vertices the draw reads: its indices (read, converted or made for a conversion), or a range.
-        first, count, indices = event.first, event.count, None
+        first, count, raw, size = event.first, event.count, None, 4
         base = state.base_vertex if event.indexed else 0
         restart = state.restart_index if state.primitive_restart and event.indexed else None
         if event.indexed:
             if event.inline:
-                indices = list(event.inline[first : first + count])
+                raw = array("I", event.inline[first : first + count]).tobytes()
             else:
                 size = event.index_size
                 raw = self._read_gpu(event.index_address + first * size, count * size)
                 if raw is None:
                     return "draws skipped: index buffer not mapped"
-                indices = list(array({1: "B", 2: "H", 4: "I"}[size], raw))
         if state.conversion is not None:
-            indices = drawstate.convert_indices(indices or list(range(first, first + count)), state.conversion)
-        if indices is not None:
-            used = [i for i in indices if i != restart]
-            if not used:
+            values = array(_INDEX_TYPES[size], raw) if raw is not None else range(first, first + count)
+            raw, size = array("I", drawstate.convert_indices(list(values), state.conversion)).tobytes(), 4
+        if raw is not None:
+            if (found := _INDEX_RANGES.get(raw, size, restart)) is None:
                 return "draws skipped: no vertices"
-            low, high = min(used) + base, max(used) + base
+            low, high, packed, count = found
+            low, high = low + base, high + base
         else:
             low, high = first, first + count - 1
 
@@ -690,7 +758,7 @@ class VulkanBackend:
         if self.trace is not None:
             self.trace.targets([d for d in (*colors, depth) if d is not None])
             self.trace.line(
-                f"draw count {len(indices) if indices is not None else count} x{event.instances} "
+                f"draw count {count} x{event.instances} "
                 f"topology {state.topology} viewport {viewport} scissor {scissor}\n"
                 f"       colors {[d and _describe(d) for d in colors]} depth {depth and _describe(depth)} "
                 f"test {state.depth_test} write {state.depth_write} compare {state.depth_compare} "
@@ -699,9 +767,8 @@ class VulkanBackend:
                 f"programs {[(p.kind, hex(p.address)) for p in state.programs]}"
                 + "".join(f"\n       texture {k}: {text}" for k, text in zip(textures, self._sampled, strict=False))
             )
-        if indices is not None:
-            packed = array("I", (_RESTART if i == restart else i for i in indices)).tobytes()
-            self.renderer.draw(key, count=len(indices), indices=packed, index_size=4, base_vertex=base - shift, **draw)
+        if raw is not None:
+            self.renderer.draw(key, count=count, indices=packed, index_size=4, base_vertex=base - shift, **draw)
         else:
             self.renderer.draw(key, count=count, first=first - shift, **draw)
         for desc in (*colors, depth):
