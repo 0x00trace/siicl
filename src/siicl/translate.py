@@ -270,6 +270,7 @@ def translate_graphics(
     stage: str,
     *,
     step_limit: int = DEFAULT_STEP_LIMIT,
+    clip_enable: int = 0xFF,
 ) -> Translation:
     """Translate a vertex or pixel program to a SPIR-V module of its stage.
 
@@ -287,6 +288,9 @@ def translate_graphics(
     the components of the colour targets the header's output map names, target by target, and the depth
     follows one register after them: the shader stores them to an Output vec4 at Location t for target t
     and to FragDepth. KILL is OpKill. Its storage buffers need fragmentStoresAndAtomics.
+
+    A vertex program writes the clip distances that both its header and `clip_enable` (the 3D class's
+    user clip enable mask) enable to the ClipDistance built-in; the writes to the others are dropped.
     """
     if stage not in ("vertex", "fragment"):
         raise Unsupported(f"{stage} programs are not translated")
@@ -294,7 +298,9 @@ def translate_graphics(
         raise Unsupported(f"the header is of a {header.stage} program, not a {stage} program")
     if stage == "fragment" and header.sample_mask:
         raise Unsupported("a pixel program that writes the sample mask")
-    return _Translator(instructions, None, step_limit, False, header=header, stage=stage).run()
+    tr = _Translator(instructions, None, step_limit, False, header=header, stage=stage)
+    tr.clips = header.clip_distances & clip_enable
+    return tr.run()
 
 
 class _Translator:
@@ -312,6 +318,7 @@ class _Translator:
         self.info = info
         self.header = header
         self.stage = stage
+        self.clips = header.clip_distances if header is not None else 0  # clip distances written to ClipDistance
         self.attrs: dict[tuple[str, object], int] = {}  # (storage, attribute) -> Input or Output variable
         self.step_limit = step_limit
         self.log = log
@@ -398,7 +405,7 @@ class _Translator:
             for i, mask in enumerate(self.header.outputs):
                 if mask:
                     self.attr_var("Output", i)
-            if self.header.clip_distances:
+            if self.clips:
                 self.clip_var()
         elif self.stage == "fragment":
             for i, mask in enumerate(self.header.inputs):
@@ -455,11 +462,11 @@ class _Translator:
         return self.attrs[key]
 
     def clip_var(self) -> int:
-        """The ClipDistance output array, sized to the highest distance the header enables."""
+        """The ClipDistance output array, sized to the highest distance enabled."""
         key = ("Output", "clip_distance")
         if key not in self.attrs:
             m = self.m
-            n = self.header.clip_distances.bit_length()
+            n = self.clips.bit_length()
             m.capability("ClipDistance")
             var = m.variable(m.pointer("Output", m.array(self.f32, n)), "Output")
             m.decorate(var, "BuiltIn", spirv.BUILTIN["ClipDistance"])
@@ -502,6 +509,8 @@ class _Translator:
             k = (address - ATTR_CLIP_DISTANCE) // 4
             if not self.header.clip_distances >> k & 1:
                 raise Unsupported(f"clip distance {k} is not enabled in the header")
+            if not self.clips >> k & 1:
+                return self.clip_sink(), self.f32
             var = self.clip_var()
         elif storage == "Output" and address == ATTR_POINT_SIZE:
             return self.attr_var(storage, "point_size"), self.f32
@@ -512,6 +521,17 @@ class _Translator:
         return self.v("OpAccessChain", m.pointer(storage, self.f32), var, self.u(k)), self.f32
 
     # -- variables ------------------------------------------------------------------------
+
+    def clip_sink(self) -> int:
+        """A Function float variable that the writes to a clip distance that is not enabled go to."""
+        key = ("clip_sink", 0)
+        if key not in self.regs:
+            m = self.m
+            vid = m.id()
+            self.vars += spirv._encode(spirv.OPS["OpVariable"], [m.pointer("Function", self.f32), vid, 7, m.f32(0)])
+            m.name(vid, "clip_sink")
+            self.regs[key] = vid
+        return self.regs[key]
 
     def var(self, kind: str, n: int) -> int:
         """The Function variable for register n of a kind: R, P, UR, UP, or an internal name."""
@@ -704,9 +724,9 @@ class _Translator:
         blocks = list(zip(starts, starts[1:] + [n], strict=True))
         body: list[int] = []
         m.code = body
-        if self.stage == "vertex" and self.header.clip_distances:
+        if self.stage == "vertex" and self.clips:
             var = self.clip_var()
-            for k in range(self.header.clip_distances.bit_length()):
+            for k in range(self.clips.bit_length()):
                 m.op("OpStore", self.v("OpAccessChain", m.pointer("Output", self.f32), var, self.u(k)), m.f32(0))
         header, dispatch, smerge, cont, merge, default = (m.id() for _ in range(6))
         labels = {start: m.id() for start, _ in blocks}
