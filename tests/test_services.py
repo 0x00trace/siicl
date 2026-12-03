@@ -394,10 +394,27 @@ def test_the_display_session_presents_a_frame_and_hands_back_its_fence():
     params = struct.pack("<IHH", 0, 639, 359).ljust(64, b"\0")
     sync = struct.pack("<iIII", -2, 0, 5, 0)
     text, _ = send(p, session, tipc(229, struct.pack("<QB3xI", 0x1234, 2, 1) + params + sync))
-    assert text == (f"vi2 session command 229 (present)(layer 0x1234, slot 2, 1, 640x360, sync {sync.hex()}, frame 1)")
+    assert text == (
+        f"vi2 session command 229 (present)(layer 0x1234, slot 2, recorder 1, 640x360, sync {sync.hex()}, frame 1)"
+    )
     reply = p.cpu.read(p.main_thread.tls, 36)
     assert struct.unpack_from("<IQ", reply, 8) == (0, gfx.DisplaySession.FRAME_SLOTS)
     assert reply[20:36] == sync
+
+
+def test_the_display_session_stamps_each_timestamp_a_recorder_is_asked_for():
+    from siicl.services import gfx
+
+    p = process()
+    session = services.Session(gfx.DisplaySession(p))
+    buffer = p.main_thread.stack_top - 0x1000
+    p.cpu.write(buffer, b"\xff" * 0x40)
+    request = tipc(53, struct.pack("<IQQ", 1, 0b10100, 8), receives=[ipc.Buffer(buffer, 0x40, 0)])
+    text, _ = send(p, session, request)
+    assert text == "vi2 session command 53 (read timestamp recorder)(slot 1, mask 0x14, capacity 8)"
+    assert struct.unpack_from("<IQB", p.cpu.read(p.main_thread.tls, 0x20), 8) == (0, 16, 0)
+    stamps = struct.unpack("<3Q", p.cpu.read(buffer, 24))
+    assert stamps[0] == stamps[1] == p.ticks * 625 // 12 and stamps[2] == 2**64 - 1
 
 
 def test_the_display_session_reserves_timestamp_recorders():

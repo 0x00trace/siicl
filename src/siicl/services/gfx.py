@@ -450,6 +450,22 @@ class DisplaySession(Service):
         call.note(f"{call.arg('I')}")
         return 0
 
+    # Reads a timestamp recorder: the slot (a u32, below the count of command 5), a u64 mask of the
+    # timestamps the client wants, one bit each, and the capacity of the B buffer in u64s. The client
+    # expects one u64 per set bit, in bit order, and reads a u64 after the result, the bytes written, and
+    # a u8, which is 1 while the recorder is still waiting for some of them; it asks again later then.
+    # The SDK's frame history sends it for the frames the window has presented. siicl stamps them all
+    # with the current guest time in nanoseconds, so no timestamp is ever pending.
+    @command(53, "command 53 (read timestamp recorder)")
+    def ReadTimestampRecorder(self, call: Call) -> int:
+        slot, mask, capacity = call.args("IQQ")
+        buffer = call.receive_buffer(0)
+        count = min(mask.bit_count(), capacity, buffer.size // 8)
+        call.note(f"slot {slot}, mask {mask:#x}, capacity {capacity}")
+        call.write(buffer, struct.pack(f"<{count}Q", *[self.process.ticks * 625 // 12] * count))
+        call.push("QB", count * 8, 0)
+        return 0
+
     @command(263, "command 263")
     def Command263(self, call: Call) -> int:
         call.note(repr(call.payload[:12].split(b"\0", 1)[0].decode("ascii", "replace")))
@@ -530,7 +546,8 @@ class DisplaySession(Service):
         return 0
 
     # Presents a frame; the SDK's `NativeWindow::Present` sends it. The request holds the layer handle
-    # (a u64), the frame slot (a u8 at 8), a u32 at 12, 64 bytes of present parameters at 16 (the size of
+    # (a u64), the frame slot (a u8 at 8), the timestamp-recorder slot of the frame (a u32 at 12, which
+    # command 53 reads later), 64 bytes of present parameters at 16 (the size of
     # the image as width - 1 and height - 1, two u16s at 4 in them) and the 16-byte sync handle of the
     # rendering at 80. The reply holds a u64, which the client stores as the layer's free frame slots, and
     # 16 bytes, which it keeps with the frame as the fence that releases the slot. siicl shows no frames:
@@ -543,7 +560,7 @@ class DisplaySession(Service):
         sync = bytes(call.payload[80:96]).ljust(16, b"\0")
         self.presents += 1
         call.note(
-            f"layer {layer:#x}, slot {slot}, {value}, {width + 1}x{height + 1}, sync {sync.hex()}, "
+            f"layer {layer:#x}, slot {slot}, recorder {value}, {width + 1}x{height + 1}, sync {sync.hex()}, "
             f"frame {self.presents}"
         )
         call.push("Q", self.FRAME_SLOTS)
