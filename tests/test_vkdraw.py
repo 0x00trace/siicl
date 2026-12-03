@@ -5,7 +5,7 @@ import struct
 
 import pytest
 
-from siicl import surfaces, vk, vkdraw
+from siicl import spirv, surfaces, vk, vkdraw
 from siicl.surfaces import COLOR_TARGET_FORMATS, DEPTH_TARGET_FORMATS, SurfaceDesc
 
 
@@ -134,3 +134,226 @@ def test_bad_arguments(renderer):
         renderer.clear_depth_stencil(desc, 1.0, 0)
     with pytest.raises(ValueError):
         renderer.read_back(desc, layer=1)
+
+
+# -- draws, with shaders built by siicl.spirv
+
+
+def _shader(model: str, build) -> bytes:
+    """A module whose main runs build(m, v4); build returns the interface variables."""
+    m = spirv.Module()
+    m.capability("Shader")
+    void, v4 = m.void(), m.vector(m.float(), 4)
+    fn = m.val("OpFunction", void, 0, m.function_type(void))
+    m.label()
+    interface = build(m, v4)
+    m.op("OpReturn")
+    m.op("OpFunctionEnd")
+    m.entry_point(fn, "main", interface, model=model)
+    if model == "Fragment":
+        m.execution_mode(fn, "OriginUpperLeft")
+    return m.binary()
+
+
+def _io(m, v4, storage, location=None, builtin=None):
+    var = m.variable(m.pointer(storage, v4), storage)
+    if builtin is not None:
+        m.decorate(var, "BuiltIn", spirv.BUILTIN[builtin])
+    else:
+        m.decorate(var, "Location", location)
+    return var
+
+
+def _copy(m, v4, src, dst):
+    m.op("OpStore", dst, m.val("OpLoad", v4, src))
+
+
+def _vertex_shader(m, v4):
+    """Position from location 0, and location 1 passed on to the fragment shader's location 0."""
+    pos, col = _io(m, v4, "Input", 0), _io(m, v4, "Input", 1)
+    out_pos, out_col = _io(m, v4, "Output", builtin="Position"), _io(m, v4, "Output", 0)
+    _copy(m, v4, pos, out_pos)
+    _copy(m, v4, col, out_col)
+    return [pos, col, out_pos, out_col]
+
+
+def _varying_shader(m, v4):
+    col, out = _io(m, v4, "Input", 0), _io(m, v4, "Output", 0)
+    _copy(m, v4, col, out)
+    return [col, out]
+
+
+def _uniform_shader(m, v4):
+    """The colour is the first member of the uniform block at set 0, binding 0."""
+    uniform = 2  # Uniform storage class
+    block = m.struct(v4)
+    m.decorate(block, "Block")
+    m.member_decorate(block, 0, "Offset", 0)
+    block_ptr = m._type(("ptr", "Uniform", block), "OpTypePointer", uniform, block)
+    member_ptr = m._type(("ptr", "Uniform", v4), "OpTypePointer", uniform, v4)
+    var = m.id()
+    m.globals += spirv._encode(spirv.OPS["OpVariable"], [block_ptr, var, uniform])
+    m.decorate(var, "DescriptorSet", 0)
+    m.decorate(var, "Binding", 0)
+    out = _io(m, v4, "Output", 0)
+    _copy(m, v4, m.val("OpAccessChain", member_ptr, var, m.u32(0)), out)
+    return [var, out]
+
+
+def _texture_shader(m, v4):
+    """Samples the combined image sampler at set 0, binding 1 at the xy of location 0."""
+    f32 = m.float()
+    image, sampled = m.id(), m.id()
+    m.globals += spirv._encode(spirv.OPS["OpTypeImage"], [image, f32, 1, 0, 0, 0, 1, 0])  # 2D, sampled, Unknown
+    m.globals += spirv._encode(27, [sampled, image])  # OpTypeSampledImage
+    var = m.variable(m.pointer("UniformConstant", sampled), "UniformConstant")
+    m.decorate(var, "DescriptorSet", 0)
+    m.decorate(var, "Binding", 1)
+    col, out = _io(m, v4, "Input", 0), _io(m, v4, "Output", 0)
+    value = m.val("OpLoad", v4, col)
+    uv = m.val("OpCompositeConstruct", m.vector(f32, 2), *(m.val("OpCompositeExtract", f32, value, i) for i in (0, 1)))
+    texel = m.id()
+    m.code += spirv._encode(87, [v4, texel, m.val("OpLoad", sampled, var), uv])  # OpImageSampleImplicitLod
+    m.op("OpStore", out, texel)
+    return [var, col, out]
+
+
+VS = _shader("Vertex", _vertex_shader)
+FS_VARYING = _shader("Fragment", _varying_shader)
+FS_UNIFORM = _shader("Fragment", _uniform_shader)
+FS_TEXTURE = _shader("Fragment", _texture_shader)
+VEC4 = surfaces.VK_R32G32B32A32_SFLOAT
+QUAD = (0, 1, 2, 2, 1, 3)
+RED, GREEN, BLUE = (1.0, 0.0, 0.0, 1.0), (0.0, 1.0, 0.0, 1.0), (0.0, 0.0, 1.0, 1.0)
+
+
+@pytest.fixture(scope="module")
+def drawer(renderer):
+    if not renderer.gpu.dynamic_rendering:
+        pytest.skip(f"{renderer.gpu.name} can't draw with dynamic rendering")
+    return renderer
+
+
+def _vertices(points, z=0.0, rgba=RED) -> bytes:
+    return b"".join(struct.pack("<8f", x, y, z, 1.0, *rgba) for x, y in points)
+
+
+def _rect(x0, y0, x1, y1, z=0.0, rgba=RED) -> bytes:
+    """A quad in normalized device coordinates (y down), corners in QUAD's order."""
+    return _vertices([(x0, y0), (x1, y0), (x0, y1), (x1, y1)], z, rgba)
+
+
+def _key(fragment=FS_VARYING, **kw):
+    kw.setdefault("color_formats", (RGBA8.vk,))
+    attributes = (vkdraw.VertexAttribute(0, 0, VEC4, 0), vkdraw.VertexAttribute(1, 0, VEC4, 16))
+    return vkdraw.PipelineKey(VS, fragment, bindings=(vkdraw.VertexBinding(0, 32),), attributes=attributes, **kw)
+
+
+def _target(drawer, width=16, height=16, address=0x100000, rgba=(0.0, 0.0, 0.0, 1.0)):
+    desc = _desc(RGBA8, width, height, address)
+    drawer.clear_color(desc, rgba)
+    return desc
+
+
+def _pixel(data, width, x, y):
+    return tuple(data[(y * width + x) * 4 : (y * width + x) * 4 + 4])
+
+
+def _count(data, rgba):
+    return sum(_pixel(data, 1, i, 0) == rgba for i in range(len(data) // 4))
+
+
+def test_draw_triangle(drawer):
+    target = _target(drawer)
+    tri = _vertices([(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0)])
+    drawer.draw(_key(), count=3, colors=[target], vertices={0: tri})
+    data = drawer.read_back(target)
+    assert _pixel(data, 16, 2, 2) == (255, 0, 0, 255)  # inside, the upper left half
+    assert _pixel(data, 16, 13, 13) == (0, 0, 0, 255)  # outside
+    assert _count(data, (255, 0, 0, 255)) in (120, 136)  # x + y < 15, and the diagonal by the tie-break rule
+
+
+@pytest.mark.parametrize("index_size", [1, 2, 4])
+def test_draw_indexed_quad(drawer, index_size):
+    target = _target(drawer)
+    dummy = _vertices([(0.9, 0.9)], rgba=BLUE)  # skipped by base_vertex
+    quad = dummy + _rect(-0.5, -0.5, 0.5, 0.5, rgba=GREEN)
+    indices = struct.pack(f"<6{'BHI'[index_size // 2]}", *QUAD)
+    key = _key()
+    drawer.draw(
+        key, count=6, colors=[target], vertices={0: quad}, indices=indices, index_size=index_size, base_vertex=1
+    )
+    data = drawer.read_back(target)
+    green = (0, 255, 0, 255)
+    assert _pixel(data, 16, 8, 8) == green and _pixel(data, 16, 4, 4) == green and _pixel(data, 16, 11, 11) == green
+    assert _pixel(data, 16, 3, 8) == (0, 0, 0, 255) and _pixel(data, 16, 12, 12) == (0, 0, 0, 255)
+    assert _count(data, green) == 64
+    assert drawer.pipeline(key) == drawer.pipelines[key]
+
+
+def test_draw_uniform_colour(drawer):
+    target = _target(drawer, 8, 4)
+    key = _key(FS_UNIFORM, descriptors=(vkdraw.Descriptor(0, 0, "uniform"),))
+    uniform = struct.pack("<4f", 0.0, 0.0, 1.0, 1.0)
+    full = _rect(-1.0, -1.0, 1.0, 1.0)
+    indices = struct.pack("<6H", *QUAD)
+    drawer.draw(key, count=6, colors=[target], vertices={0: full}, indices=indices, uniforms={(0, 0): uniform})
+    assert drawer.read_back(target) == bytes([0, 0, 255, 255]) * 32
+
+
+def test_draw_depth_test(drawer):
+    target = _target(drawer)
+    depth = _desc(D32, 16, 16, 0x200000)
+    drawer.clear_depth_stencil(depth, 1.0, 0)
+    key = _key(depth_format=D32.vk, depth_test=True, depth_write=True, depth_compare=vkdraw.COMPARE_LESS)
+    indices = struct.pack("<6H", *QUAD)
+
+    def quad(x0, x1, z, rgba):
+        verts = _rect(x0, -1.0, x1, 1.0, z, rgba)
+        drawer.draw(key, count=6, colors=[target], depth=depth, vertices={0: verts}, indices=indices)
+
+    quad(-1.0, 1.0, 0.5, RED)
+    quad(-1.0, 0.0, 0.75, GREEN)  # behind: fails
+    quad(0.0, 1.0, 0.25, BLUE)  # in front: passes
+    data = drawer.read_back(target)
+    assert _pixel(data, 16, 3, 5) == (255, 0, 0, 255)
+    assert _pixel(data, 16, 12, 5) == (0, 0, 255, 255)
+    depths = struct.unpack("<256f", drawer.read_back(depth))
+    assert depths[16 * 5 + 3] == 0.5 and depths[16 * 5 + 12] == 0.25
+
+
+def test_draw_alpha_blend(drawer):
+    target = _target(drawer, rgba=(0.0, 0.0, 1.0, 1.0))
+    blend = vkdraw.Blend(True, vkdraw.BLEND_SRC_ALPHA, vkdraw.BLEND_ONE_MINUS_SRC_ALPHA)
+    key = _key(blend=(blend,))
+    verts = _rect(-1.0, -1.0, 1.0, 1.0, rgba=(1.0, 0.0, 0.0, 0.25))
+    drawer.draw(key, count=6, colors=[target], vertices={0: verts}, indices=struct.pack("<6H", *QUAD))
+    r, g, b, _ = _pixel(drawer.read_back(target), 16, 7, 7)
+    assert abs(r - 64) <= 1 and g == 0 and abs(b - 191) <= 1
+
+
+def test_draw_texture(drawer):
+    texture = _desc(RGBA8, 2, 2, 0x300000)
+    texels = bytes([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255])
+    drawer.upload(texture, texels)
+    target = _target(drawer, 4, 4)
+    corners = [(-1.0, -1.0, 0.0, 0.0), (1.0, -1.0, 1.0, 0.0), (-1.0, 1.0, 0.0, 1.0), (1.0, 1.0, 1.0, 1.0)]
+    verts = b"".join(struct.pack("<8f", x, y, 0.0, 1.0, u, v, 0.0, 0.0) for x, y, u, v in corners)
+    sampler = vkdraw.Sampler(vkdraw.FILTER_NEAREST, vkdraw.FILTER_NEAREST)
+    key = _key(FS_TEXTURE, descriptors=(vkdraw.Descriptor(0, 1, "texture"),))
+    indices = struct.pack("<6H", *QUAD)
+    drawer.draw(
+        key, count=6, colors=[target], vertices={0: verts}, indices=indices, textures={(0, 1): (texture, sampler)}
+    )
+    data = drawer.read_back(target)
+    assert [_pixel(data, 4, x, y) for x, y in ((0, 0), (3, 0), (0, 3), (3, 3))] == [
+        tuple(texels[i : i + 4]) for i in (0, 4, 8, 12)
+    ]
+
+
+def test_draw_checks_targets(drawer):
+    target = _target(drawer)
+    with pytest.raises(ValueError):
+        drawer.draw(_key(), count=3, colors=[], vertices={0: _vertices([(0, 0)] * 3)})
+    with pytest.raises(ValueError):
+        drawer.draw(_key(depth_format=D32.vk), count=3, colors=[target], vertices={0: _vertices([(0, 0)] * 3)})

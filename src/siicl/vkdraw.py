@@ -9,13 +9,22 @@ Linear bytes are rows of texels (or of compressed blocks) with no padding, in th
 format's own layout. A combined depth-stencil texel is packed into the format's bytes per texel:
 D24_UNORM_S8_UINT holds depth in the low 24 bits and stencil in the high 8 of a little-endian
 word; D32_SFLOAT_S8_UINT holds the float depth in bytes 0-3, stencil in byte 4 and zeros in 5-7.
-Which guest depth layout matches which of these is for the caller to decide."""
+Which guest depth layout matches which of these is for the caller to decide.
+
+A draw (Renderer.draw) runs a graphics pipeline, described by a PipelineKey and built once per
+key, into colour and depth surfaces with Vulkan 1.3 dynamic rendering. Vertex, index and uniform
+data come from host bytes, copied into one host-visible buffer per draw; textures are combined
+image samplers over surfaces. The draw keeps what the attachments held (load and store), so
+clears are separate calls."""
 
 from __future__ import annotations
 
+import ctypes as C
 import struct
-from collections.abc import Sequence
-from ctypes import byref, c_uint32
+from array import array
+from collections.abc import Mapping, Sequence
+from ctypes import addressof, byref, c_float, c_int32, c_uint32, c_uint64
+from dataclasses import dataclass, field
 
 from siicl import surfaces, vk
 from siicl.surfaces import SurfaceDesc
@@ -88,6 +97,150 @@ def _unpack_depth(vk_format: int, data: bytes) -> tuple[bytes, bytes]:
     return bytes(depth), data[4::8]
 
 
+# -- draw state: Vulkan's enum values
+
+TOPOLOGY_POINT_LIST, TOPOLOGY_LINE_LIST, TOPOLOGY_LINE_STRIP = 0, 1, 2
+TOPOLOGY_TRIANGLE_LIST, TOPOLOGY_TRIANGLE_STRIP, TOPOLOGY_TRIANGLE_FAN = 3, 4, 5
+TOPOLOGY_LINE_LIST_ADJACENCY, TOPOLOGY_LINE_STRIP_ADJACENCY = 6, 7
+TOPOLOGY_TRIANGLE_LIST_ADJACENCY, TOPOLOGY_TRIANGLE_STRIP_ADJACENCY, TOPOLOGY_PATCH_LIST = 8, 9, 10
+POLYGON_FILL, POLYGON_LINE, POLYGON_POINT = 0, 1, 2
+CULL_NONE, CULL_FRONT, CULL_BACK, CULL_FRONT_AND_BACK = 0, 1, 2, 3
+FRONT_CCW, FRONT_CW = 0, 1
+COMPARE_NEVER, COMPARE_LESS, COMPARE_EQUAL, COMPARE_LESS_OR_EQUAL = 0, 1, 2, 3
+COMPARE_GREATER, COMPARE_NOT_EQUAL, COMPARE_GREATER_OR_EQUAL, COMPARE_ALWAYS = 4, 5, 6, 7
+STENCIL_KEEP, STENCIL_ZERO, STENCIL_REPLACE, STENCIL_INCREMENT_CLAMP = 0, 1, 2, 3
+STENCIL_DECREMENT_CLAMP, STENCIL_INVERT, STENCIL_INCREMENT_WRAP, STENCIL_DECREMENT_WRAP = 4, 5, 6, 7
+BLEND_ZERO, BLEND_ONE, BLEND_SRC_COLOR, BLEND_ONE_MINUS_SRC_COLOR = 0, 1, 2, 3
+BLEND_DST_COLOR, BLEND_ONE_MINUS_DST_COLOR, BLEND_SRC_ALPHA, BLEND_ONE_MINUS_SRC_ALPHA = 4, 5, 6, 7
+BLEND_DST_ALPHA, BLEND_ONE_MINUS_DST_ALPHA, BLEND_CONSTANT_COLOR, BLEND_ONE_MINUS_CONSTANT_COLOR = 8, 9, 10, 11
+BLEND_CONSTANT_ALPHA, BLEND_ONE_MINUS_CONSTANT_ALPHA, BLEND_SRC_ALPHA_SATURATE = 12, 13, 14
+BLEND_SRC1_COLOR, BLEND_ONE_MINUS_SRC1_COLOR, BLEND_SRC1_ALPHA, BLEND_ONE_MINUS_SRC1_ALPHA = 15, 16, 17, 18
+BLEND_OP_ADD, BLEND_OP_SUBTRACT, BLEND_OP_REVERSE_SUBTRACT, BLEND_OP_MIN, BLEND_OP_MAX = 0, 1, 2, 3, 4
+WRITE_R, WRITE_G, WRITE_B, WRITE_A = 0x1, 0x2, 0x4, 0x8
+FILTER_NEAREST, FILTER_LINEAR = 0, 1
+MIPMAP_NEAREST, MIPMAP_LINEAR = 0, 1
+ADDRESS_REPEAT, ADDRESS_MIRRORED_REPEAT, ADDRESS_CLAMP_TO_EDGE, ADDRESS_CLAMP_TO_BORDER = 0, 1, 2, 3
+ADDRESS_MIRROR_CLAMP_TO_EDGE = 4
+BORDER_FLOAT_TRANSPARENT_BLACK, BORDER_INT_TRANSPARENT_BLACK, BORDER_FLOAT_OPAQUE_BLACK = 0, 1, 2
+BORDER_INT_OPAQUE_BLACK, BORDER_FLOAT_OPAQUE_WHITE, BORDER_INT_OPAQUE_WHITE = 3, 4, 5
+LOD_CLAMP_NONE = 1000.0
+ALIGN = 256  # offset of each block of host data in the per-draw buffer; at least any device's UBO alignment
+
+Viewport = tuple[float, float, float, float, float, float]  # x, y, width, height, min depth, max depth
+
+
+@dataclass(frozen=True)
+class VertexBinding:
+    """A vertex buffer binding: bytes per vertex (or per instance)."""
+
+    binding: int
+    stride: int
+    per_instance: bool = False
+
+
+@dataclass(frozen=True)
+class VertexAttribute:
+    """A vertex shader input location read from a binding, as a VkFormat at a byte offset."""
+
+    location: int
+    binding: int
+    format: int
+    offset: int = 0
+
+
+@dataclass(frozen=True)
+class Blend:
+    """Blending and write mask of one colour target. The default writes the colour unblended."""
+
+    enable: bool = False
+    src_color: int = BLEND_ONE
+    dst_color: int = BLEND_ZERO
+    color_op: int = BLEND_OP_ADD
+    src_alpha: int = BLEND_ONE
+    dst_alpha: int = BLEND_ZERO
+    alpha_op: int = BLEND_OP_ADD
+    write_mask: int = WRITE_R | WRITE_G | WRITE_B | WRITE_A
+
+
+@dataclass(frozen=True)
+class Stencil:
+    """The stencil test and operations of one face."""
+
+    fail: int = STENCIL_KEEP
+    pass_: int = STENCIL_KEEP
+    depth_fail: int = STENCIL_KEEP
+    compare: int = COMPARE_ALWAYS
+    compare_mask: int = 0xFF
+    write_mask: int = 0xFF
+    reference: int = 0
+
+
+@dataclass(frozen=True)
+class Descriptor:
+    """A resource the shaders read: kind "uniform" (a uniform buffer) or "texture" (a combined image
+    sampler), at a descriptor set and binding."""
+
+    set: int
+    binding: int
+    kind: str
+    stages: int = vk.STAGE_VERTEX_BIT | vk.STAGE_FRAGMENT_BIT
+
+
+@dataclass(frozen=True)
+class Sampler:
+    """How a texture is sampled; compare is a COMPARE_* for depth comparison, or None."""
+
+    mag_filter: int = FILTER_LINEAR
+    min_filter: int = FILTER_LINEAR
+    mipmap: int = MIPMAP_NEAREST
+    address: tuple[int, int, int] = (ADDRESS_CLAMP_TO_EDGE,) * 3
+    lod_bias: float = 0.0
+    min_lod: float = 0.0
+    max_lod: float = LOD_CLAMP_NONE
+    compare: int | None = None
+    border: int = BORDER_FLOAT_TRANSPARENT_BLACK
+    unnormalized: bool = False
+
+
+@dataclass(frozen=True)
+class PipelineKey:
+    """Everything a graphics pipeline is built from; equal keys share one pipeline.
+
+    vertex and fragment are SPIR-V modules with entry point "main" (no fragment shader: depth and
+    stencil only). color_formats are the VkFormats of the colour targets, 0 for a target the draw
+    leaves out; depth_format is the depth/stencil target's VkFormat or 0. blend holds one Blend per
+    colour target; missing ones are Blend(). viewports is how many viewports and scissors the
+    shaders use; the draw sets them."""
+
+    vertex: bytes
+    fragment: bytes | None = None
+    color_formats: tuple[int, ...] = ()
+    depth_format: int = 0
+    bindings: tuple[VertexBinding, ...] = ()
+    attributes: tuple[VertexAttribute, ...] = ()
+    descriptors: tuple[Descriptor, ...] = ()
+    topology: int = TOPOLOGY_TRIANGLE_LIST
+    primitive_restart: bool = False
+    polygon_mode: int = POLYGON_FILL
+    cull_mode: int = CULL_NONE
+    front_face: int = FRONT_CCW
+    depth_clamp: bool = False
+    line_width: float = 1.0
+    depth_test: bool = False
+    depth_write: bool = False
+    depth_compare: int = COMPARE_LESS
+    stencil_test: bool = False
+    stencil_front: Stencil = field(default_factory=Stencil)
+    stencil_back: Stencil = field(default_factory=Stencil)
+    blend: tuple[Blend, ...] = ()
+    blend_constants: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    viewports: int = 1
+
+
+def _align(n: int) -> int:
+    return -(-n // ALIGN) * ALIGN
+
+
 class Renderer:
     """Persistent images for render targets and depth buffers on a vk.Gpu, keyed by SurfaceDesc.
 
@@ -98,16 +251,40 @@ class Renderer:
         self.gpu = gpu if gpu is not None else vk.Gpu(validation=validation)
         self.images: dict[tuple, vk.Image] = {}
         self._staging: vk.HostBuffer | None = None
+        self.pipelines: dict[PipelineKey, int] = {}
+        self._modules: dict[bytes, int] = {}
+        self._set_layouts: dict[tuple, int] = {}
+        self._layouts: dict[tuple, tuple[int, list[int]]] = {}
+        self._views: dict[tuple, int] = {}
+        self._samplers: dict[Sampler, int] = {}
+        self._stream: vk.HostBuffer | None = None
 
     def close(self) -> None:
         if self.gpu.device:
-            self.gpu.vk.DeviceWaitIdle(self.gpu.device)
+            v, dev = self.gpu.vk, self.gpu.device
+            v.DeviceWaitIdle(dev)
+            for pipeline in self.pipelines.values():
+                v.DestroyPipeline(dev, pipeline, None)
+            for layout, _ in self._layouts.values():
+                v.DestroyPipelineLayout(dev, layout, None)
+            for set_layout in self._set_layouts.values():
+                v.DestroyDescriptorSetLayout(dev, set_layout, None)
+            for module in self._modules.values():
+                v.DestroyShaderModule(dev, module, None)
+            for view in self._views.values():
+                v.DestroyImageView(dev, view, None)
+            for sampler in self._samplers.values():
+                v.DestroySampler(dev, sampler, None)
+            if self._stream is not None:
+                self._stream.destroy()
             for image in self.images.values():
                 image.destroy()
             if self._staging is not None:
                 self._staging.destroy()
-        self.images.clear()
-        self._staging = None
+        for cache in (self.images, self.pipelines, self._layouts, self._set_layouts, self._modules, self._views):
+            cache.clear()
+        self._samplers.clear()
+        self._staging = self._stream = None
         if self._own_gpu:
             self.gpu.close()
 
@@ -290,3 +467,361 @@ class Renderer:
                 gpu.vk.CmdCopyBufferToImage(cb, staging.handle, image.handle, vk.LAYOUT_TRANSFER_DST, 1, byref(region))
 
         gpu.submit(record)
+
+    # -- pipelines
+
+    def _handle(self, create, info, what: str) -> int:
+        handle = vk.Handle()
+        vk._check(create(self.gpu.device, byref(info), None, byref(handle)), what)
+        return handle.value
+
+    def _module(self, spirv: bytes) -> int:
+        module = self._modules.get(spirv)
+        if module is None:
+            code = C.create_string_buffer(spirv, len(spirv))
+            info = vk.ShaderModuleCreateInfo(vk.ST_SHADER_MODULE, None, 0, len(spirv), C.cast(code, C.c_void_p))
+            module = self._modules[spirv] = self._handle(self.gpu.vk.CreateShaderModule, info, "vkCreateShaderModule")
+        return module
+
+    def _set_layout(self, bindings: tuple[Descriptor, ...]) -> int:
+        set_layout = self._set_layouts.get(bindings)
+        if set_layout is None:
+            arr = (vk.SetLayoutBinding * max(1, len(bindings)))()
+            for i, d in enumerate(bindings):
+                kind = vk.DESCRIPTOR_UNIFORM_BUFFER if d.kind == "uniform" else vk.DESCRIPTOR_COMBINED_IMAGE_SAMPLER
+                arr[i] = vk.SetLayoutBinding(d.binding, kind, 1, d.stages, None)
+            info = vk.SetLayoutCreateInfo(vk.ST_SET_LAYOUT, None, 0, len(bindings), arr)
+            set_layout = self._handle(self.gpu.vk.CreateDescriptorSetLayout, info, "vkCreateDescriptorSetLayout")
+            self._set_layouts[bindings] = set_layout
+        return set_layout
+
+    def _layout(self, descriptors: tuple[Descriptor, ...]) -> tuple[int, list[int]]:
+        """The pipeline layout for a set of descriptors, and its descriptor set layouts (sets 0 to
+        the highest one used; sets in between have empty layouts)."""
+        found = self._layouts.get(descriptors)
+        if found is None:
+            for d in descriptors:
+                if d.kind not in ("uniform", "texture"):
+                    raise ValueError(f"descriptor kind {d.kind!r} is not 'uniform' or 'texture'")
+            count = max((d.set + 1 for d in descriptors), default=0)
+            sets = [
+                tuple(sorted((d for d in descriptors if d.set == s), key=lambda d: d.binding)) for s in range(count)
+            ]
+            set_layouts = [self._set_layout(b) for b in sets]
+            arr = (vk.Handle * max(1, count))(*set_layouts)
+            info = vk.PipelineLayoutCreateInfo(vk.ST_PIPELINE_LAYOUT, None, 0, count, arr, 0, None)
+            layout = self._handle(self.gpu.vk.CreatePipelineLayout, info, "vkCreatePipelineLayout")
+            found = self._layouts[descriptors] = (layout, set_layouts)
+        return found
+
+    def pipeline(self, key: PipelineKey) -> int:
+        """The graphics pipeline of a key, built on first use."""
+        pipeline = self.pipelines.get(key)
+        if pipeline is None:
+            pipeline = self.pipelines[key] = self._create_pipeline(key)
+        return pipeline
+
+    def _create_pipeline(self, key: PipelineKey) -> int:
+        stages = [(vk.STAGE_VERTEX_BIT, key.vertex)] + ([(vk.STAGE_FRAGMENT_BIT, key.fragment)] if key.fragment else [])
+        stage_arr = (vk.ShaderStageCreateInfo * len(stages))(
+            *(vk.ShaderStageCreateInfo(vk.ST_SHADER_STAGE, None, 0, bit, self._module(code), b"main", None)
+              for bit, code in stages)
+        )  # fmt: skip
+        nb, na = len(key.bindings), len(key.attributes)
+        bindings = (vk.VertexBindingDescription * max(1, nb))(
+            *(vk.VertexBindingDescription(b.binding, b.stride, int(b.per_instance)) for b in key.bindings)
+        )
+        attributes = (vk.VertexAttributeDescription * max(1, na))(
+            *(vk.VertexAttributeDescription(a.location, a.binding, a.format, a.offset) for a in key.attributes)
+        )
+        vertex_input = vk.VertexInputStateCreateInfo(vk.ST_VERTEX_INPUT, None, 0, nb, bindings, na, attributes)
+        assembly = vk.InputAssemblyStateCreateInfo(
+            vk.ST_INPUT_ASSEMBLY, None, 0, key.topology, int(key.primitive_restart)
+        )
+        viewport = vk.ViewportStateCreateInfo(vk.ST_VIEWPORT_STATE, None, 0, key.viewports, None, key.viewports, None)
+        raster = vk.RasterizationStateCreateInfo(
+            vk.ST_RASTERIZATION, None, 0, int(key.depth_clamp), 0, key.polygon_mode, key.cull_mode, key.front_face,
+            0, 0.0, 0.0, 0.0, key.line_width,
+        )  # fmt: skip
+        multisample = vk.MultisampleStateCreateInfo(vk.ST_MULTISAMPLE, None, 0, 1, 0, 0.0, None, 0, 0)
+
+        def face(s: Stencil) -> vk.StencilOpState:
+            return vk.StencilOpState(
+                s.fail, s.pass_, s.depth_fail, s.compare, s.compare_mask, s.write_mask, s.reference
+            )
+
+        depth_stencil = vk.DepthStencilStateCreateInfo(
+            vk.ST_DEPTH_STENCIL, None, 0, int(key.depth_test), int(key.depth_write), key.depth_compare, 0,
+            int(key.stencil_test), face(key.stencil_front), face(key.stencil_back), 0.0, 1.0,
+        )  # fmt: skip
+        nc = len(key.color_formats)
+        blends = list(key.blend[:nc]) + [Blend()] * (nc - len(key.blend))
+        attachments = (vk.ColorBlendAttachmentState * max(1, nc))(
+            *(vk.ColorBlendAttachmentState(int(b.enable), b.src_color, b.dst_color, b.color_op, b.src_alpha,
+                                           b.dst_alpha, b.alpha_op, b.write_mask)
+              for b in blends)
+        )  # fmt: skip
+        blend = vk.ColorBlendStateCreateInfo(
+            vk.ST_COLOR_BLEND, None, 0, 0, 0, nc, attachments, (c_float * 4)(*key.blend_constants)
+        )
+        dynamic = (c_int32 * 2)(vk.DYNAMIC_VIEWPORT, vk.DYNAMIC_SCISSOR)
+        dynamic_info = vk.DynamicStateCreateInfo(vk.ST_DYNAMIC_STATE, None, 0, 2, dynamic)
+        formats = (c_int32 * max(1, nc))(*key.color_formats)
+        aspects = _aspect(key.depth_format) if key.depth_format else 0
+        depth_format = key.depth_format if aspects & vk.ASPECT_DEPTH else 0
+        stencil_format = key.depth_format if aspects & vk.ASPECT_STENCIL else 0
+        rendering = vk.PipelineRenderingCreateInfo(
+            vk.ST_PIPELINE_RENDERING, None, 0, nc, formats, depth_format, stencil_format
+        )
+        layout, _ = self._layout(key.descriptors)
+        info = vk.GraphicsPipelineCreateInfo(
+            vk.ST_GRAPHICS_PIPELINE, addressof(rendering), 0, len(stages), stage_arr, addressof(vertex_input),
+            addressof(assembly), None, addressof(viewport), addressof(raster), addressof(multisample),
+            addressof(depth_stencil), addressof(blend), addressof(dynamic_info), layout, 0, 0, 0, -1,
+        )  # fmt: skip
+        pipeline = vk.Handle()
+        create = self.gpu.vk.CreateGraphicsPipelines
+        vk._check(create(self.gpu.device, 0, 1, byref(info), None, byref(pipeline)), "vkCreateGraphicsPipelines")
+        return pipeline.value
+
+    # -- views and samplers
+
+    def _view(self, desc: SurfaceDesc, aspect: int, level: int, levels: int, layer: int, layers: int, kind: int) -> int:
+        key = (self.key(desc), aspect, level, levels, layer, layers, kind)
+        view = self._views.get(key)
+        if view is None:
+            image = self.image(desc)
+            rng = vk.SubresourceRange(aspect, level, levels, layer, layers)
+            info = vk.ImageViewCreateInfo(
+                vk.ST_IMAGE_VIEW, None, 0, image.handle, kind, image.format, (c_int32 * 4)(), rng
+            )
+            view = self._views[key] = self._handle(self.gpu.vk.CreateImageView, info, "vkCreateImageView")
+        return view
+
+    def _sampler(self, sampler: Sampler) -> int:
+        handle = self._samplers.get(sampler)
+        if handle is None:
+            s = sampler
+            info = vk.SamplerCreateInfo(
+                vk.ST_SAMPLER, None, 0, s.mag_filter, s.min_filter, s.mipmap, *s.address, s.lod_bias, 0, 1.0,
+                int(s.compare is not None), s.compare or 0, s.min_lod, s.max_lod, s.border, int(s.unnormalized),
+            )  # fmt: skip
+            handle = self._samplers[sampler] = self._handle(self.gpu.vk.CreateSampler, info, "vkCreateSampler")
+        return handle
+
+    def _texture_view(self, desc: SurfaceDesc) -> int:
+        """A view of every level and layer of a surface, for sampling (depth only for depth-stencil)."""
+        aspect = _aspect(desc.format.vk)
+        if aspect & vk.ASPECT_DEPTH:
+            aspect = vk.ASPECT_DEPTH
+        if desc.depth > 1:
+            kind = vk.VIEW_TYPE_3D
+        else:
+            kind = vk.VIEW_TYPE_2D_ARRAY if desc.layers > 1 else vk.VIEW_TYPE_2D
+        return self._view(desc, aspect, 0, desc.levels, 0, desc.layers, kind)
+
+    def _stream_buffer(self, size: int) -> vk.HostBuffer:
+        if self._stream is None or self._stream.size < size:
+            if self._stream is not None:
+                self._stream.destroy()
+                self._stream = None
+            usage = vk.BUFFER_USAGE | vk.BUFFER_UNIFORM | vk.BUFFER_INDEX | vk.BUFFER_VERTEX
+            self._stream = self.gpu.host_buffer(max(_align(size), 1 << 20), usage=usage)
+        return self._stream
+
+    # -- draws
+
+    def draw(
+        self,
+        key: PipelineKey,
+        *,
+        count: int,
+        colors: Sequence[SurfaceDesc | None] = (),
+        depth: SurfaceDesc | None = None,
+        first: int = 0,
+        instances: int = 1,
+        first_instance: int = 0,
+        vertices: Mapping[int, bytes] | None = None,
+        indices: bytes | None = None,
+        index_size: int = 2,
+        base_vertex: int = 0,
+        uniforms: Mapping[tuple[int, int], bytes] | None = None,
+        textures: Mapping[tuple[int, int], tuple[SurfaceDesc, Sampler]] | None = None,
+        viewports: Sequence[Viewport] | None = None,
+        scissors: Sequence[Rect] | None = None,
+        level: int = 0,
+        layer: int = 0,
+    ) -> None:
+        """Draw count vertices (or indices, with indices given) of key's pipeline into colors and
+        depth, at one mip level and layer of each, and wait for it.
+
+        colors line up with key.color_formats (None where the format is 0). vertices maps a
+        binding of key.bindings to its bytes; indices are index_size-byte (1, 2 or 4) integers.
+        uniforms and textures map (set, binding) of key.descriptors to the uniform block's bytes
+        and to a surface and how to sample it. viewports and scissors default to the whole render
+        area, the smallest extent of the targets, with depth 0 to 1."""
+        gpu = self.gpu
+        if not gpu.dynamic_rendering:
+            raise vk.VulkanError(f"{gpu.name} has no graphics queue with dynamic rendering (Vulkan 1.3)")
+        vertices, uniforms, textures = vertices or {}, uniforms or {}, textures or {}
+        if len(colors) != len(key.color_formats):
+            raise ValueError(f"{len(colors)} colour targets for a pipeline with {len(key.color_formats)}")
+        for i, (desc, fmt) in enumerate(zip(colors, key.color_formats, strict=True)):
+            if (desc.format.vk if desc is not None else 0) != fmt or fmt in _DEPTH_PARTS:
+                raise ValueError(f"colour target {i} does not match the pipeline's VkFormat {fmt}")
+        if (depth.format.vk if depth is not None else 0) != key.depth_format:
+            raise ValueError(f"depth target does not match the pipeline's VkFormat {key.depth_format}")
+        if key.depth_format and key.depth_format not in _DEPTH_PARTS:
+            raise ValueError(f"VkFormat {key.depth_format} is not a depth or stencil format")
+        targets = [d for d in colors if d is not None] + ([depth] if depth is not None else [])
+        if not targets:
+            raise ValueError("a draw needs a colour or depth target")
+        for d in targets:
+            self._check_rect(d, level, layer, None)
+            if d.depth > 1:
+                raise ValueError("3D surfaces can't be draw targets")
+        width = min(level_extent(d, level)[0] for d in targets)
+        height = min(level_extent(d, level)[1] for d in targets)
+        if index_size not in (1, 2, 4):
+            raise ValueError(f"index size {index_size} is not 1, 2 or 4")
+        viewports = list(viewports) if viewports is not None else [(0.0, 0.0, width, height, 0.0, 1.0)] * key.viewports
+        scissors = list(scissors) if scissors is not None else [(0, 0, width, height)] * key.viewports
+        if len(viewports) != key.viewports or len(scissors) != key.viewports:
+            raise ValueError(f"the pipeline uses {key.viewports} viewports and scissors")
+
+        # host data: vertex buffers, indices and uniform blocks, each at an aligned offset
+        blob = bytearray()
+
+        def put(data: bytes) -> int:
+            offset = _align(len(blob))
+            blob.extend(bytes(offset - len(blob)) + data)
+            return offset
+
+        vertex_offsets = []
+        for b in key.bindings:
+            if b.binding not in vertices:
+                raise ValueError(f"no data for vertex binding {b.binding}")
+            vertex_offsets.append((b.binding, put(vertices[b.binding])))
+        index_offset = index_type = None
+        if indices is not None:
+            if index_size == 1:
+                restart = 0xFF if key.primitive_restart else None
+                wide = array("H", (0xFFFF if i == restart else i for i in indices))  # one index per byte
+                indices, index_size = wide.tobytes(), 2
+            index_type = vk.INDEX_TYPE_UINT16 if index_size == 2 else vk.INDEX_TYPE_UINT32
+            index_offset = put(indices)
+
+        # descriptors, and the layout each sampled surface must be in
+        layout, set_layouts = self._layout(key.descriptors)
+        writes, infos, sampled = [], [], []
+        target_keys = {self.key(d) for d in targets}
+        for d in key.descriptors:
+            if d.kind == "uniform":
+                data = uniforms.get((d.set, d.binding))
+                if data is None:
+                    raise ValueError(f"no uniform data for set {d.set} binding {d.binding}")
+                infos.append(vk.DescriptorBufferInfo(0, put(data), max(1, len(data))))
+            else:
+                found = textures.get((d.set, d.binding))
+                if found is None:
+                    raise ValueError(f"no texture for set {d.set} binding {d.binding}")
+                tex, sampler = found
+                if self.key(tex) in target_keys:
+                    raise ValueError("a surface can't be sampled and drawn to in one draw")
+                sampled.append(tex)
+                infos.append(vk.DescriptorImageInfo(self._sampler(sampler), self._texture_view(tex),
+                                                    vk.LAYOUT_SHADER_READ_ONLY))  # fmt: skip
+            writes.append(d)
+        stream = self._stream_buffer(max(1, len(blob)))
+        stream.write(bytes(blob))
+        buffer = getattr(stream.handle, "value", stream.handle)
+        for info in infos:
+            if isinstance(info, vk.DescriptorBufferInfo):
+                info.buffer = buffer
+
+        v, dev = gpu.vk, gpu.device
+        pool = vk.Handle()
+        try:
+            descriptor_sets = (vk.Handle * max(1, len(set_layouts)))()
+            if set_layouts:
+                n_uniform = sum(d.kind == "uniform" for d in key.descriptors)
+                sizes = (vk.PoolSize * 2)(
+                    vk.PoolSize(vk.DESCRIPTOR_UNIFORM_BUFFER, max(1, n_uniform)),
+                    vk.PoolSize(vk.DESCRIPTOR_COMBINED_IMAGE_SAMPLER, max(1, len(key.descriptors) - n_uniform)),
+                )
+                pool_info = vk.PoolCreateInfo(vk.ST_POOL, None, 0, len(set_layouts), 2, sizes)
+                vk._check(v.CreateDescriptorPool(dev, byref(pool_info), None, byref(pool)), "vkCreateDescriptorPool")
+                arr = (vk.Handle * len(set_layouts))(*set_layouts)
+                alloc = vk.SetAllocateInfo(vk.ST_SET_ALLOCATE, None, pool, len(set_layouts), arr)
+                vk._check(v.AllocateDescriptorSets(dev, byref(alloc), descriptor_sets), "vkAllocateDescriptorSets")
+            if writes:
+                warr = (vk.WriteDescriptorSet * len(writes))()
+                for i, (d, info) in enumerate(zip(writes, infos, strict=True)):
+                    uniform = d.kind == "uniform"
+                    warr[i] = vk.WriteDescriptorSet(
+                        vk.ST_WRITE_SET, None, descriptor_sets[d.set], d.binding, 0, 1,
+                        vk.DESCRIPTOR_UNIFORM_BUFFER if uniform else vk.DESCRIPTOR_COMBINED_IMAGE_SAMPLER,
+                        None if uniform else C.pointer(info), C.pointer(info) if uniform else None, None,
+                    )  # fmt: skip
+                v.UpdateDescriptorSets(dev, len(writes), warr, 0, None)
+            pipeline = self.pipeline(key)
+
+            def attachment(view: int, image_layout: int) -> vk.RenderingAttachmentInfo:
+                return vk.RenderingAttachmentInfo(
+                    vk.ST_RENDERING_ATTACHMENT, None, view, image_layout, 0, 0, 0, vk.LOAD_OP_LOAD, vk.STORE_OP_STORE,
+                    (c_uint32 * 4)(),
+                )  # fmt: skip
+
+            color_arr = (vk.RenderingAttachmentInfo * max(1, len(colors)))(
+                *(attachment(self._view(d, vk.ASPECT_COLOR, level, 1, layer, 1, vk.VIEW_TYPE_2D) if d else 0,
+                             vk.LAYOUT_COLOR_ATTACHMENT)
+                  for d in colors)
+            )  # fmt: skip
+            aspects = _aspect(depth.format.vk) if depth is not None else 0
+            depth_info = (
+                attachment(
+                    self._view(depth, aspects, level, 1, layer, 1, vk.VIEW_TYPE_2D), vk.LAYOUT_DEPTH_STENCIL_ATTACHMENT
+                )
+                if depth is not None
+                else None
+            )
+            area = vk.Rect2D(vk.Offset2D(0, 0), vk.Extent2D(width, height))
+            rendering = vk.RenderingInfo(
+                vk.ST_RENDERING_INFO, None, 0, area, 1, 0, len(colors), color_arr,
+                addressof(depth_info) if aspects & vk.ASPECT_DEPTH else None,
+                addressof(depth_info) if aspects & vk.ASPECT_STENCIL else None,
+            )  # fmt: skip
+            vp_arr = (vk.Viewport * len(viewports))(*(vk.Viewport(*map(float, vp)) for vp in viewports))
+            sc_arr = (vk.Rect2D * len(scissors))(
+                *(vk.Rect2D(vk.Offset2D(x, y), vk.Extent2D(w, h)) for x, y, w, h in scissors)
+            )
+
+            def record(cb):
+                for d in colors:
+                    if d is not None:
+                        gpu.barrier(cb, self.image(d), vk.LAYOUT_COLOR_ATTACHMENT, vk.ASPECT_COLOR)
+                if depth is not None:
+                    gpu.barrier(cb, self.image(depth), vk.LAYOUT_DEPTH_STENCIL_ATTACHMENT, aspects)
+                for tex in sampled:
+                    gpu.barrier(cb, self.image(tex), vk.LAYOUT_SHADER_READ_ONLY, _aspect(tex.format.vk))
+                v.CmdBeginRendering(cb, byref(rendering))
+                v.CmdBindPipeline(cb, vk.BIND_POINT_GRAPHICS, pipeline)
+                v.CmdSetViewport(cb, 0, len(viewports), vp_arr)
+                v.CmdSetScissor(cb, 0, len(scissors), sc_arr)
+                if set_layouts:
+                    v.CmdBindDescriptorSets(
+                        cb, vk.BIND_POINT_GRAPHICS, layout, 0, len(set_layouts), descriptor_sets, 0, None
+                    )
+                for binding, offset in vertex_offsets:
+                    v.CmdBindVertexBuffers(cb, binding, 1, byref(vk.Handle(buffer)), byref(c_uint64(offset)))
+                if index_offset is not None:
+                    v.CmdBindIndexBuffer(cb, buffer, index_offset, index_type)
+                    v.CmdDrawIndexed(cb, count, instances, first, base_vertex, first_instance)
+                else:
+                    v.CmdDraw(cb, count, instances, first, first_instance)
+                v.CmdEndRendering(cb)
+
+            gpu.submit(record)
+        finally:
+            if pool.value:
+                v.DestroyDescriptorPool(dev, pool, None)
