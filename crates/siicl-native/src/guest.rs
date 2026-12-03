@@ -3,6 +3,11 @@
 //!
 //! The Python side keeps the host memory alive while it is mapped and tells this table of every
 //! map and unmap, so a guest address always leads to live memory or to nothing.
+//!
+//! The guest's CPU writes the same memory outside Rust. The boot runs the GPU between the guest's
+//! time slices, so the guest doesn't run while a `slice` of its memory is borrowed: `map`'s caller
+//! promises that. Rust writes it only through `write`, which takes the table exclusively, so no
+//! slice is borrowed meanwhile.
 
 /// One range of guest addresses and the host memory behind it.
 #[derive(Debug, Clone, Copy)]
@@ -13,6 +18,7 @@ struct Block {
 }
 
 impl Block {
+    /// The first address past the block, which `map` checked fits in a u64.
     fn end(&self) -> u64 {
         self.start + self.size
     }
@@ -26,22 +32,30 @@ pub struct GuestMemory {
 
 impl GuestMemory {
     /// Map `size` bytes at guest address `start` onto host memory at `host`, replacing what was
-    /// mapped there.
+    /// mapped there. Returns false, and maps nothing, when the range runs past the last address.
     ///
     /// # Safety
     /// `host` must point to `size` bytes that stay allocated, and that nothing else frees or
-    /// moves, until this range is unmapped.
-    pub unsafe fn map(&mut self, start: u64, size: u64, host: *mut u8) {
+    /// moves, until this range is unmapped. Nothing may write them while a `slice` of them is
+    /// borrowed, and Rust code must not reach them but through this table.
+    pub unsafe fn map(&mut self, start: u64, size: u64, host: *mut u8) -> bool {
+        if start.checked_add(size).is_none() {
+            return false;
+        }
         if size == 0 {
-            return;
+            return true;
         }
         self.unmap(start, size);
         let i = self.blocks.partition_point(|b| b.start < start);
         self.blocks.insert(i, Block { start, size, host });
+        true
     }
 
     /// Unmap a range of guest addresses, keeping the parts of blocks outside it.
     pub fn unmap(&mut self, start: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
         let end = start.saturating_add(size);
         let mut kept = Vec::new();
         self.blocks.retain(|b| {
@@ -81,7 +95,7 @@ impl GuestMemory {
     /// The host memory behind `len` bytes at `address`, when one block holds all of them.
     pub fn slice(&self, address: u64, len: usize) -> Option<&[u8]> {
         let b = self.find(address)?;
-        if address + len as u64 > b.end() {
+        if address.checked_add(u64::try_from(len).ok()?)? > b.end() {
             return None;
         }
         // SAFETY: the bytes are inside the block, whose memory map() said stays alive.
@@ -108,7 +122,9 @@ impl GuestMemory {
 
     /// Whether every byte of `len` bytes at `address` is mapped.
     pub fn mapped(&self, mut address: u64, len: u64) -> bool {
-        let end = address + len;
+        let Some(end) = address.checked_add(len) else {
+            return false;
+        };
         while address < end {
             let Some(b) = self.find(address) else {
                 return false;
@@ -120,21 +136,19 @@ impl GuestMemory {
 
     /// Write `data` at `address`, across blocks. Returns false, and writes nothing, when any of
     /// the bytes is not mapped.
-    pub fn write(&self, mut address: u64, mut data: &[u8]) -> bool {
+    pub fn write(&mut self, mut address: u64, mut data: &[u8]) -> bool {
         if !self.mapped(address, data.len() as u64) {
             return false;
         }
         while !data.is_empty() {
             let b = self.find(address).expect("checked above");
             let n = data.len().min((b.end() - address) as usize);
-            // SAFETY: the n bytes are inside the block's live memory; the guest's memory is plain
-            // bytes that the CPU backends also write through raw pointers.
+            // SAFETY: the n bytes are inside the block's live memory, which no slice borrows while
+            // the table is held exclusively; the guest's memory is plain bytes that the CPU
+            // backends also write through raw pointers. A copy that allows overlap, in case `data`
+            // was read from guest memory by other means.
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    b.host.add((address - b.start) as usize),
-                    n,
-                );
+                std::ptr::copy(data.as_ptr(), b.host.add((address - b.start) as usize), n);
             }
             data = &data[n..];
             address += n as u64;
@@ -190,5 +204,35 @@ mod tests {
         assert_eq!(m.slice(0x40000, 1), Some(&[0u8][..]));
         assert_eq!(m.slice(0x40800, 1), Some(&[7u8][..]));
         assert!(!m.mapped(0x41800, 0x800));
+    }
+
+    #[test]
+    fn ranges_past_the_last_address_are_refused() {
+        let mut a = vec![5u8; 0x100];
+        let mut m = GuestMemory::default();
+        // SAFETY: as above.
+        unsafe {
+            assert!(!m.map(u64::MAX - 0x10, 0x100, a.as_mut_ptr()));
+            assert!(
+                !m.map(u64::MAX - 0xff, 0x100, a.as_mut_ptr()),
+                "ends at 2^64"
+            );
+            assert!(m.map(u64::MAX - 0x100, 0x100, a.as_mut_ptr()));
+        }
+        assert!(m.mapped(u64::MAX - 0x100, 0x100));
+        assert!(!m.mapped(u64::MAX - 0x100, u64::MAX), "wraps");
+        assert!(m.slice(u64::MAX - 0x100, usize::MAX).is_none(), "wraps");
+        assert_eq!(m.slice(u64::MAX - 2, 2), Some(&[5u8, 5][..]));
+        assert!(!m.write(u64::MAX - 2, &[1, 2, 3]));
+    }
+
+    #[test]
+    fn an_empty_unmap_changes_nothing() {
+        let mut a = vec![3u8; 0x2000];
+        let mut m = GuestMemory::default();
+        // SAFETY: as above.
+        unsafe { m.map(0x10000, 0x2000, a.as_mut_ptr()) };
+        m.unmap(0x11000, 0);
+        assert_eq!(m.slice(0x10ffe, 4), Some(&[3u8; 4][..]), "still one block");
     }
 }
