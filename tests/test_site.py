@@ -108,7 +108,7 @@ class Repo:
                 target.unlink()
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(text)
+                target.write_text(text, encoding="utf-8")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", message, date=self.next_date())
         return self.git("rev-parse", "HEAD").strip()
@@ -316,7 +316,7 @@ def test_two_stages_of_one_name_stay_two(tmp_path):
 
 
 def test_deleting_and_restoring_the_roadmap_are_roadmap_commits(repo):
-    doc = (repo.root / "docs" / "roadmap.md").read_text()
+    doc = (repo.root / "docs" / "roadmap.md").read_text(encoding="utf-8")
     repo.commit("chore: drop the roadmap (#6)", {"docs/roadmap.md": None})
     repo.commit("revert: restore the roadmap (#7)", {"docs/roadmap.md": doc})
     past = site.history(repo.root)
@@ -510,7 +510,7 @@ def test_repo_url_prefers_the_option_then_github_actions_then_origin(repo):
 def test_build_writes_the_page_with_its_data(repo, tmp_path):
     out = tmp_path / "site"
     data = site.build(repo.root, out, REPO)
-    page = (out / "index.html").read_text()
+    page = (out / "index.html").read_text(encoding="utf-8")
     assert "{{" not in page
     assert "<title>SIICL: The first frame</title>" in page
     assert (
@@ -544,7 +544,7 @@ def test_inlined_data_cannot_close_its_script_element(repo, tmp_path):
         "docs(roadmap): an awkward cell (#6)", {"docs/roadmap.md": roadmap_doc("Done", "Done", "Done", "x.", work=work)}
     )
     site.build(repo.root, tmp_path / "site", REPO)
-    raw = DATA.search((tmp_path / "site" / "index.html").read_text()).group(1)
+    raw = DATA.search((tmp_path / "site" / "index.html").read_text(encoding="utf-8")).group(1)
     assert "<" not in raw and ">" not in raw and "&" not in raw
     assert json.loads(raw)["milestones"][0]["stages"][0]["work"] == work
 
@@ -553,7 +553,7 @@ def test_assets_make_no_request_to_another_host():
     checked = 0
     for asset in site.ASSETS.rglob("*"):
         if asset.suffix in {".html", ".css", ".js", ".svg"}:
-            text = asset.read_text()
+            text = asset.read_text(encoding="utf-8")
             assert set(URL.findall(text)) <= NAMESPACES, asset.name
             assert not re.search(r"""(?:src|href)=["']?//|url\(\s*["']?(?:https?:)?//|@import""", text), asset.name
             checked += 1
@@ -562,7 +562,7 @@ def test_assets_make_no_request_to_another_host():
 
 def test_built_page_links_only_into_the_repository(repo, tmp_path):
     site.build(repo.root, tmp_path / "site", REPO)
-    page = (tmp_path / "site" / "index.html").read_text()
+    page = (tmp_path / "site" / "index.html").read_text(encoding="utf-8")
     assert {u for u in URL.findall(page) if not u.startswith(REPO + "/") and u != REPO} <= NAMESPACES
 
 
@@ -576,13 +576,15 @@ def test_cli_builds_the_site(repo, tmp_path, monkeypatch, capsys):
 
 def test_cli_reports_a_folder_that_is_not_a_repository(tmp_path, monkeypatch, capsys):
     (tmp_path / "docs").mkdir()
-    (tmp_path / "docs" / "roadmap.md").write_text(roadmap_doc("Done", "Done", "Planned", "it starts."))
+    (tmp_path / "docs" / "roadmap.md").write_text(
+        roadmap_doc("Done", "Done", "Planned", "it starts."), encoding="utf-8"
+    )
     monkeypatch.setattr(paths, "project_root", lambda: tmp_path)
     assert cli.main(["site", "--out", str(tmp_path / "out")]) == 1
     assert "git log failed" in capsys.readouterr().err
 
 
 def test_the_current_roadmap_must_be_readable(repo, tmp_path):
-    (repo.root / "docs" / "roadmap.md").write_text(roadmap_doc("Done", "Done", "Started", "x."))
+    (repo.root / "docs" / "roadmap.md").write_text(roadmap_doc("Done", "Done", "Started", "x."), encoding="utf-8")
     with pytest.raises(roadmap.RoadmapError, match="unknown status"):
         site.build(repo.root, tmp_path / "site", REPO)

@@ -3,9 +3,10 @@
 `Gpu().run(translation, launch)` creates the buffers and storage images that a
 siicl.translate Translation names, fills them from an siicl.interp Launch,
 dispatches the grid and copies the results back into the launch's surfaces,
-the same way siicl.interp.run changes them. It calls the system's libvulkan
-through ctypes (pacman packages vulkan-icd-loader and a GPU driver), so it
-needs no Python packages.
+the same way siicl.interp.run changes them. It calls the system's Vulkan
+loader through ctypes (libvulkan.so.1 from pacman package vulkan-icd-loader on
+Linux, vulkan-1.dll from the GPU driver on Windows), so it needs no Python
+packages.
 
 `Gpu` also creates objects that outlive a call (`create_image`, `host_buffer`)
 and runs one-off command buffers (`submit`, `barrier`) for siicl.vkdraw.
@@ -18,6 +19,7 @@ import struct
 from ctypes import POINTER, Structure, byref, c_char_p, c_float, c_int32, c_size_t, c_uint32, c_uint64, c_void_p
 from dataclasses import dataclass, field
 
+from siicl import paths
 from siicl.interp import Launch, Surface
 from siicl.translate import STATUS_WORDS, Translation
 
@@ -675,14 +677,20 @@ _VOID = {
 _LATE = {"vkCmdBeginRendering", "vkCmdEndRendering"}
 
 
+def loader_name() -> str:
+    """The file name of the system's Vulkan loader."""
+    return "vulkan-1.dll" if paths.WINDOWS else "libvulkan.so.1"
+
+
 class _Vk:
     """The Vulkan functions, with their argument types, from the system loader."""
 
     def __init__(self) -> None:
         try:
-            self._lib = C.CDLL("libvulkan.so.1")
+            self._lib = C.CDLL(loader_name())
         except OSError as err:
-            raise VulkanError(f"libvulkan.so.1 not found ({err}); install vulkan-icd-loader") from err
+            hint = "install a GPU driver with Vulkan" if paths.WINDOWS else "install vulkan-icd-loader"
+            raise VulkanError(f"{loader_name()} not found ({err}); {hint}") from err
         for name in _SIGNATURES:
             if name not in _LATE:
                 setattr(self, name[2:], self._function(name))
@@ -701,7 +709,7 @@ class _Vk:
         try:
             fn = self._function(name)
         except AttributeError:
-            raise VulkanError(f"libvulkan.so.1 has no {name}; it needs a Vulkan 1.3 loader") from None
+            raise VulkanError(f"{loader_name()} has no {name}; it needs a Vulkan 1.3 loader") from None
         setattr(self, attr, fn)
         return fn
 
@@ -777,6 +785,17 @@ class HostBuffer:
 class Gpu:
     """A Vulkan device with a compute queue. Use as a context manager, or call close()."""
 
+    def description(self) -> str:
+        """The device's name, the Vulkan version it supports and its driver's version, for logs."""
+        v = self.api_version
+        api = f"Vulkan {v >> 22 & 0x7F}.{v >> 12 & 0x3FF}.{v & 0xFFF}"
+        d = self.driver_version
+        if self.vendor == 0x10DE:  # NVIDIA: 10 bits major, 8 minor, 8 secondary, 6 tertiary
+            driver = f"{d >> 22}.{d >> 14 & 0xFF:02d}"
+        else:
+            driver = f"{d >> 22}.{d >> 12 & 0x3FF}.{d & 0xFFF}"
+        return f"{self.name}, {api}, driver {driver}"
+
     def __init__(self, *, validation: bool = False) -> None:
         self.vk = vk = _Vk()
         self._alive: list = []  # objects that must outlive a call
@@ -798,8 +817,9 @@ class Gpu:
             vendor, _, dtype = struct.unpack_from("<III", props.raw, 8)
             name = props.raw[20:276].split(b"\0")[0].decode()
             if best is None or dtype == DEVICE_TYPE_DISCRETE:
-                best = (dev, name, vendor, struct.unpack_from("<I", props.raw, 0)[0])
-        self.physical, self.name, self.vendor, self.api_version = best  # vendor: the PCI vendor ID
+                best = (dev, name, vendor, *struct.unpack_from("<II", props.raw, 0))
+        # vendor: the PCI vendor ID; driver_version: in the vendor's own encoding
+        self.physical, self.name, self.vendor, self.api_version, self.driver_version = best
         nfam = c_uint32()
         vk.GetPhysicalDeviceQueueFamilyProperties(self.physical, byref(nfam), None)
         families = (QueueFamilyProperties * nfam.value)()

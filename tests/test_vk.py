@@ -61,6 +61,24 @@ def test_a_vulkan_1_2_loader_opens_without_the_entry_points_of_draws(monkeypatch
         functions.NoSuchFunction  # noqa: B018
 
 
+@pytest.mark.parametrize(("windows", "name"), [(False, "libvulkan.so.1"), (True, "vulkan-1.dll")])
+def test_the_vulkan_loader_has_the_platforms_file_name(monkeypatch, windows, name):
+    monkeypatch.setattr(vk.paths, "WINDOWS", windows)
+    assert vk.loader_name() == name
+    monkeypatch.setattr(vk.C, "CDLL", lambda name: (_ for _ in ()).throw(OSError("missing")))
+    with pytest.raises(vk.VulkanError, match=rf"{name} not found"):
+        vk._Vk()
+
+
+def test_a_device_describes_itself_with_its_vulkan_and_driver_versions():
+    gpu = object.__new__(vk.Gpu)
+    gpu.name, gpu.api_version = "GPU", (1 << 22) | (4 << 12) | 303
+    gpu.vendor, gpu.driver_version = 0x10DE, (621 << 22) | (47 << 14)  # NVIDIA's encoding
+    assert gpu.description() == "GPU, Vulkan 1.4.303, driver 621.47"
+    gpu.vendor, gpu.driver_version = 0x10005, (25 << 22) | (3 << 12) | 1  # Mesa's: Vulkan's encoding
+    assert gpu.description() == "GPU, Vulkan 1.4.303, driver 25.3.1"
+
+
 def test_shader_clip_distance_is_enabled_when_the_device_has_it():
     assert vk.OPTIONAL_FEATURES["shaderClipDistance"] == 37  # its index in VkPhysicalDeviceFeatures
 

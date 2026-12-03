@@ -92,7 +92,11 @@ class Trace:
         self.folder, self.renderer, self.presents = paths.ensure_outside_repo(Path(folder)), renderer, presents
         self.folder.mkdir(parents=True, exist_ok=True)
         self.log = open(
-            self.log_path(self.folder), "w", opener=lambda path, flags: os.open(path, flags | _NOFOLLOW, 0o666)
+            self.log_path(self.folder),
+            "w",
+            encoding="utf-8",
+            newline="\n",
+            opener=lambda path, flags: os.open(path, flags | _NOFOLLOW, 0o666),
         )
         self.index, self.present = 0, 1
         self.pending: dict[tuple, SurfaceDesc] = {}  # the targets of the pass being drawn
