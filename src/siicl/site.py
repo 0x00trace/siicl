@@ -10,6 +10,7 @@ The page itself (index.html, style.css, app.js, the font and the icon) is in sit
 
 from __future__ import annotations
 
+import difflib
 import html
 import json
 import os
@@ -250,7 +251,7 @@ def _parse(text: str | None) -> list[roadmap.Milestone] | None:
 
 
 def _progress_note(text: str | None, milestones: list[roadmap.Milestone] | None) -> tuple[int, str] | None:
-    """The progress paragraph of the current milestone, or None when it has none yet.
+    """The progress note of the current milestone, or None when it has none yet.
 
     Only when the stage tables can't be read, as in older documents, is there no current milestone; then it is
     the paragraph of the first milestone that has one.
@@ -298,19 +299,94 @@ def _stage_events(sha: str, before: StageStates, after: StageStates) -> list[dic
     return events
 
 
+def _account(note: str) -> str:
+    """What a progress note tells beyond its summary, casefolded on one line: the paragraphs after its first, or
+    its only one."""
+    paragraphs = note.split("\n\n")
+    return " ".join(" ".join(paragraphs[1:] or paragraphs).split()).casefold()
+
+
 def _same_note(a: tuple[int, str], b: tuple[int, str]) -> bool:
-    """Whether two progress notes say the same thing: a change of case or spacing is not an advance."""
-    return a[0] == b[0] and " ".join(a[1].split()).casefold() == " ".join(b[1].split()).casefold()
+    """Whether two progress notes say the same thing: a change of case, spacing or paragraph breaks is not an
+    advance, and neither is a new summary over the same account."""
+    return a[0] == b[0] and _account(a[1]) == _account(b[1])
+
+
+SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[.!?][)\"'`])\s+")
+
+
+def sentences(paragraph: str) -> list[str]:
+    """The sentences of a paragraph of plain text."""
+    return [s for s in SENTENCE_END.split(paragraph) if s]
+
+
+SIMILAR = 0.5
+"""How alike a sentence and one of the note before must be, as difflib's ratio of their words, to be one edited."""
+
+
+def _word(word: str) -> str:
+    """A word as the comparison sees it: without the punctuation around it, and casefolded."""
+    return word.strip(".,;:!?()\"'").casefold()
+
+
+def _new_words(words: list[str], old: list[list[str]]) -> list[bool]:
+    """Which words of a sentence are new: none when the note before has the sentence, the words that changed
+    when it has a sentence like it (see SIMILAR), and else all of them."""
+    keys = [_word(w) for w in words]
+    best, ratio = None, SIMILAR
+    for sentence in old:
+        if sentence == keys:
+            return [False] * len(words)
+        m = difflib.SequenceMatcher(None, sentence, keys, autojunk=False)
+        if m.real_quick_ratio() >= ratio and m.quick_ratio() >= ratio and m.ratio() >= ratio:
+            best, ratio = m, m.ratio()
+    new = [True] * len(words)
+    for tag, _, _, j1, j2 in best.get_opcodes() if best else ():
+        if tag == "equal":
+            new[j1:j2] = [False] * (j2 - j1)
+    # A single old word between two changes, such as "the", reads as part of one change.
+    for i in range(1, len(words) - 1):
+        if new[i - 1] and new[i + 1]:
+            new[i] = True
+    return new
+
+
+def marked(before: str | None, note: str) -> list[list[dict]]:
+    """The paragraphs of a progress note, each as runs of its words, with whether each run is new: not in the
+    note before it. With no note before it, nothing is new.
+
+    A sentence the note before has, in any paragraph, is old. In a sentence like one of the note before, the
+    words that changed are new. Any other sentence is new as a whole, so the words it shares with the note
+    before by chance, such as "the" or "GPU", don't break it up.
+    """
+    old = (
+        None if before is None else [[_word(w) for w in s.split()] for p in before.split("\n\n") for s in sentences(p)]
+    )
+    paragraphs = []
+    for paragraph in note.split("\n\n"):
+        runs: list[dict] = []
+        for sentence in sentences(paragraph):
+            words = sentence.split()
+            for word, new in zip(words, [False] * len(words) if old is None else _new_words(words, old), strict=True):
+                if runs and runs[-1]["new"] == new:
+                    runs[-1]["text"] += " " + word
+                else:
+                    runs.append({"text": word, "new": new})
+        paragraphs.append(runs)
+    return paragraphs
 
 
 def history(root: Path) -> dict:
     """The first-parent commits of HEAD, oldest first, with the tests and the roadmap at each, the changes to
-    the stages, and each advance of the progress paragraph.
+    the stages, and each advance of the progress note.
 
-    A progress note that only rewords the last one in form (its lead, markdown, case or line breaks) keeps the
-    commit that made the advance and takes the newer wording. A commit that finishes the current milestone can
-    also change that milestone's note, which is no longer the current one: its note counts when it differs from
-    the one in the last readable roadmap.
+    A progress note that only rewords the last one in form (its lead, markdown, case, line or paragraph breaks)
+    or only changes its summary keeps the commit that made the advance and takes the newer wording. A commit that
+    finishes the current milestone can also change that milestone's note, which is no longer the current one: its
+    note counts when it differs from the one in the last readable roadmap.
+
+    Each advance holds its note's paragraphs, with what is new since the advance before it in that milestone
+    marked (see marked).
     """
     commits = first_parent_log(root)
     if not commits:
@@ -373,6 +449,9 @@ def history(root: Path) -> dict:
             record(c, pr, note)
         previous_doc = doc
         rows.append(row)
+    for i, note in enumerate(notes):
+        before = notes[i - 1] if i and notes[i - 1]["milestone"] == note["milestone"] else None
+        note["paragraphs"] = marked(before and before["text"], note["text"])
     return {"commits": rows, "events": events, "progress": notes}
 
 

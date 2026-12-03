@@ -165,6 +165,21 @@ def test_details_ends_a_progress_paragraph_at_a_heading():
     assert (1, 9) not in d.cells
 
 
+def test_details_reads_a_progress_note_of_several_paragraphs():
+    note = "Progress on the sample: the game\nstarts.\n\nIt opens the *display*.\nIt draws.\n\n"
+    note += "It stops at the [camera](c.md).\n\n"
+    doc = DOC.replace("### Stages\n\n| Stage | Work | Status |", f"### Stages\n\n{note}| Stage | Work | Status |")
+    d = roadmap.details(doc)
+    assert d.progress == {1: "The game starts.\n\nIt opens the display. It draws.\n\nIt stops at the camera."}
+    assert d.cells[(1, 1)]["Work"] == "Place the modules"
+
+
+@pytest.mark.parametrize("after", ["### Risks\n\nNot the note.\n", "- Not the note.\n", "1. Not the note.\n", ""])
+def test_details_ends_a_progress_note_at_a_heading_a_list_or_the_end(after):
+    doc = "## Milestone 0: groundwork\n\nProgress on the sample: it reads.\n\nIt scans.\n\n" + after
+    assert roadmap.details(doc).progress == {0: "It reads.\n\nIt scans."}
+
+
 def test_details_reads_what_parse_refuses():
     assert roadmap.details(DOC.replace("| Planned |", "| Started |")).cells[(1, 1)]["Status"] == "Started"
     assert roadmap.details("") == roadmap.Details({}, {}, {})

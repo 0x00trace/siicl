@@ -434,6 +434,11 @@ main:focus {
   line-height: 1.6;
 }
 
+.now .account-body {
+  font-size: var(--t-16);
+  line-height: 1.65;
+}
+
 .now-meta {
   margin: 16px 0 0;
   color: var(--ink-2);
@@ -1078,11 +1083,32 @@ th {
   margin: 0;
 }
 
-.update-text ins {
-  border-radius: 3px;
-  background: color-mix(in srgb, var(--done) 12%, transparent);
-  text-decoration: underline 2px var(--done);
+.update ins {
+  text-decoration: underline 1.5px color-mix(in srgb, var(--done) 80%, transparent);
   text-underline-offset: 4px;
+}
+
+/* A progress note's account, behind a disclosure under its summary. */
+.account {
+  max-width: 70ch;
+  margin-top: 12px;
+}
+
+.account summary {
+  width: fit-content;
+  padding: 6px 0;
+  border-radius: 6px;
+  color: var(--ink-2);
+  font-size: var(--t-14);
+  cursor: pointer;
+}
+
+.account summary:hover {
+  color: var(--ink);
+}
+
+.account-body p {
+  margin: 12px 0 0;
 }
 
 .more {
