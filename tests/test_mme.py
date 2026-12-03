@@ -279,7 +279,8 @@ def test_loop_repeats_the_body():
         return [v for _, v in r.emits]
 
     assert run(4) == [4, 40]
-    assert run(0) == [1, 10]  # max(1, count)
+    assert run(1) == [1, 10]
+    assert run(0) == [0, 0]  # an empty loop skips its body
 
 
 def test_loop_with_loads_emits_each_parameter():

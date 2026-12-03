@@ -34,7 +34,8 @@ name the case that skips, as Mesa's simulator has them). An output sets the meth
 value, in words, and an increment in bits 12-15) or emits the value to the current method, which then
 moves on by the increment. Branches compare like the set ops and jump when the result equals bit 15 of
 the immediate, by the signed 13-bit offset in its low bits; offset -0x1000 stops the macro. LOOP repeats
-the next imm - 1 instructions max(1, x) times. The data RAM (DREAD, DWRITE) is shared by all macros;
+the next imm - 1 instructions x times, and skips them when x is 0 (the driver's macros pass 0 for an
+empty list and no parameters for its body). The data RAM (DREAD, DWRITE) is shared by all macros;
 on Ampere and later the immediate is added to the address.
 
 These semantics follow Mesa's public MME64 simulator (MIT), which siicl only read.
@@ -367,9 +368,13 @@ class MacroCall:
         elif op == STATE:
             r = self.state(((x + y) & 0xFFFF) * 4) & M32
         elif op == LOOP:
-            self.loop_count = max(1, x) - 1
             self.loop_start = self.ip
             self.loop_end = self.ip + imm - 1
+            if x == 0:
+                self.loop_count = 0
+                self.next_ip = self.loop_end + 1  # an empty loop skips its body
+            else:
+                self.loop_count = x - 1
         elif op == JAL:
             self.next_ip = self.ip + (imm & 0x7FFF)
         elif BLT <= op <= BEQ:
