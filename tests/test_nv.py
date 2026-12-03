@@ -251,3 +251,42 @@ def test_channel_settings_are_recorded(driver):
     assert channel.preemption_modes == (1, 4) and channel.zcull == (0x10_0000_0000, 1)
     _, error, arg, _ = call_ioctl(p, session, fd, request(2, "G", 21, 8), bytes(8))
     assert error == 0 and struct.unpack("<Q", arg)[0] == 0x1234_5678_9000
+
+
+def test_a_submit_advances_the_channel_syncpoint_and_logs_the_methods_it_writes(driver):
+    from siicl.gpfifo import INCREASING, Entry, header
+
+    p, session = driver
+    _, (fd, _) = open_device(p, session, "/dev/nvhost-gpu")
+    channel = nv.state(p)["fds"][fd]
+    call_ioctl(p, session, fd, request(3, "H", 26, 0x20), struct.pack("<III", 64, 2, 0) + bytes(20))
+    # A pushbuffer in GPU memory at 0x10_0000_0000, which is the CPU's 0x4800_2000.
+    words = [header(INCREASING, 0, 0x0, 1), 0xC797, header(INCREASING, 0, 0x200, 2), 1, 2]
+    p.cpu.write(0x4800_2000, struct.pack(f"<{len(words)}I", *words))
+    memory = gfx.gpu_memory(p)
+    memory.map(1, 0x10_0000_0000, 0x1000, memory.create(0x4800_2000, 0x1000), 0)
+    entries = struct.pack(
+        "<QQ", Entry(0x10_0000_0000, 2, False, False).pack(), Entry(0x10_0000_0008, 3, False, True).pack()
+    )
+
+    def submit(flags, fence):
+        arg = struct.pack("<QIIII", 0, 2, flags, *fence)
+        p.cpu.write(0x4800_0000, arg)
+        p.cpu.write(0x4800_0100, entries)
+        msg = ipc.build(
+            type=4,
+            data=struct.pack("<IIII", ipc.CMIF_IN, 0, 11, 0) + struct.pack("<II", fd, request(3, "H", 27, 0x18)),
+            statics=[ipc.Buffer(0x4800_0000, len(arg), 0), ipc.Buffer(0x4800_0100, len(entries), 1)],
+            receive_list=[ipc.Buffer(0x4800_1000, 0x18)],
+        )
+        text, reply = send(p, session, msg)
+        error = struct.unpack_from("<I", response(reply)[1])[0]
+        return text, error, struct.unpack_from("<II", p.cpu.read(0x4800_1000, 0x18), 0x10)
+
+    text, error, fence = submit(0x104, (0, 3))  # the work increments the syncpoint 3 times
+    assert error == 0 and fence == (channel.syncpoint, 3) and nv.state(p)["syncpoints"][channel.syncpoint] == 3
+    assert "2 entries, 5 words; methods host: 0x0 x1; 3D 0xc797: 0x200 x1, 0x204 x1" in text
+    _, error, fence = submit(0x6, (0, 0))  # the driver adds an increment of 2
+    assert error == 0 and fence == (channel.syncpoint, 5)
+    _, error, _ = submit(0x101, (1, 1))  # waiting and incrementing by the fence's value can't be combined
+    assert error == nv.NV_BAD_PARAMETER

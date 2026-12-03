@@ -238,7 +238,7 @@ The SDK keeps its own model of each GPU address space (`nn::gpu::sdk::util`'s "v
 - 'H' 12, SetErrorNotifier: an offset, a size and an nvmap handle. siicl records them; its channels never fault.
 - 'H' 3, SetTimeout (milliseconds), 'H' 13, SetPriority, 'H' 11, ZcullBind (a GPU address and a mode), and 'G' 20 and 21, SetUserData and GetUserData: siicl stores them.
 - 'H' 31: two u32 whose shape and values match Linux `nvgpu`'s SET_PREEMPTION_MODE, a graphics mode and a compute mode. The meaning is inferred.
-- 'H' 27, the GPFIFO submit, is not answered yet. NVN sends it through Ioctl2: the 0x18-byte argument holds the entry count, flags and a fence, and the 8-byte GPFIFO entries come inline in the second input. Each entry points to a run of pushbuffer words in GPU memory.
+- 'H' 27, SubmitGpfifo. NVN sends it through Ioctl2: the 0x18-byte argument holds an unused GPFIFO address, the entry count, flags and a fence, and the 8-byte GPFIFO entries come inline in the second input (through Ioctl they follow the argument). The flags are the Switch 1's: bit 0 waits for the fence first, bit 1 has the driver add a syncpoint increment of 2, bit 2 marks the current entry format, and bit 8 adds the fence's value to the increment (the pushbuffer increments the syncpoint itself). siicl runs no GPU work yet: it counts the work as finished, advances the channel's syncpoint by the increment at once and returns the channel's syncpoint and its new value as the fence. It reads each entry's pushbuffer words through the GPU memory mappings and logs a summary per submit: the entries, the words, and the number of writes to each method of each class (`siicl.gpfifo` describes the format).
 
 `/dev/nvhost-prof-gpu`, the GPU profiler: Open fails, as on a retail console.
 

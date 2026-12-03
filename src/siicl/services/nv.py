@@ -15,6 +15,7 @@ import struct
 from collections.abc import Callable
 from typing import ClassVar
 
+from siicl import gpfifo
 from siicl.kernel import Event, Unimplemented
 from siicl.services.base import Call, Service, command, stub
 
@@ -479,6 +480,8 @@ class NvHostGpu(Device):
         self.zcull: tuple[int, int] | None = None  # (GPU address, mode)
         self.error_notifier: tuple[int, int, int] | None = None  # (nvmap handle, offset, size)
         self.objects: list[tuple[int, int]] = []  # the (class, flags) of each engine object, by ID - 1
+        self.decoder = gpfifo.Decoder()  # the channel's pushbuffer state: subchannel bindings
+        self.submits = 0
 
     # The runlist the channel runs on, a runlist ID of GetEngineInfo's list. NVN sends it only when the
     # interface levels are at least 0x20, which suggests a newer ioctl than the Switch 1's.
@@ -571,3 +574,61 @@ class NvHostGpu(Device):
         self.zcull = (address, mode)
         call.note(f"address {address:#x}, mode {mode}")
         return NV_OK, data, None
+
+    # SUBMIT_GPFIFO, as on the Switch 1: a u64 GPFIFO address (unused), the number of entries, flags and
+    # a fence (syncpoint ID, value), which comes back as the fence the work signals. Through Ioctl2 the
+    # entries are inline in the second input; otherwise they follow the 0x18 bytes of the argument.
+    # Flags: bit 0 waits for the fence first, bit 1 has the driver add a syncpoint increment of 2 after
+    # the work, bit 2 says the entries have the current format, bit 8 adds the fence's value to the
+    # increment (the work increments the syncpoint itself that many times). siicl runs no GPU work yet:
+    # it counts the work as finished at once, so the syncpoint reaches the returned value immediately.
+    FENCE_WAIT, FENCE_GET, HW_FORMAT, INCREMENT_VALUE = 1 << 0, 1 << 1, 1 << 2, 1 << 8
+
+    @ioctl("H", 27)
+    def SubmitGpfifo(self, call: Call, request: int, data: bytearray):
+        _, count, flags, fence_id, fence_value = struct.unpack_from("<QIIII", data)
+        inline = call.in_buffer(1)
+        raw = inline if len(inline) >= 8 * count else bytes(data[0x18:])
+        entries = gpfifo.parse_entries(raw[: 8 * count])
+        if len(entries) < count or self.syncpoint is None:
+            call.note(
+                f"{count} entries, flags {flags:#x}: " + ("too few" if self.syncpoint is not None else "no GPFIFO")
+            )
+            return NV_BAD_PARAMETER, data, None
+        if flags & self.FENCE_WAIT and flags & self.INCREMENT_VALUE:
+            return NV_BAD_PARAMETER, data, None
+        syncpoints = state(self.process)["syncpoints"]
+        if flags & self.FENCE_WAIT and fence_id < len(syncpoints) and syncpoints[fence_id] < fence_value:
+            # The work would wait for a fence nothing will signal; siicl's earlier work has all finished.
+            call.note(f"waits for syncpoint {fence_id} at {fence_value}, which is at {syncpoints[fence_id]}")
+        increment = (2 if flags & self.FENCE_GET else 0) + (fence_value if flags & self.INCREMENT_VALUE else 0)
+        syncpoints[self.syncpoint] = (syncpoints[self.syncpoint] + increment) & 0xFFFFFFFF
+        struct.pack_into("<II", data, 0x10, self.syncpoint, syncpoints[self.syncpoint])
+        self.submits += 1
+        call.note(
+            f"submit {self.submits}, flags {flags:#x}, fence syncpoint {self.syncpoint} at {syncpoints[self.syncpoint]}"
+        )
+        call.note(self.read_pushbuffer(entries))
+        return NV_OK, data, None
+
+    def read_pushbuffer(self, entries: list[gpfifo.Entry]) -> str:
+        """Decodes the entries' pushbuffer segments and describes them: their size and the methods they write."""
+        from siicl.services.gfx import gpu_memory  # gfx imports this module
+
+        memory = gpu_memory(self.process)
+        self.decoder.counts.clear()
+        words, unmapped = 0, []
+        for entry, segment in gpfifo.read_segments(entries, lambda a, n: memory.read(self.process.cpu, a, n)):
+            if segment is None:
+                unmapped.append(f"{entry.address:#x}")
+                continue
+            words += len(segment)
+            for _ in self.decoder.decode(segment):
+                pass
+        text = f"{len(entries)} entries, {words} words"
+        if unmapped:
+            text += ", not mapped: " + " ".join(unmapped)
+        if self.decoder.errors:
+            text += ", " + "; ".join(self.decoder.errors)
+            self.decoder.errors.clear()
+        return f"{text}; methods {self.decoder.summary() or 'none'}"
