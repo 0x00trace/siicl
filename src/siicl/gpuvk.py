@@ -372,12 +372,14 @@ class VulkanBackend:
         if event.flags & 3 and event.depth_surface is not None:
             (depth,) = struct.unpack("<f", struct.pack("<I", event.depth))
             stencil = event.stencil & 0xFF
+            # bit 0 clears the depth and bit 1 the stencil: the other keeps its values
+            aspects = (vk.ASPECT_DEPTH if event.flags & 1 else 0) | (vk.ASPECT_STENCIL if event.flags & 2 else 0)
             renderer = self.renderer
             self._clear(
                 event.depth_surface,
                 event.rect,
                 layer,
-                lambda d, r, n: renderer.clear_depth_stencil(d, depth, stencil, r, layer=n),
+                lambda d, r, n: renderer.clear_depth_stencil(d, depth, stencil, r, layer=n, aspects=aspects),
             )
 
     def draw(self, event: gpu.Draw) -> None:

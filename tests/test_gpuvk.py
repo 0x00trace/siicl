@@ -566,6 +566,37 @@ def test_a_storage_surface_too_large_is_refused_before_its_bytes_are_read():
     assert reads == [32]  # the header only
 
 
+@pytest.mark.parametrize("vk_format", [s.VK_D24_UNORM_S8_UINT, s.VK_D32_SFLOAT_S8_UINT], ids=["D24S8", "D32S8"])
+@pytest.mark.parametrize("rect", [None, (1, 1, 2, 2)], ids=["whole", "rect"])
+def test_a_depth_or_a_stencil_clear_keeps_the_other_aspect(renderer, vk_format, rect):
+    fmt = next(f for f in s.DEPTH_TARGET_FORMATS.values() if f.vk == vk_format)
+    if not renderer.gpu.format_features(fmt.vk):
+        pytest.skip(f"{renderer.gpu.name} has no {fmt.name}")
+    desc = s.SurfaceDesc(0x7_0000_0000 + 0x10_0000 * vk_format + (0x1000 if rect else 0), 4, 4, fmt)
+    backend = gpuvk.VulkanBackend(renderer)
+
+    def clear(flags, depth, stencil, rect):
+        word = struct.unpack("<I", struct.pack("<f", depth))[0]
+        backend.clear(gpu.Clear(flags, (0, 0, 0, 0), word, stencil, 0, desc.address, None, desc, rect))
+
+    def texel(depth, stencil):
+        if vk_format == s.VK_D24_UNORM_S8_UINT:
+            return struct.pack("<I", stencil << 24 | int(depth * 0xFFFFFF))
+        return struct.pack("<fI", depth, stencil)
+
+    clear(3, 0.0, 0x55, None)  # depth and stencil
+    clear(1, 1.0, 0xAA, rect)  # the depth only
+    clear(2, 0.0, 0x11, rect)  # the stencil only
+    assert backend.counts["clears"] == 3
+    inside = (1, 1, 2, 2) if rect else (0, 0, 4, 4)
+    expected = b"".join(
+        texel(1.0, 0x11) if inside[0] <= x < inside[0] + inside[2] and inside[1] <= y < inside[1] + inside[3]
+        else texel(0.0, 0x55)
+        for y in range(4) for x in range(4)
+    )  # fmt: skip
+    assert renderer.read_back(desc) == expected
+
+
 def test_surface_words_round_trip_through_half_floats():
     words = [struct.unpack("<I", struct.pack("<f", v))[0] for v in (1.5, -2.0, 1e6, float("inf"))]
     data = gpuvk.surface_bytes(words, s.VK_R16G16B16A16_SFLOAT, 4)
