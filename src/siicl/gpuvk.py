@@ -20,7 +20,7 @@ import struct
 import time
 import zlib
 from array import array
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from dataclasses import astuple, dataclass, replace
 from pathlib import Path
@@ -112,7 +112,6 @@ class Texture:
 _INDEX_TYPES = {1: "B", 2: "H", 4: "I"}
 
 
-@functools.lru_cache(maxsize=512)
 def _index_range(raw: bytes, size: int, restart: int | None) -> tuple[int, int, bytes, int] | None:
     """The lowest and highest of the indices in `raw`, `size` bytes each, but the restart index;
     the indices as 32-bit words, with Vulkan's restart index for it; and their number. None when
@@ -128,6 +127,37 @@ def _index_range(raw: bytes, size: int, restart: int | None) -> tuple[int, int, 
     if not indices:
         return None
     return min(indices), max(indices), indices.tobytes() if size == 4 else array("I", indices).tobytes(), len(indices)
+
+
+class _IndexRanges:
+    """The _index_range results of the index buffers drawn last, kept while their bytes and the packed
+    indices fit in a budget. A buffer that doesn't fit alone is answered but not kept."""
+
+    def __init__(self, budget: int) -> None:
+        self.budget, self.used = budget, 0
+        self.entries: OrderedDict[tuple[bytes, int, int | None], tuple[int, int, bytes, int] | None] = OrderedDict()
+
+    @staticmethod
+    def _cost(raw: bytes, found: tuple[int, int, bytes, int] | None) -> int:
+        return len(raw) + (len(found[2]) if found is not None else 0)
+
+    def get(self, raw: bytes, size: int, restart: int | None) -> tuple[int, int, bytes, int] | None:
+        key = (raw, size, restart)
+        if key in self.entries:
+            self.entries.move_to_end(key)
+            return self.entries[key]
+        found = _index_range(raw, size, restart)
+        cost = self._cost(raw, found)
+        if cost <= self.budget:
+            self.entries[key] = found
+            self.used += cost
+            while self.used > self.budget:
+                (old, _, _), dropped = self.entries.popitem(last=False)
+                self.used -= self._cost(old, dropped)
+        return found
+
+
+_INDEX_RANGES = _IndexRanges(budget=64 << 20)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -629,7 +659,7 @@ class VulkanBackend:
             values = array(_INDEX_TYPES[size], raw) if raw is not None else range(first, first + count)
             raw, size = array("I", drawstate.convert_indices(list(values), state.conversion)).tobytes(), 4
         if raw is not None:
-            if (found := _index_range(raw, size, restart)) is None:
+            if (found := _INDEX_RANGES.get(raw, size, restart)) is None:
                 return "draws skipped: no vertices"
             low, high, packed, count = found
             low, high = low + base, high + base
