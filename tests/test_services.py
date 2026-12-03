@@ -517,6 +517,84 @@ def test_hid_shows_one_connected_controller_in_the_npad_part_of_its_shared_memor
     assert struct.unpack_from("<QQ", view, full_key + 0x20) == (36, 18)
 
 
+def read_npad_states(view, npad_entry, ring_offset):
+    """Read a ring of npad states as the SDK's reader does: newest first, each between even sequence words."""
+    ring = npad_entry + ring_offset
+    newest, count = struct.unpack_from("<qq", view, ring + 0x10)
+    states = []
+    for i in range(count):
+        slot = ring + 0x20 + (newest - i) % 17 * 0x30
+        seq, sampling, buttons, lx, ly, rx, ry, attributes = struct.unpack_from("<QQQ4iI", view, slot)
+        assert seq % 2 == 0 and seq == sampling * 2  # not in the middle of a write
+        states.append((sampling, buttons, (lx, ly, rx, ry), attributes))
+    samplings = [state[0] for state in states]
+    assert samplings == list(range(samplings[0], samplings[0] - count, -1))  # one apart, as the reader wants
+    return states
+
+
+def test_hid_parses_an_input_script_of_buttons_and_stick_tilts():
+    from siicl.services import hid
+
+    script = hid.InputScript.parse("A@8+0.2, start@12 LX=-1@14+0.5,ry=0.25@14")
+    assert [(p.name, p.start, p.duration, p.value) for p in script.presses] == [
+        ("A", 8.0, 0.2, 1.0),
+        ("START", 12.0, hid.DEFAULT_DURATION, 1.0),
+        ("LX", 14.0, 0.5, -1.0),
+        ("RY", 14.0, hid.DEFAULT_DURATION, 0.25),
+    ]
+    assert hid.InputScript.parse("").presses == []
+    for bad in ("A", "A@", "Q@1", "A@x", "A@1+0", "A@-1", "LX=2@1", "A=0.5@1", "LX=@1"):
+        with pytest.raises(ValueError, match="bad input item"):
+            hid.InputScript.parse(bad)
+
+
+def test_an_input_script_holds_a_button_only_within_its_window():
+    from siicl.services import hid
+
+    script = hid.InputScript.parse("A@8+0.2,B@8.1,UP@9+1,LX=-1@9+0.5,LY=0.4@9+0.5")
+    assert script.pad_at(7.99) == hid.Pad()
+    assert script.pad_at(8.0) == hid.Pad(buttons=0b1)
+    assert script.pad_at(8.15) == hid.Pad(buttons=0b11)  # overlapping items add up
+    assert script.pad_at(8.19) == hid.Pad(buttons=0b11)
+    assert script.pad_at(8.21) == hid.Pad()
+    # A stick tilted past half way also holds its direction button; one tilted less does not.
+    assert script.pad_at(9.2) == hid.Pad(buttons=1 << 13 | 1 << 16, sticks=(-0x7FFF, round(0.4 * 0x7FFF), 0, 0))
+    assert script.pad_at(9.6) == hid.Pad(buttons=1 << 13)
+    assert script.pad_at(10.0) == hid.Pad()
+
+
+def test_hid_writes_a_new_controller_state_each_sixtieth_of_a_second_of_guest_time():
+    from siicl.services import hid
+
+    p = process()
+    p.input_script = hid.InputScript.parse("A@0.1+0.04,LY=1@0.1+0.04")
+    shared = hid.state(p)["shared"]
+    shared.allocate(0x40000)  # as MapSharedMemory does, which writes the first state
+    view, player1 = shared.view, 0x9A00
+    assert read_npad_states(view, player1, 0x28) == [(1, 0, (0, 0, 0, 0), 1)]
+
+    frame = kernel.TICK_HZ / 60
+    pressed = []
+    for n in range(1, 21):  # a third of a second, as the run loop calls the timers
+        p.ticks = round(n * frame)
+        p._run_timers()
+        newest = read_npad_states(view, player1, 0x28)[0]
+        assert newest[0] == n + 1 and newest[3] == hid.ATTRIBUTE_CONNECTED
+        if newest[1]:
+            pressed.append(n)
+            assert newest[1:3] == (1 << 0 | 1 << 17, (0, 0x7FFF, 0, 0))
+    assert pressed == [6, 7, 8]  # the frames from 0.1 s to before 0.14 s
+    full_key = read_npad_states(view, player1, 0x28)
+    assert len(full_key) == 17 and full_key[0][0] == 21  # the ring wrapped around
+    handheld = read_npad_states(view, player1, 0x378)  # the same states, not connected in that layout
+    assert [s[:3] for s in handheld] == [s[:3] for s in full_key] and {s[3] for s in handheld} == {0}
+
+    # After a jump of guest time (all threads waiting), the timer writes one state, not one per frame missed.
+    p.ticks += round(100 * frame)
+    p._run_timers()
+    assert read_npad_states(view, player1, 0x28)[0][0] == 22
+
+
 def test_hid_accepts_vibration_and_the_mouse_sensor_of_a_controller():
     from siicl.services import hid
 

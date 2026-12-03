@@ -259,6 +259,8 @@ class Process:
         self.gpu = "null"  # the GPU backend the channels run their work on: "vulkan", "null" records it, "off" skips it
         self.frames_dir = None  # where the vulkan backend writes presented frames as PNG files
         self.max_frames, self.frame_step = 10, 150  # it writes at most max_frames, one per frame_step presents
+        self.input_script = None  # the scripted controller input (siicl.services.hid.InputScript), if any
+        self.timers: list[list] = []  # [due tick, period in ticks, callback], run on a regular tick of guest time
         self.stubbed: list[str] = []
         self.condvar_waiters: list[Thread] = []
         self.arbiter_waiters: list[Thread] = []
@@ -416,6 +418,19 @@ class Process:
 
                 svcs.time_out(self, t)
 
+    def every(self, seconds: float, callback) -> None:
+        """Call callback() each time the given guest time has passed, as a timer of the console would."""
+        period = max(1, round(seconds * TICK_HZ))
+        self.timers.append([self.ticks + period, period, callback])
+
+    def _run_timers(self) -> None:
+        # A timer that fell behind (when time jumped to a thread's deadline) runs once, not once per period.
+        for timer in self.timers:
+            due, period, callback = timer
+            if self.ticks >= due:
+                timer[0] = due + period * ((self.ticks - due) // period + 1)
+                callback()
+
     # Running
 
     @property
@@ -461,6 +476,7 @@ class Process:
                     return End("deadlock", "every thread is waiting, and none has a timeout")
                 self.ticks = max(self.ticks, min(deadlines))
                 self._time_out()
+                self._run_timers()
                 continue
             self.switch_to(thread)
             if self.cpu.native_counter:
@@ -488,6 +504,7 @@ class Process:
                 return End("crash", f"the game crashed: {stop.describe()}", thread, stop)
             thread.context = self.cpu.save_context()
             self._time_out()
+            self._run_timers()
 
     # Logs
 

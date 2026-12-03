@@ -165,6 +165,15 @@ def _cpu_backend(choice: str | None):
 
 def cmd_boot(args: argparse.Namespace) -> int:
     source = Path(args.file).expanduser()
+    script = None
+    if args.input is not None:
+        from siicl.services import hid
+
+        try:
+            script = hid.InputScript.parse(args.input)
+        except ValueError as err:
+            print(f"siicl: --input: {err}", file=sys.stderr)
+            return 2
     title_id, mods, npdm_raw = _load_exefs(source)
     if not mods:
         print("siicl: no exefs modules found", file=sys.stderr)
@@ -177,6 +186,7 @@ def cmd_boot(args: argparse.Namespace) -> int:
         return 2
     process = kernel.Process(mods, npdm.parse(npdm_raw) if npdm_raw else None, cpu=backend)
     process.stub_unknown = args.stub_unknown
+    process.input_script = script
     process.window = None
     process.gpu = args.gpu if args.gpu is not None else ("vulkan" if args.window else _default_gpu())
     process.frames_dir = out_dir / "frames"
@@ -736,6 +746,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="show the presented frames in an X window, a few times a second (needs DISPLAY; implies --gpu "
         "vulkan unless --gpu names another backend, and the boot runs without a window when there is none)",
+    )
+    bt.add_argument(
+        "--input",
+        metavar="SPEC",
+        help='press player 1\'s buttons at times of guest time, e.g. "A@8+0.2,START@12,LX=-1@14+0.5": '
+        "NAME@START[+DURATION] holds a button (A B X Y L R ZL ZR PLUS/START MINUS/SELECT UP DOWN LEFT RIGHT "
+        "LSTICK RSTICK; 0.1 s if no duration), AXIS=VALUE@START[+DURATION] tilts LX LY RX or RY from -1 to 1",
     )
     bt.set_defaults(func=cmd_boot)
 

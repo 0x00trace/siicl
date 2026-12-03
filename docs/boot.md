@@ -7,6 +7,7 @@ Options:
 - `--seconds`: how much guest time the run may use (60 seconds by default)
 - `--cpu`: the CPU emulator that runs the game's code, `dynarmic` or `unicorn`. Without the option, siicl uses dynarmic if its library in `native/` is built, and says so and uses Unicorn if it is not ([cpu-backend.md](cpu-backend.md)). The boot log names the backend.
 - `--stub-unknown`: answer each service command siicl does not implement with success and no data, and hand out an empty service for each service it does not know, instead of ending the run. The log lists every command answered this way. This shows how far a game gets and what it asks for next, but the game may then fail in other ways, so use it to explore, not as a result.
+- `--input SPEC`: press player 1's buttons and tilt its sticks at given times of guest time, such as `--input "A@8+0.2,START@12"` (see [Scripted input](#scripted-input))
 
 ## The CPU
 
@@ -130,7 +131,7 @@ Services so far, each with the commands the sample has used:
 | `audsmx:u` | The Switch 2's audio system mixer, through which the SDK's output stream plays. Command 0 (a u32 and a u64 in, with the process ID and the process handle) returns a user session. Its command 1 (CreateStream: the endpoint, flags, the applet resource user and two u64 in, a name in a send buffer) returns a stream number (a u32) and a stream object. The stream's command 0 (OpenStream: sample format, channels, sample rate, frames per buffer, buffer count and flags in) returns 0, command 4 (SetStreamGain: a float gain and a ramp in nanoseconds) stores the gain, and command 7 (AcquireStreamDataEvent: a mode and a frame count in) returns the stream's data event. The game waits on that event for room to write samples. siicl plays no sound in milestone 1, so it signals the event when the game acquires it and never clears it: the game may always write, and the samples are discarded. Command 8 (ReleaseStreamDataEvent, no data) returns 0. Command 11 (PurgeStream: a frame count in) drops queued samples and returns how many it dropped: 0, since siicl holds none. Command 1 (CloseStream, no data) marks the stream closed and returns 0 |
 | `hwopus` | The hardware audio codec. Command 100 opens a client session. The client answers a work buffer size of 0x1000 bytes for command 1 (a u32 in) and for each decoder parameter of command 0 (a send static of 0x120 bytes: kind, sample rate, channels, frame length). Command 10 (Initialize: the work buffer layout, the work buffer as transfer memory and the process handle in) returns 0, a manager object and an event that is never signalled. The manager accepts each decoder instance (command 0: an instance number and a decoder parameter) and decodes nothing yet |
 | `ldr:ro` | Takes the process handle |
-| `hid` | Input: the applet resource and its shared memory, which takes the size of its first mapping (0x40000 bytes in the sample, as on the Switch 1). siicl writes the npad part of it, measured from the SDK's npad reader: one connected full-key controller as player 1, with no button pressed, and the npad condition with the hold type the game sets (without it, the SDK's GetNpadJoyHoldType fails and the controller-support applet's client aborts). SetSupportedNpadStyleSet and SetNpadJoyHoldType keep their values for the Get commands. The vibration device list (command 203) and the Switch 2's commands 213 (SendVibrationValue) and 3112 (StartJcms, the mouse sensor of a controller) return success. |
+| `hid` | Input: the applet resource and its shared memory, which takes the size of its first mapping (0x40000 bytes in the sample, as on the Switch 1). siicl writes the npad part of it, measured from the SDK's npad reader: one connected full-key controller as player 1, with a new state every 1/60 s of guest time (no button pressed, or what `--input` holds), and the npad condition with the hold type the game sets (without it, the SDK's GetNpadJoyHoldType fails and the controller-support applet's client aborts). SetSupportedNpadStyleSet and SetNpadJoyHoldType keep their values for the Get commands. The vibration device list (command 203) and the Switch 2's commands 213 (SendVibrationValue) and 3112 (StartJcms, the mouse sensor of a controller) return success. |
 | Graphics supervisor | Reached with ISelfController GetGraphicsSupervisor, not through `sm:`. Its sessions include the display library's. See below. |
 | `nvsrv` | The GPU driver service, handed out by the graphics supervisor. It speaks the commands of the Switch 1's `nvdrv`. See [The GPU driver](#the-gpu-driver). |
 
@@ -276,6 +277,19 @@ Three more applet answers the graphics and camera setup need:
 - ICommonStateGetter command 650 (`nn::applet::BeginUsingCameraResource`, called before the camera library is used) sends nothing and returns only a result, which the SDK aborts on if it is not success. siicl answers success.
 - ICommonStateGetter command 651 (`nn::applet::EndUsingCameraResource`, the pair of 650) likewise sends nothing and returns only a result. siicl answers success.
 - Camera `UserInterface` command 4 (`nn::camera::Finalize`) sends the client number from command 3 and reads only the result. siicl answers success.
+
+### Scripted input
+
+The game reads player 1 from the npad part of the hid shared memory, which `siicl.services.hid` writes. Measured over the first 30 s of the sample's boot, the game reads the style set (u32) at the start of the entries of players 1 to 8, polls the full-key ring of player 1 about once a frame, and reads the header of the touch-screen ring and of player 1's six-axis ring, which stay empty. It reads no other npad's ring and no ring timestamp. Its reader takes the newest states of the ring, as many as the ring's count up to what it asks for, and checks that their sampling numbers go down by one. A state counts as connected by bit 0 of its attributes. The buttons word has the Switch 1 bits: the SDK's reader clears Down when Up is held and Right when Left is held, which places the d-pad bits.
+
+A timer of the process (`Process.every`) writes a new state of each controller every 1/60 s of guest time, as the console samples its controllers, so the sampling numbers advance from the start. A state of player 1 carries what the input script holds at that time; a controller without a script holds nothing.
+
+`--input SPEC` gives the script: items separated by commas or spaces, each of them one of
+
+- `NAME@START+DURATION`: hold a button from START seconds of guest time for DURATION seconds. Without `+DURATION`, it is held for 0.1 s (6 states). The names, in any case, are `A B X Y L R ZL ZR`, `PLUS` (or `START`), `MINUS` (or `SELECT`), the d-pad's `UP DOWN LEFT RIGHT`, `LSTICK` and `RSTICK` (a stick pressed in), and the stick directions `LUP LDOWN LLEFT LRIGHT RUP RDOWN RLEFT RRIGHT`;
+- `AXIS=VALUE@START+DURATION`: tilt a stick axis, `LX LY RX RY`, to VALUE from -1 to 1 (y is positive up; 1 is 0x7fff). A tilt past half way also holds the stick's direction, which the console reports as a button too.
+
+Items that overlap add their buttons; for an axis, the last item wins. A time is guest time since the boot started (the `seconds` column of `boot.log`), so a script that suits one CPU backend suits the other. `siicl boot` refuses a spec it cannot parse.
 
 ### The time shared memory
 
