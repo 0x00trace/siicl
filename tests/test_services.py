@@ -711,6 +711,49 @@ def test_bsd_sockets_connect_only_through_the_loopback():
     assert struct.unpack_from("<ii", out) == (-1, net.BSD_ENETUNREACH)
 
 
+def test_bsd_refuses_a_port_in_use_and_ephemeral_ports_skip_ports_in_use():
+    from siicl.services import net
+
+    p = process()
+    session = services.Session(net.Sockets(p))
+    buffer = p.main_thread.stack_top - 0x100
+
+    def call(command, payload, sockaddr=None):
+        kw = {}
+        if sockaddr is not None:
+            p.cpu.write(buffer, sockaddr)
+            kw["sends"] = [ipc.Buffer(buffer, len(sockaddr))]
+        elif command == 16:
+            kw["receives"] = [ipc.Buffer(buffer, 16)]
+        text, msg = send(p, session, cmif(command, payload, **kw))
+        return text, struct.unpack_from("<ii", response(msg)[1])
+
+    def socket():
+        return call(2, struct.pack("<iii", net.AF_INET, 1, 6))[1][0]
+
+    def bind(fd, port, address=(127, 0, 0, 1)):
+        return call(13, struct.pack("<i", fd), struct.pack(">BBH4s8x", 16, net.AF_INET, port, bytes(address)))[1]
+
+    def port_of(fd):
+        call(16, struct.pack("<i", fd))
+        return struct.unpack(">H", p.cpu.read(buffer + 2, 2))[0]
+
+    first, second, third = socket(), socket(), socket()
+    assert bind(first, 5000) == (0, 0)
+    text, result = call(13, struct.pack("<i", second), struct.pack(">BBH4s8x", 16, net.AF_INET, 5000, bytes(4)))
+    assert result == (-1, net.BSD_EADDRINUSE) and text.endswith("0.0.0.0:5000: EADDRINUSE)")
+    assert call(18, struct.pack("<ii", first, 1))[1] == (0, 0)
+
+    state = p.services["bsd"]
+    state.next_port = 5000  # the next ephemeral port is held by the first socket: it is passed over
+    assert bind(second, 0) == (0, 0) and port_of(second) == 5001
+    assert call(18, struct.pack("<ii", third, 1))[1] == (0, 0) and port_of(third) == 5002  # listens unbound
+    assert bind(socket(), 5002) == (-1, net.BSD_EADDRINUSE)
+
+    assert call(26, struct.pack("<i", first))[1] == (0, 0)
+    assert bind(socket(), 5000) == (0, 0)  # free again once closed
+
+
 def test_csrng_gives_the_same_random_bytes_in_every_run():
     from siicl.services import misc
 
