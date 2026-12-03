@@ -213,6 +213,9 @@ def test_texture_formats():
     assert s.texture_format(0x46, s.UNORM).vk == 183
     depth = s.texture_format(0x2F, s.UNORM)
     assert depth.vk == s.VK_D32_SFLOAT and depth.depth
+    # The other D32 + S8 layout: the depth is FLOAT and the stencil UINT, the same Vulkan format.
+    stencil = s.texture_format(0x05, s.FLOAT)
+    assert stencil.vk == s.VK_D32_SFLOAT_S8_UINT and stencil.depth and stencil.bytes == 8
     assert s.texture_format(0x7F, s.UNORM) is None
     assert s.texture_format(0x09, s.FLOAT) is None
 
