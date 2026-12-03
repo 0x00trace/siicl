@@ -44,6 +44,23 @@ def test_a_submit_that_times_out_lets_the_work_finish_before_freeing_it():
     assert "DeviceWaitIdle" not in g.vk.calls and g.vk.calls[-2:] == ["DestroyFence", "FreeCommandBuffers"]
 
 
+def test_a_vulkan_1_2_loader_opens_without_the_entry_points_of_draws(monkeypatch):
+    class Loader:  # a libvulkan without Vulkan 1.3's functions
+        def __getattr__(self, name):
+            if name in ("vkCmdBeginRendering", "vkCmdEndRendering"):
+                raise AttributeError(name)
+            return lambda *args: 0
+
+    monkeypatch.setattr(vk.C, "CDLL", lambda name: Loader())
+    functions = vk._Vk()
+    assert functions.CreateInstance() == 0 and functions.has("vkCreateInstance")
+    assert not functions.has("vkCmdBeginRendering")
+    with pytest.raises(vk.VulkanError, match="vkCmdBeginRendering"):
+        functions.CmdBeginRendering(None, None)
+    with pytest.raises(AttributeError):
+        functions.NoSuchFunction  # noqa: B018
+
+
 @pytest.fixture(scope="module")
 def gpu():
     try:

@@ -669,19 +669,48 @@ _VOID = {
 }
 
 
+# Entry points a Vulkan 1.2 loader does not export (Vulkan 1.3's dynamic rendering, used by draws). They
+# are looked up when first used, so that the compute runner works with such a loader.
+_LATE = {"vkCmdBeginRendering", "vkCmdEndRendering"}
+
+
 class _Vk:
     """The Vulkan functions, with their argument types, from the system loader."""
 
     def __init__(self) -> None:
         try:
-            lib = C.CDLL("libvulkan.so.1")
+            self._lib = C.CDLL("libvulkan.so.1")
         except OSError as err:
             raise VulkanError(f"libvulkan.so.1 not found ({err}); install vulkan-icd-loader") from err
-        for name, args in _SIGNATURES.items():
-            fn = getattr(lib, name)
-            fn.argtypes = list(args)
-            fn.restype = None if name in _VOID else c_int32
-            setattr(self, name[2:], fn)
+        for name in _SIGNATURES:
+            if name not in _LATE:
+                setattr(self, name[2:], self._function(name))
+
+    def _function(self, name: str):
+        fn = getattr(self._lib, name)
+        fn.argtypes = list(_SIGNATURES[name])
+        fn.restype = None if name in _VOID else c_int32
+        return fn
+
+    def __getattr__(self, attr: str):
+        """A function of _LATE, looked up at its first use; VulkanError when the loader lacks it."""
+        name = "vk" + attr
+        if name not in _LATE:
+            raise AttributeError(attr)
+        try:
+            fn = self._function(name)
+        except AttributeError:
+            raise VulkanError(f"libvulkan.so.1 has no {name}; it needs a Vulkan 1.3 loader") from None
+        setattr(self, attr, fn)
+        return fn
+
+    def has(self, name: str) -> bool:
+        """Whether the loader exports the function `name` ("vkCmdBeginRendering")."""
+        try:
+            getattr(self, name[2:])
+        except AttributeError, VulkanError:
+            return False
+        return True
 
 
 def _check(result: int, what: str) -> None:
@@ -792,7 +821,9 @@ class Gpu:
         for i in OPTIONAL_FEATURES.values():
             features[i] = supported[i]
         # dynamic rendering (core in 1.3) lets vkdraw draw without render passes and framebuffers
-        self.dynamic_rendering = self.graphics and self.api_version >= API_VERSION_1_3
+        self.dynamic_rendering = (
+            self.graphics and self.api_version >= API_VERSION_1_3 and all(vk.has(name) for name in _LATE)
+        )
         rendering = DynamicRenderingFeatures(ST_DYNAMIC_RENDERING_FEATURES, None, 1)
         dinfo = DeviceCreateInfo(ST_DEVICE, None, 0, 1, C.pointer(queue), 0, None, 0, None, C.pointer(features))
         if self.dynamic_rendering:
