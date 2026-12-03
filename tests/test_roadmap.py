@@ -136,6 +136,21 @@ def test_details_reads_goals_cells_and_progress():
     assert d.progress == {1: "The game starts its engine."}
 
 
+@pytest.mark.parametrize(
+    ("paragraph", "expected"),
+    [
+        ("Progress on the sample: the game\nstarts its *engine*.", "The game starts its engine."),
+        ("Status: stage 1 is done. On the sample, the game\nstarts its `engine`.", "The game starts its engine."),
+        ("Status: stages 1 and 2 are done.", None),
+    ],
+)
+def test_details_reads_the_progress_paragraph_in_both_forms(paragraph, expected):
+    doc = DOC.replace(
+        "### Stages\n\n| Stage | Work | Status |", f"### Stages\n\n{paragraph}\n\n| Stage | Work | Status |"
+    )
+    assert roadmap.details(doc).progress == ({1: expected} if expected else {})
+
+
 def test_details_reads_what_parse_refuses():
     assert roadmap.details(DOC.replace("| Planned |", "| Started |")).cells[(1, 1)]["Status"] == "Started"
     assert roadmap.details("") == roadmap.Details({}, {}, {})

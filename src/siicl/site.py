@@ -50,7 +50,8 @@ SQUASH = re.compile(r"^(?P<title>.*?)\s*\(#(?P<pr>\d+)\)$")
 MERGE = re.compile(r"^Merge pull request #(?P<pr>\d+) from (?P<branch>\S+)")
 CONVENTIONAL = re.compile(r"^(?P<type>[A-Za-z]+)(?:\((?P<scope>[^)]*)\))?!?:\s*(?P<text>\S.*)$")
 URL_REMOTE = re.compile(
-    r"^(?P<scheme>https?|ssh|git)://(?:[^@/]+@)?(?P<host>[^/:]+)(?::\d+)?/(?P<path>[^\s:]+?/[^\s:]+?)(?:\.git)?/?$"
+    r"^(?P<scheme>https?|ssh|git)://(?:[^@/]+@)?(?P<host>[^/:]+)(?::(?P<port>\d+))?/(?P<path>[^\s:]+?/[^\s:]+?)"
+    r"(?:\.git)?/?$"
 )
 SCP_REMOTE = re.compile(r"^(?:[^@/\s]+@)?(?P<host>[^/:\s]+):(?P<path>[^/\s:][^\s:]*?/[^\s:]+?)(?:\.git)?/?$")
 
@@ -69,9 +70,11 @@ class Commit:
 
 
 def _git(root: Path, *args: str, stdin: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+    """Run git in root. Its output is parsed, so settings that change the output for a reader (colors and
+    signatures) are turned off whatever the user's configuration says."""
     try:
         return subprocess.run(
-            ["git", "-C", str(root), "-c", "log.showSignature=false", *args],
+            ["git", "-C", str(root), "-c", "color.ui=never", "-c", "log.showSignature=false", *args],
             input=stdin,
             capture_output=True,
             check=False,
@@ -85,7 +88,16 @@ def _text(out: bytes) -> str:
 
 
 def first_parent_log(root: Path, rev: str = "HEAD") -> list[Commit]:
-    """The first-parent commits of rev, oldest first: on main, one for each merged pull request."""
+    """The first-parent commits of rev, oldest first: on main, one for each merged pull request.
+
+    A shallow clone holds only part of the history, so it is refused rather than shown as the whole.
+    """
+    shallow = _git(root, "rev-parse", "--is-shallow-repository")
+    if shallow.returncode == 0 and _text(shallow.stdout).strip() == "true":
+        raise SiteError(
+            f"{root} is a shallow clone, so it has only part of the history. Fetch the whole history with "
+            "`git fetch --unshallow` (in GitHub Actions, check out with fetch-depth: 0)"
+        )
     r = _git(root, "log", "--first-parent", "--reverse", "--format=%H%x1f%cI%x1f%s%x1f%b%x1e", rev, "--")
     if r.returncode:
         raise SiteError(f"git log failed in {root}: {_text(r.stderr).strip()}")
@@ -151,7 +163,7 @@ def count_tests(root: Path, shas: list[str]) -> dict[str, int]:
     counts = dict.fromkeys(shas, 0)
     for i in range(0, len(shas), 200):
         chunk = shas[i : i + 200]
-        r = _git(root, "grep", "--count", "--extended-regexp", TEST_PATTERN, *chunk, "--", TEST_PATHS)
+        r = _git(root, "grep", "--no-color", "--count", "--extended-regexp", TEST_PATTERN, *chunk, "--", TEST_PATHS)
         if r.returncode not in (0, 1):
             raise SiteError(f"git grep failed: {_text(r.stderr).strip()}")
         for line in _text(r.stdout).splitlines():
@@ -161,11 +173,17 @@ def count_tests(root: Path, shas: list[str]) -> dict[str, int]:
 
 
 def web_url(remote: str) -> str | None:
-    """The web address of a repository from the URL of a git remote, in its https, ssh or scp-like form."""
+    """The web address of a repository from the URL of a git remote, in its https, ssh or scp-like form.
+
+    An http(s) URL keeps its port, which the web server listens on too. The port of an ssh or git URL is the
+    port of that transport, so the web address leaves it out.
+    """
     remote = remote.strip()
     if m := URL_REMOTE.match(remote):
-        scheme = m["scheme"] if m["scheme"] in ("http", "https") else "https"
-        return f"{scheme}://{m['host']}/{m['path']}"
+        if m["scheme"] in ("http", "https"):
+            port = f":{m['port']}" if m["port"] else ""
+            return f"{m['scheme']}://{m['host']}{port}/{m['path']}"
+        return f"https://{m['host']}/{m['path']}"
     if m := SCP_REMOTE.match(remote):
         return f"https://{m['host']}/{m['path']}"
     return None
@@ -221,9 +239,18 @@ def _stage_events(sha: str, before: dict, after: dict) -> list[dict]:
     return events
 
 
+def _same_note(a: tuple[int, str], b: tuple[int, str]) -> bool:
+    """Whether two progress notes say the same thing: a change of case or spacing is not an advance."""
+    return a[0] == b[0] and " ".join(a[1].split()).casefold() == " ".join(b[1].split()).casefold()
+
+
 def history(root: Path) -> dict:
     """The first-parent commits of HEAD, oldest first, with the tests and the roadmap at each, the changes to
-    the stages, and each change to the progress paragraph."""
+    the stages, and each advance of the progress paragraph.
+
+    A progress note that only rewords the last one in form (its lead, markdown, case or line breaks) keeps the
+    commit that made the advance and takes the newer wording.
+    """
     commits = first_parent_log(root)
     if not commits:
         raise SiteError(f"{root} has no commits")
@@ -257,7 +284,10 @@ def history(root: Path) -> dict:
             row["done"] = sum(m.count(roadmap.DONE) for m in milestones)
             row["total"] = len(now)
         note = _progress_note(doc, milestones)
-        if note is not None and note != last_note:
+        if note is not None and last_note is not None and _same_note(note, last_note):
+            notes[-1]["text"] = note[1]
+            last_note = note
+        elif note is not None:
             notes.append({"sha": c.sha, "date": c.date, "pr": pr, "milestone": note[0], "text": note[1]})
             last_note = note
         last_doc = doc if doc is not None else last_doc
@@ -314,8 +344,9 @@ def describe_page(data: dict) -> tuple[str, str]:
     done = sum(s["status"] == roadmap.DONE for s in stages)
     title = f"SIICL: {current['name']}"
     description = (
-        f"Progress of SIICL, a Switch 2 compatibility layer for Linux. Milestone {current['number']} of "
-        f"{milestones[-1]['number']}: {current['name']}. {done} of {len(stages)} stages done."
+        f"Progress of SIICL, a Switch 2 compatibility layer for Linux. Now on milestone {current['number']}: "
+        f"{current['name']}. The roadmap has {len(milestones)} milestones, numbered from {milestones[0]['number']}, "
+        f"and {done} of {len(stages)} stages are done."
     )
     return title, description
 

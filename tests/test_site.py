@@ -199,6 +199,74 @@ def test_history_records_each_change_to_the_progress_paragraph(repo):
     ]
 
 
+def status_doc(status, sample=None):
+    """A roadmap in the older form, whose Status: paragraph ends with the progress on the sample."""
+    paragraph = f"Status: {status}" + (f" On the sample, {sample}" if sample else "")
+    return f"""# Roadmap
+
+## Milestone 1: the game shows its first frame
+
+### Stages
+
+{paragraph}
+
+| Stage | Work | Done when |
+|---|---|---|
+| 1. Loader | Load the modules | The first instruction runs |
+"""
+
+
+def test_history_reads_the_progress_paragraph_in_both_forms(tmp_path):
+    r = Repo(tmp_path / "repo")
+    r.commit("docs: plan milestone 1", {"docs/roadmap.md": status_doc("nothing is done yet.")})
+    r.commit("feat(loader): load the modules (#1)", {"docs/roadmap.md": status_doc("stage 1 is done.", "rtld runs.")})
+    r.commit(
+        "feat(kernel): run the threads (#2)",
+        {"docs/roadmap.md": status_doc("stages 1 and 2 are done.", "the game starts\nand stops at its *first* call.")},
+    )
+    r.commit(
+        "docs: count the stages (#3)",
+        {"docs/roadmap.md": status_doc("stages 1 to 3 are done.", "the game starts and stops at its first call.")},
+    )
+    # The same text about the sample in the newer form, with other markdown and line breaks: no advance.
+    r.commit(
+        "docs(roadmap): plan the milestones (#4)",
+        {"docs/roadmap.md": roadmap_doc("Done", "Done", "Planned", "the game starts\nand stops at its `first` call.")},
+    )
+    r.commit(
+        "feat(gfx): open the display (#5)",
+        {"docs/roadmap.md": roadmap_doc("Done", "Done", "In progress", "the game starts and opens the display.")},
+    )
+    progress = site.history(r.root)["progress"]
+    assert [(p["pr"], p["milestone"], p["text"]) for p in progress] == [
+        (1, 1, "Rtld runs."),
+        (2, 1, "The game starts and stops at its first call."),
+        (5, 1, "The game starts and opens the display."),
+    ]
+
+
+def test_a_reworded_progress_note_keeps_its_advance_and_takes_the_new_words(tmp_path):
+    r = Repo(tmp_path / "repo")
+    r.commit("docs: plan (#1)", {"docs/roadmap.md": roadmap_doc("Done", "Done", "Planned", "the game STARTS.")})
+    r.commit("docs: reword (#2)", {"docs/roadmap.md": roadmap_doc("Done", "Done", "Planned", "the game  starts.")})
+    progress = site.history(r.root)["progress"]
+    assert [(p["pr"], p["text"]) for p in progress] == [(1, "The game starts.")]
+
+
+def test_history_does_not_depend_on_color_settings(repo):
+    repo.git("config", "color.ui", "always")
+    repo.git("config", "color.grep", "always")
+    commits = site.history(repo.root)["commits"]
+    assert [c["tests"] for c in commits] == [2, 2, 5, 6, 4, 4]
+
+
+def test_history_refuses_a_shallow_clone(repo, tmp_path):
+    clone = tmp_path / "clone"
+    repo.git("clone", "-q", "--depth", "1", f"file://{repo.root}", str(clone))
+    with pytest.raises(site.SiteError, match=r"shallow clone.*git fetch --unshallow.*fetch-depth: 0"):
+        site.history(clone)
+
+
 def test_history_removes_a_stage_that_is_gone(repo):
     repo.commit(
         "docs(roadmap): drop the window (#6)",
@@ -246,6 +314,10 @@ def test_describe(title, expected):
         ("git@github.com:o/r.git", "https://github.com/o/r"),
         ("ssh://git@github.com/o/r.git", "https://github.com/o/r"),
         ("ssh://git@example.com:2222/group/sub/r.git", "https://example.com/group/sub/r"),
+        ("git://example.com:9418/o/r.git", "https://example.com/o/r"),
+        ("https://forge.example:8443/owner/siicl", "https://forge.example:8443/owner/siicl"),
+        ("https://user@forge.example:8443/owner/siicl.git", "https://forge.example:8443/owner/siicl"),
+        ("http://forge.example:8080/group/sub/r/", "http://forge.example:8080/group/sub/r"),
         ("/home/me/siicl", None),
         ("../siicl", None),
         ("file:///home/me/siicl", None),
@@ -270,6 +342,11 @@ def test_build_writes_the_page_with_its_data(repo, tmp_path):
     page = (out / "index.html").read_text()
     assert "{{" not in page
     assert "<title>SIICL: The first frame</title>" in page
+    assert (
+        '<meta name="description" content="Progress of SIICL, a Switch 2 compatibility layer for Linux. Now on '
+        "milestone 1: The first frame. The roadmap has 2 milestones, numbered from 0, and 3 of 4 stages are "
+        'done.">'
+    ) in page
     inlined = json.loads(DATA.search(page).group(1))
     assert inlined == data
     assert inlined["repo"] == REPO

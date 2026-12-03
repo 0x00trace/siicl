@@ -88,7 +88,6 @@
 
   const milestones = data.milestones;
   const current = milestones.find((m) => m.number === data.current) || milestones[0];
-  const lastNumber = milestones[milestones.length - 1].number;
   const allStages = milestones.flatMap((m) => m.stages);
   const allDone = allStages.filter((st) => st.status === "Done").length;
 
@@ -127,13 +126,13 @@
     const latest = data.progress.length ? data.progress[data.progress.length - 1] : null;
     const note = m.progress || (latest && latest.text);
     add($("hero"),
-      h("p", { class: "hero-over" }, "Milestone " + m.number + " of " + lastNumber),
+      h("p", { class: "hero-over" }, "Milestone " + m.number),
       h("h1", { class: "hero-title", id: "hero-title" }, m.name),
       m.goal && h("p", { class: "hero-goal" }, m.goal),
       stageTrack(m),
       h("div", { class: "hero-stats" },
         h("p", { class: "stat" }, h("strong", {}, count(m, "Done")), " of " + m.stages.length + " stages done in this milestone"),
-        h("p", { class: "stat" }, h("strong", {}, allDone), " of " + allStages.length + " across the roadmap"),
+        h("p", { class: "stat" }, h("strong", {}, allDone), " of " + allStages.length + " across the roadmap's " + milestones.length + " milestones"),
         legend(),
       ),
       note && h("section", { class: "now", "aria-labelledby": "now-title" },
@@ -197,7 +196,8 @@
 
   function renderMilestones() {
     $("milestones-sub").textContent =
-      milestones.length + " milestones, numbered in the order they are expected to finish. Choose one to see its stages.";
+      milestones.length + " milestones, numbered from " + milestones[0].number +
+      " in the order they are expected to finish. Choose one to see its stages.";
     const tablist = $("tiles");
     const panel = $("milestone-panel");
     const scroller = tablist.parentElement;
@@ -342,7 +342,7 @@
       root.append(chartCard({
         id: "stages",
         title: "Stages done",
-        sub: "From the first commit of the roadmap on, beside all the stages it plans",
+        sub: "From the first roadmap that records the status of each stage, beside all the stages it plans",
         figure: [number(end.done), "of " + end.total + " stages done"],
         rows: planned,
         domain,
@@ -414,7 +414,7 @@
     if (spec.start != null && x(spec.start) - m.left > 1) {
       const wide = x(spec.start) - m.left;
       svg.append(s("rect", { class: "c-before", x: m.left, y: m.top, width: wide, height: ph, rx: 6 }));
-      if (wide > 130) svg.append(s("text", { class: "c-note", x: m.left + wide / 2, y: m.top + ph / 2 + 4, "text-anchor": "middle" }, "Before the roadmap"));
+      if (wide > 240) svg.append(s("text", { class: "c-note", x: m.left + wide / 2, y: m.top + ph / 2 + 4, "text-anchor": "middle" }, "Before stage counts were recorded"));
     }
     for (const v of yTicks) {
       svg.append(

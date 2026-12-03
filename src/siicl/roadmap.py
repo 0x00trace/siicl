@@ -70,11 +70,31 @@ class Details:
     cells: dict[tuple[int, int], dict[str, str]]
     """(milestone number, stage number): the stage row's cells as plain text, by column name."""
     progress: dict[int, str]
-    """Milestone number: its `Progress on the sample:` paragraph as plain text, without those words."""
+    """Milestone number: what its progress paragraph says about the sample, as plain text (see sample_text)."""
 
 
 PROGRESS_LEAD = "Progress on the sample:"
+# Older versions of the roadmap gave a milestone's progress on the sample at the end of its `Status:` paragraph.
+STATUS_LEAD = "Status:"
+OLD_SAMPLE_LEAD = re.compile(r"\bOn the sample,\s*")
 RULE_CELL = re.compile(r":?-+:?")
+
+
+def sample_text(paragraph: str) -> str | None:
+    """What a progress paragraph says about the sample, as plain text in sentence case on one line, or None.
+
+    The roadmap has written it in two forms: `Progress on the sample: the game starts.`, and earlier
+    `Status: stage 1 is done. On the sample, the game starts.`, whose text about the sample follows
+    "On the sample,".
+    """
+    if paragraph.startswith(PROGRESS_LEAD):
+        text = paragraph[len(PROGRESS_LEAD) :]
+    elif paragraph.startswith(STATUS_LEAD) and (m := OLD_SAMPLE_LEAD.search(paragraph)):
+        text = paragraph[m.end() :]
+    else:
+        return None
+    text = " ".join(plain(text).split())
+    return _sentence_case(text) if text else None
 
 
 def details(text: str) -> Details:
@@ -96,8 +116,8 @@ def details(text: str) -> Details:
             if line.strip():
                 paragraph.append(line.strip())
                 continue
-            if isinstance(section, int):
-                progress.setdefault(section, _sentence_case(plain(" ".join(paragraph))))
+            if isinstance(section, int) and (note := sample_text(" ".join(paragraph))):
+                progress.setdefault(section, note)
             paragraph = None
         if line.startswith("## "):
             m = MILESTONE_HEADING.match(line)
@@ -107,8 +127,8 @@ def details(text: str) -> Details:
         if line.startswith("### "):
             in_stages, header = line.strip() == "### Stages", None
             continue
-        if isinstance(section, int) and line.startswith(PROGRESS_LEAD):
-            paragraph = [line[len(PROGRESS_LEAD) :].strip()]
+        if isinstance(section, int) and line.startswith((PROGRESS_LEAD, STATUS_LEAD)):
+            paragraph = [line.strip()]
             continue
         if not line.startswith("|"):
             header = None

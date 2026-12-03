@@ -17,13 +17,16 @@ concurrency:
 
 jobs:
   build:
+    # workflow_dispatch can run on any branch: deploy only main, whose history the site shows.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           # The site walks the whole history of main.
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v10
+      # setup-uv has no major tag v10, only full release tags.
+      - uses: astral-sh/setup-uv@v10.4.1
       - name: Install Python
         run: uv python install
       - name: Build the site
@@ -35,6 +38,7 @@ jobs:
 
   deploy:
     needs: build
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
