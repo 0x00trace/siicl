@@ -1,6 +1,6 @@
 # SIICL
 
-Research tools toward a Switch 2 compatibility layer (SIICL) that runs the user's own Switch 2 game dumps on Linux. The repo holds readers for the dump formats, a scanner that measures what a game's code needs from the CPU and the OS, a GPU shader translator, and the start of the layer itself (`siicl boot`). `docs/roadmap.md` plans the work from the research tools to running the sample with 1:1 parity with the console, in milestones and stages, and records the status of each stage.
+Research tools toward a Switch 2 compatibility layer (SIICL) that runs the user's own Switch 2 game dumps natively on Linux and on Windows, never through Wine. The repo holds readers for the dump formats, a scanner that measures what a game's code needs from the CPU and the OS, a GPU shader translator, and the start of the layer itself (`siicl boot`). `docs/roadmap.md` plans the work from the research tools to running the sample with 1:1 parity with the console, in milestones and stages, and records the status of each stage.
 
 ## Rule: no game content in this repository
 
@@ -28,9 +28,12 @@ Never commit game files or anything taken from them. This covers dumps, extracte
 - Read the game data archive: `uv run siicl vzip stats|list|paths|extract|verify|grep|shaders|disasm|buffers|check-decoder <file.nup>`
 - Check the SPIR-V translation of compute programs on the GPU: `uv run siicl vzip check-gpu <file.nup>`
 - Redraw the roadmap chart from the stage tables: `uv run siicl roadmap`. `--check` only reports whether `docs/roadmap.svg` matches them
+- Build the progress site: `uv run siicl site`, which writes `build/site`. GitHub Actions deploys it to GitHub Pages on each push to main (`.github/workflows/pages.yml`)
 - Build the dynarmic backend's C library: `git submodule update --init native/dynarmic`, then `cmake -S native -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release` and `cmake --build build/native`
 
 ## Environment
+
+- Targets: native Linux and native Windows (stage 5 of milestone 4 in `docs/roadmap.md` builds the Windows side). Keep platform code behind the seams that milestone's design decisions name: the Vulkan loader, the window and its input, the native libraries, file locks and paths. Don't add assumptions that hold only on Linux to new code. In WSL on the reference host, Vulkan has only lavapipe, which renders on the CPU: its images are right, but speed is measured natively on Windows.
 
 - Python 3.14. The runtime uses the standard library (`compression.zstd`, and `ctypes` for the system liblz4, pacman package `lz4`) and one package from PyPI: `unicorn`, the CPU emulator that runs game code. Add no other runtime packages without asking.
 - The scanner runs `aarch64-linux-gnu-objdump` (pacman package `aarch64-linux-gnu-binutils`). Tests also use `aarch64-linux-gnu-as` from the same package.

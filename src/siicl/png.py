@@ -7,6 +7,8 @@ import struct
 import zlib
 from pathlib import Path
 
+from siicl import paths
+
 SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _COLOUR_TYPES = {3: 2, 4: 6}  # channels -> PNG colour type
 
@@ -35,8 +37,10 @@ def encode(width: int, height: int, pixels: bytes, channels: int = 4, level: int
 
 
 def write(path: str | Path, width: int, height: int, pixels: bytes, channels: int = 4) -> Path:
-    """Write the image to `path`, creating its folder, and return the path."""
+    """Write the image to `path`, creating its folder, and return the path. A link at path is
+    replaced by the image, not followed (siicl.paths.write_file)."""
     path = Path(path)
+    data = encode(width, height, pixels, channels)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(encode(width, height, pixels, channels))
+    paths.write_file(path, data)
     return path

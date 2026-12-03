@@ -5,8 +5,8 @@ engine per bound class. The 3D and compute engines keep a register file, apply t
 control, run macros through `siicl.mme` (a macro's emits re-enter the engine, its STATE reads the
 registers), and turn the methods that do work (clears, draws, dispatches) into events for a backend.
 Inline-to-memory uploads and the copy engine (`siicl.gpucopy`) write guest memory directly.
-`NullBackend` only records them. Semaphore releases still come from `gpfifo.Semaphores`, which sees
-every write that reaches an engine, macro emits included.
+`NullBackend` only counts them, and keeps them when asked to. Semaphore releases still come from
+`gpfifo.Semaphores`, which sees every write that reaches an engine, macro emits included.
 
 Method numbers come from NVIDIA's open class headers (clc797.h, clc7c0.h; MIT)."""
 
@@ -180,19 +180,28 @@ class Dispatch:
 
 
 class NullBackend:
-    """Draws nothing: keeps the events for whoever wants to look at them."""
+    """Draws nothing: counts the events by kind, and with `record` also keeps them for whoever wants
+    to look at them, such as a test or a trace. A boot does not keep them, as they would grow with
+    every frame for the whole boot."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, record: bool = False) -> None:
+        self.record = record
         self.events: list[Clear | Draw | Dispatch] = []
+        self.counts: Counter[str] = Counter()
+
+    def _event(self, event: Clear | Draw | Dispatch) -> None:
+        self.counts[type(event).__name__.lower()] += 1
+        if self.record:
+            self.events.append(event)
 
     def clear(self, event: Clear) -> None:
-        self.events.append(event)
+        self._event(event)
 
     def draw(self, event: Draw) -> None:
-        self.events.append(event)
+        self._event(event)
 
     def dispatch(self, event: Dispatch) -> None:
-        self.events.append(event)
+        self._event(event)
 
 
 class Engine:

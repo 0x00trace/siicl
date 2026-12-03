@@ -17,10 +17,15 @@ USER_NICKNAME = b"siicl"
 # The errno values bsd answers after the -1 of a failed call.
 BSD_EBADF = 9
 BSD_EAGAIN = 11
+BSD_EINVAL = 22
+BSD_EAFNOSUPPORT = 97
+BSD_EADDRINUSE = 98
+BSD_EADDRNOTAVAIL = 99
 BSD_ENETUNREACH = 101
 POLLIN, POLLOUT, POLLNVAL = 0x1, 0x4, 0x20
 
 AF_INET = 2
+SOCK_STREAM, SOCK_DGRAM = 1, 2
 LOCALHOST = b"\x7f\0\0\1"
 LOOPBACK_ADDRS = (LOCALHOST, b"\0\0\0\0")
 
@@ -50,13 +55,19 @@ class _Socket:
     pending: deque[_Socket] = field(default_factory=deque)  # connections that wait for Accept
     connected: bool = False
 
+    @property
+    def kind(self) -> int:
+        """The socket type without its flags (such as SOCK_NONBLOCK): each type, TCP's SOCK_STREAM and
+        UDP's SOCK_DGRAM, has ports of its own."""
+        return self.type & 0xFFFF
+
 
 @dataclass
 class _BsdState:
     next_fd: int = 3
     next_port: int = 49152
     sockets: dict[int, _Socket] = field(default_factory=dict)
-    listeners: dict[int, _Socket] = field(default_factory=dict)  # port -> listening socket
+    listeners: dict[tuple[int, int], _Socket] = field(default_factory=dict)  # (kind, port) -> listening socket
 
     def add(self, sock: _Socket) -> int:
         fd = self.next_fd
@@ -64,11 +75,21 @@ class _BsdState:
         self.sockets[fd] = sock
         return fd
 
-    def alloc_port(self) -> int:
-        """The next ephemeral port, from 49152 to 65535."""
-        port = self.next_port
-        self.next_port = port + 1 if port < 65535 else 49152
-        return port
+    def in_use(self, kind: int, port: int, by: _Socket | None = None) -> bool:
+        """Whether a socket of the type `kind` other than `by` holds the port: bound to it, listening on
+        it or connected through it. siicl has only the loopback, so every address shares the port; TCP
+        and UDP ports are apart, as on a console."""
+        return any(sock.port == port and sock.kind == kind for sock in self.sockets.values() if sock is not by)
+
+    def alloc_port(self, kind: int) -> int | None:
+        """The next ephemeral port no socket of the type `kind` holds, from 49152 to 65535, or None when
+        all are held."""
+        for _ in range(65536 - 49152):
+            port = self.next_port
+            self.next_port = port + 1 if port < 65535 else 49152
+            if not self.in_use(kind, port):
+                return port
+        return None
 
 
 class NetworkRequest(Service):
@@ -319,18 +340,39 @@ class Sockets(Service):
         call.push("iiI", new_fd, 0, len(address))
         return 0
 
+    # A sockaddr_in (16 bytes) of the loopback, the one interface siicl has: 127.0.0.1, or the
+    # any-address 0.0.0.0, which is the loopback here. Port 0 takes an ephemeral port. A socket is bound
+    # once, by Bind, or by Connect or Listen when it is not.
     @command(13)
     def Bind(self, call: Call) -> int:
         fd = call.arg("i")
         if (sock := self._socket(call, fd)) is None:
             return 0
         sockaddr = call.in_buffer(0)
-        if (inet := _inet_address(sockaddr)) is None:
-            call.note(f"fd {fd}, {sockaddr.hex()}")
-        else:
-            sock.address, sock.port = inet[0], inet[1] or self._state().alloc_port()
-            call.note(f"fd {fd}, {_format(sock.address, sock.port)}")
+        inet = _inet_address(sockaddr)
+        text = f"fd {fd}, {_format(*inet) if inet else sockaddr.hex()}"
+        if len(sockaddr) < 2 or (sockaddr[1] == AF_INET and len(sockaddr) < 16):
+            return self._fail(call, text, "EINVAL", BSD_EINVAL)
+        if sockaddr[1] != AF_INET:
+            return self._fail(call, text, "EAFNOSUPPORT", BSD_EAFNOSUPPORT)
+        if inet[0] not in LOOPBACK_ADDRS:
+            return self._fail(call, text, "EADDRNOTAVAIL", BSD_EADDRNOTAVAIL)
+        if sock.port:
+            return self._fail(call, text, f"EINVAL, bound to port {sock.port} already", BSD_EINVAL)
+        state = self._state()
+        port = inet[1] or state.alloc_port(sock.kind)
+        if port is None or state.in_use(sock.kind, port, sock):
+            return self._fail(call, f"fd {fd}, {_format(inet[0], port or 0)}", "EADDRINUSE", BSD_EADDRINUSE)
+        sock.address, sock.port = inet[0], port
+        call.note(f"fd {fd}, {_format(sock.address, sock.port)}")
         call.push("ii", 0, 0)
+        return 0
+
+    @staticmethod
+    def _fail(call: Call, text: str, name: str, number: int) -> int:
+        """Answer a call that failed: -1 and the errno `number`, noted as `name` after `text`."""
+        call.note(f"{text}: {name}")
+        call.push("ii", -1, number)
         return 0
 
     # siicl has no network: a socket connects only to a socket listening on the loopback.
@@ -342,13 +384,17 @@ class Sockets(Service):
         state = self._state()
         sockaddr = call.in_buffer(0)
         inet = _inet_address(sockaddr)
-        listener = state.listeners.get(inet[1]) if inet and inet[0] in LOOPBACK_ADDRS else None
+        listener = state.listeners.get((sock.kind, inet[1])) if inet and inet[0] in LOOPBACK_ADDRS else None
         if listener is None:
             call.note(f"fd {fd}, {_format(*inet) if inet else sockaddr.hex()}: ENETUNREACH")
             call.push("ii", -1, BSD_ENETUNREACH)
             return 0
         if not sock.port:
-            sock.address, sock.port = LOCALHOST, state.alloc_port()
+            if (port := state.alloc_port(sock.kind)) is None:
+                call.note(f"fd {fd}: EADDRNOTAVAIL")
+                call.push("ii", -1, BSD_EADDRNOTAVAIL)
+                return 0
+            sock.address, sock.port = LOCALHOST, port
         listener.pending.append(sock)
         sock.connected = True
         call.note(f"fd {fd}, loopback port {listener.port}")
@@ -371,7 +417,14 @@ class Sockets(Service):
         fd, backlog = call.args("ii")
         if (sock := self._socket(call, fd)) is None:
             return 0
-        self._state().listeners[sock.port] = sock
+        state = self._state()
+        if not sock.port:  # an unbound socket listens on an ephemeral port, as on Linux
+            sock.port = state.alloc_port(sock.kind) or 0
+        if not sock.port or state.listeners.get((sock.kind, sock.port), sock) is not sock:
+            call.note(f"fd {fd}, backlog {backlog}, port {sock.port}: EADDRINUSE")
+            call.push("ii", -1, BSD_EADDRINUSE)
+            return 0
+        state.listeners[sock.kind, sock.port] = sock
         call.note(f"fd {fd}, backlog {backlog}, port {sock.port}")
         call.push("ii", 0, 0)
         return 0
@@ -383,8 +436,8 @@ class Sockets(Service):
             return 0
         state = self._state()
         del state.sockets[fd]
-        if state.listeners.get(sock.port) is sock:
-            del state.listeners[sock.port]
+        if state.listeners.get((sock.kind, sock.port)) is sock:
+            del state.listeners[sock.kind, sock.port]
         call.note(f"fd {fd}")
         call.push("ii", 0, 0)
         return 0

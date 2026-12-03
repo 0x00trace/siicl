@@ -24,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import astuple, dataclass, replace
 from pathlib import Path
 
-from siicl import drawstate, gpu, gputrace, interp, nvshader, png, sass, surfaces, translate, vk, vkdraw
+from siicl import drawstate, gpu, gputrace, interp, nvshader, png, sass, spirv, surfaces, translate, vk, vkdraw
 from siicl.surfaces import SurfaceDesc
 
 # The layout siicl assumes for a window image it reads from memory, when the GPU has not written it.
@@ -66,6 +66,7 @@ MAX_VERTEX_BYTES = 64 << 20  # vertex data read for one stream of one draw
 MAX_NOTES = 40  # notes the summary lists
 _PAGE = 0x1000
 MAX_SURFACE_WORDS = 1 << 22  # storage surfaces with more 32-bit words than this are not run on
+MAX_SURFACE_BYTES = 64 << 20  # nor those with more guest bytes than this to read and write back
 # The formats a compute program's storage surfaces are carried out in, by Vulkan format: channels, and
 # the struct code of one: a formatted store converts float32 registers to half floats ("e"), floats
 # ("f") or unsigned normalized bytes ("B"), and keeps the bits of integer ones ("I").
@@ -84,7 +85,7 @@ _STORE_FORMATS = {
 HALF_MAX = 65504.0
 _DEFAULT_ATTRIBUTE = struct.pack("<4f", 0.0, 0.0, 0.0, 1.0)  # what a vertex program reads from an unset attribute
 _FLOAT4 = 109  # VK_FORMAT_R32G32B32A32_SFLOAT
-_OP_DECORATE, _DESCRIPTOR_SET = 71, 34  # SPIR-V
+_OP_CAPABILITY, _OP_DECORATE, _DESCRIPTOR_SET = 17, 71, 34  # SPIR-V
 _RESTART = 0xFFFFFFFF
 
 
@@ -99,6 +100,7 @@ class Shader:
     inputs: tuple[int, ...] = ()  # vertex programs: the attribute locations they read
     targets: tuple[int, ...] = ()  # pixel programs: the component mask of each colour target they write
     textures: bool = False  # it samples textures
+    clips: bool = False  # it writes clip distances, which need the device's shaderClipDistance
     error: str = ""
 
 
@@ -142,6 +144,7 @@ def translate_program(
         inputs=tuple(i for i, mask in enumerate(header.inputs) if mask),
         targets=tuple(header.targets),
         textures=any(b.kind == "texture" for b in tr.bindings),
+        clips=spirv.CAPABILITY["ClipDistance"] in capabilities(tr.spirv),
     )
 
 
@@ -245,6 +248,15 @@ def surface_words(data: bytes, vk_format: int, channels: int) -> list[int]:
     return words.tolist()
 
 
+def capabilities(module: bytes) -> set[int]:
+    """The capabilities a SPIR-V module declares (its OpCapability instructions, which come first)."""
+    words, found, i = array("I", module), set(), 5
+    while i < len(words) and words[i] & 0xFFFF == _OP_CAPABILITY:
+        found.add(words[i + 1])
+        i += max(words[i] >> 16, 1)
+    return found
+
+
 def with_descriptor_set(spirv: bytes, number: int) -> bytes:
     """A SPIR-V module with every DescriptorSet decoration changed to `number`."""
     words = array("I", spirv)
@@ -310,13 +322,16 @@ class SurfaceCache:
 
 class VulkanBackend:
     """An executor backend on a Vulkan device. `resolve` turns a GPU address into the CPU address of
-    its memory (None when unmapped), and `read` reads guest memory at a CPU address."""
+    its memory (None when unmapped), and `read` reads guest memory at a CPU address. `extent` gives
+    the CPU address of a GPU address and how many bytes from there its mapping keeps contiguous in CPU
+    memory (None when unmapped); without it, every page is resolved on its own."""
 
     def __init__(
         self,
         renderer: vkdraw.Renderer | None = None,
         *,
         resolve: Callable[[int], int | None] = lambda address: address,
+        extent: Callable[[int], tuple[int, int] | None] | None = None,
         read: Callable[[int, int], bytes | None] | None = None,
         write: Callable[[int, bytes], None] | None = None,
         frames_dir: Path | None = None,
@@ -329,6 +344,7 @@ class VulkanBackend:
         self.renderer = renderer if renderer is not None else vkdraw.Renderer()
         self.cache = SurfaceCache()
         self.resolve, self.read, self.write = resolve, read, write
+        self.extent = extent if extent is not None else self._page_extent
         self.frames_dir, self.max_frames, self.frame_step = frames_dir, max_frames, max(1, frame_step)
         self.frames: list[Path] = []
         # A siicl.window.Window that shows the presented frames, at most one in `window_interval`
@@ -343,7 +359,9 @@ class VulkanBackend:
         self.shaders: dict[tuple[int, bytes, str, int, bytes], Shader] = {}
         self.shader_counts: Counter[str] = Counter()
         self._lengths: dict[int, int] = {}  # bytes of the program last read at a GPU address
-        self._missing: dict[tuple[int, str], Shader] = {}  # programs whose end was not found, by address
+        # Programs whose end was not found, by address and kind: the bytes looked at (their length and hash)
+        # and the Shader that says why, kept until those bytes or the mapping after them change.
+        self._missing: dict[tuple[int, str], tuple[int, bytes, Shader]] = {}
         # Compute programs' translations, or why there is none, by GPU address, code hash and the
         # block size, shared memory size and registers the QMD gives them.
         self.computes: dict[tuple, translate.Translation | str] = {}
@@ -378,12 +396,14 @@ class VulkanBackend:
         if event.flags & 3 and event.depth_surface is not None:
             (depth,) = struct.unpack("<f", struct.pack("<I", event.depth))
             stencil = event.stencil & 0xFF
+            # bit 0 clears the depth and bit 1 the stencil: the other keeps its values
+            aspects = (vk.ASPECT_DEPTH if event.flags & 1 else 0) | (vk.ASPECT_STENCIL if event.flags & 2 else 0)
             renderer = self.renderer
             self._clear(
                 event.depth_surface,
                 event.rect,
                 layer,
-                lambda d, r, n: renderer.clear_depth_stencil(d, depth, stencil, r, layer=n),
+                lambda d, r, n: renderer.clear_depth_stencil(d, depth, stencil, r, layer=n, aspects=aspects),
             )
 
     def draw(self, event: gpu.Draw) -> None:
@@ -564,6 +584,9 @@ class VulkanBackend:
         shaders = {kind: self.shader(p, clip_enable, self._bank1(state, p)) for kind, p in programs.items()}
         if any(s.error for s in shaders.values()):
             return "draws skipped: untranslated program"
+        if any(s.clips for s in shaders.values()) and not self.renderer.gpu.features.get("shaderClipDistance"):
+            self.note("a vertex program writes clip distances, and the device has no shaderClipDistance")
+            return "draws skipped: clip distances not supported"
         textures = self.texture_bindings(event.regs, state, shaders)
         if isinstance(textures, str):
             return textures
@@ -736,21 +759,25 @@ class VulkanBackend:
     ) -> Shader:
         """The translation of a program, made once for each GPU address and code (and, for vertex
         programs, user clip enables, for programs with BRX, the jump tables in its constant buffer
-        1, `constants`, and the texture bindings it samples as unsigned integers, `unsigned`)."""
+        1, `constants`, and the texture bindings it samples as unsigned integers, `unsigned`). A
+        program whose end is not found is looked for again at a later draw once the memory it was
+        looked for in changes, as the game may upload it there later."""
         address, kind = program.address, program.kind
         clips = clip_enable & 0xFF if kind == "vertex" else 0xFF
         length = self._lengths.get(address)
         if length is not None and (data := self._read_gpu(address, length)) is not None:
             if (found := self.shaders.get(self._key(address, data, kind, clips, constants, unsigned))) is not None:
                 return found
-        if length is None and (found := self._missing.get((address, kind))) is not None:
-            return found
-        data = self._program(address)
-        if isinstance(data, str):
-            self.note(f"{kind} program at {address:#x}: {data}")
-            self.shader_counts[f"{kind} programs not found"] += 1
-            found = self._missing[address, kind] = Shader(kind, error=data)
-            return found
+        if (missing := self._missing.get((address, kind))) is not None and self._unchanged(address, *missing[:2]):
+            return missing[2]
+        data, error = self._scan(address)
+        if error is not None:
+            if (address, kind) not in self._missing:  # noted once, and looked up again at each draw
+                self.note(f"{kind} program at {address:#x}: {error}")
+                self.shader_counts[f"{kind} programs not found"] += 1
+            self._missing[address, kind] = (len(data), hashlib.sha1(data).digest(), Shader(kind, error=error))
+            return self._missing[address, kind][2]
+        self._missing.pop((address, kind), None)
         self._lengths[address] = len(data)
         key = self._key(address, data, kind, clips, constants, unsigned)
         if (found := self.shaders.get(key)) is None:
@@ -779,12 +806,18 @@ class VulkanBackend:
     def _program(self, address: int, header: int = nvshader.SPH_SIZE) -> bytes | str:
         """The header (of `header` bytes) and code of the program at a GPU address, up to the BRA to
         itself after an EXIT that ends it, or why there is none."""
+        data, error = self._scan(address, header)
+        return data if error is None else error
+
+    def _scan(self, address: int, header: int = nvshader.SPH_SIZE) -> tuple[bytes, str | None]:
+        """The program at a GPU address (see _program) and None, or the bytes looked at for it and
+        why it has no end: the page after them is not mapped, or they reach MAX_PROGRAM bytes."""
         data, at, seen_exit = bytearray(), header, False
         while len(data) < header + MAX_PROGRAM:
             here = address + len(data)
             chunk = self._read_gpu(here, _PAGE - here % _PAGE)
             if chunk is None:
-                return "not mapped"
+                return bytes(data), "not mapped"
             data += chunk
             while at + nvshader.INSTRUCTION_SIZE <= len(data):
                 (lo,) = struct.unpack_from("<Q", data, at)
@@ -792,8 +825,17 @@ class VulkanBackend:
                 if nvshader.opcode(lo) == nvshader.OP_EXIT:
                     seen_exit = True
                 elif seen_exit and nvshader.is_branch_to_self(lo):
-                    return bytes(data[:at])
-        return f"no end in {MAX_PROGRAM:#x} bytes"
+                    return bytes(data[:at]), None
+        return bytes(data), f"no end in {MAX_PROGRAM:#x} bytes"
+
+    def _unchanged(self, address: int, size: int, digest: bytes) -> bool:
+        """Whether _scan at a GPU address would look at the same size bytes again and stop where it
+        stopped: they hash to digest, and the page after them is still unmapped when it was."""
+        data = self._read_gpu(address, size)
+        if data is None or hashlib.sha1(data).digest() != digest:
+            return False
+        here = address + size
+        return size >= nvshader.SPH_SIZE + MAX_PROGRAM or self._read_gpu(here, _PAGE - here % _PAGE) is None
 
     def _constant_buffer(self, state: drawstate.DrawState, program: drawstate.Program, bank: int) -> bytes:
         """The bytes of a constant buffer a program reads, zeros when it is not bound or not mapped."""
@@ -808,43 +850,57 @@ class VulkanBackend:
         cpu = self.resolve(desc.address)
         return desc.with_address(cpu) if cpu is not None else None
 
+    def _page_extent(self, address: int) -> tuple[int, int] | None:
+        """The CPU address of a GPU address and the bytes to the end of its page, or None."""
+        cpu = self.resolve(address)
+        return None if cpu is None else (cpu, _PAGE - address % _PAGE)
+
+    def _runs(self, address: int, size: int) -> list[tuple[int, int]] | None:
+        """The CPU address and size of each piece of size bytes at a GPU address that is contiguous in
+        CPU memory, in order, or None when some of it is not mapped. Every mapping on the way is looked
+        at: the CPU addresses of the two ends say nothing of a page remapped or unmapped between them."""
+        runs: list[tuple[int, int]] = []
+        done = 0
+        while done < size:
+            found = self.extent(address + done)
+            if found is None or found[1] <= 0:
+                return None
+            cpu, n = found[0], min(found[1], size - done)
+            if runs and runs[-1][0] + runs[-1][1] == cpu:
+                runs[-1] = (runs[-1][0], runs[-1][1] + n)
+            else:
+                runs.append((cpu, n))
+            done += n
+        return runs
+
     def _read_gpu(self, address: int, size: int) -> bytes | None:
         """size bytes of guest memory at a GPU address, or None when some of it is not mapped."""
         if self.read is None:
             return None
         if size <= 0:
             return b""
-        cpu = self.resolve(address)
-        if cpu is not None and (size <= _PAGE - address % _PAGE or self.resolve(address + size - 1) == cpu + size - 1):
-            return self.read(cpu, size)
-        parts, end = [], address + size
-        while address < end:
-            n = min(end - address, _PAGE - address % _PAGE)
-            cpu = self.resolve(address)
-            if cpu is None or (data := self.read(cpu, n)) is None:
+        if (runs := self._runs(address, size)) is None:
+            return None
+        parts = []
+        for cpu, n in runs:
+            if (data := self.read(cpu, n)) is None:
                 return None
             parts.append(data)
-            address += n
-        return b"".join(parts)
+        return parts[0] if len(parts) == 1 else b"".join(parts)
 
     def _write_gpu(self, address: int, data: bytes) -> bool:
         """Write guest memory at a GPU address; False when some of it is not mapped (nothing is written)."""
         if self.write is None:
             return False
-        cpu = self.resolve(address)
-        if cpu is not None and self.resolve(address + len(data) - 1) == cpu + len(data) - 1:
-            self.write(cpu, data)  # mapped in one piece, as far as its ends show
+        if (runs := self._runs(address, len(data))) is None:
+            return False
+        if len(runs) == 1:
+            self.write(runs[0][0], data)
             return True
-        pieces, at = [], 0
-        while at < len(data):
-            n = min(len(data) - at, _PAGE - (address + at) % _PAGE)
-            if (cpu := self.resolve(address + at)) is None:
-                return False
-            pieces.append((cpu, at, n))
-            at += n
-        view = memoryview(data)
-        for cpu, at, n in pieces:
+        view, at = memoryview(data), 0
+        for cpu, n in runs:
             self.write(cpu, view[at : at + n])
+            at += n
         return True
 
     def dispatch(self, event: gpu.Dispatch) -> None:
@@ -1007,16 +1063,21 @@ class VulkanBackend:
             return "surface not mapped"
         if self.cache.find(cpu) is not None:
             return "surface is a rendered image"
-        data = self._read_gpu(desc.address, surfaces.surface_size(desc))
-        if data is None:
-            return "surface not mapped"
         arrayed = binding.dim.endswith("ARRAY")
         depth = desc.layers if arrayed else desc.depth
         if desc.width * desc.height * depth * binding.channels > MAX_SURFACE_WORDS:
-            return "surface too large"
+            return "surface too large"  # before its bytes are read
+        # The program sees level 0 of the first layer, or of every layer when it is bound as an array:
+        # only those bytes are read and written back, from the address to the end of the last of them.
+        desc = replace(desc, layers=desc.layers if arrayed else 1)
+        size = surfaces.layer_stride(desc) * (desc.layers - 1) + surfaces.layer_size(desc, 0)
+        if size > MAX_SURFACE_BYTES:
+            return "surface too large"  # pitch padding, or the levels between layers
+        data = self._read_gpu(desc.address, size)
+        if data is None:
+            return "surface not mapped"
         linear = surfaces.deswizzle(data, desc, 0)
-        used = linear[: vkdraw.linear_size(desc, 0) * (desc.layers if arrayed else 1)]
-        words = surface_words(used, desc.format.vk, binding.channels)
+        words = surface_words(linear, desc.format.vk, binding.channels)
         surface = interp.Surface(desc.width, desc.height, depth, binding.channels, words)
         return desc, data, linear, surface
 
@@ -1164,8 +1225,15 @@ def process_backend(process) -> VulkanBackend | None:
                     return cpu
             return None
 
+        def extent(address: int) -> tuple[int, int] | None:
+            for space in sorted(memory.mappings):
+                if (found := memory.extent(space, address)) is not None:
+                    return found
+            return None
+
         backend = VulkanBackend(
             resolve=resolve,
+            extent=extent,
             read=lambda address, size: process.cpu.read(address, size),
             write=lambda address, data: process.cpu.write(address, data),
             frames_dir=getattr(process, "frames_dir", None),

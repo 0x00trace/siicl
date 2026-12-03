@@ -262,6 +262,7 @@ class Process:
         self.romfs = None  # the game's romfs image (siicl.romfs.RomFsImage), if it has one
         self.save_root = None  # the host folder that holds the game's save data (a pathlib.Path), if any
         self.save_store = None  # a host folder that keeps the save data the game commits across runs, if any
+        self.program_id = npdm.program_id if npdm else 0  # the title's program ID, which save data are kept by
         self.stub_unknown = False  # answer unknown service commands with success instead of ending the run
         self.gpu = "null"  # the GPU backend the channels run their work on: "vulkan", "null" records it, "off" skips it
         self.frames_dir = None  # where the vulkan backend writes presented frames as PNG files

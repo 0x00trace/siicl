@@ -1,13 +1,15 @@
-"""Command-line interface: `siicl info` and `siicl scan`."""
+"""Command-line interface: `siicl info`, `siicl scan`, `siicl boot`, `siicl vzip`, `siicl roadmap` and `siicl site`."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import shutil
 import struct
 import sys
+import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +20,7 @@ from siicl import (
     addrspace,
     boot,
     cpu,
+    gputrace,
     kernel,
     loader,
     npdm,
@@ -28,6 +31,7 @@ from siicl import (
     roadmap,
     romfs,
     sass,
+    site,
     vipr,
     vzip,
 )
@@ -163,6 +167,11 @@ def _cpu_backend(choice: str | None):
         return None
 
 
+# The names of the frames the Vulkan backend writes (gpuvk.VulkanBackend.present), which a boot removes
+# from its frames folder before it starts; other files there are not the boot's.
+FRAME_NAME = re.compile(r"frame-[0-9]+\.png")
+
+
 def cmd_boot(args: argparse.Namespace) -> int:
     source = Path(args.file).expanduser()
     script = None
@@ -180,46 +189,73 @@ def cmd_boot(args: argparse.Namespace) -> int:
         return 2
     label = f"{title_id:016X}" if title_id is not None else source.stem
     out_dir = paths.ensure_outside_repo(Path(args.out) if args.out else paths.cache_dir() / label)
+    gputrace.Trace.folder_from_environment()  # refused here, before the boot, when it is in the repository
+    # The save data the game works on is a folder that the boot makes in out_dir and removes when it
+    # ends. Without --save the boot starts as a console that has never run the game; with it, each save
+    # starts as a copy of its folder in the --save folder, and the game's commits replace that folder,
+    # which must then not hold out_dir.
+    store = None
+    if args.save:
+        store = paths.ensure_outside_repo(Path(args.save).expanduser())
+        if out_dir.is_relative_to(store):
+            print(
+                f"siicl: --save {store} holds {out_dir}, where the boot keeps the copy of the save data the "
+                "game works on; choose a folder outside it",
+                file=sys.stderr,
+            )
+            return 2
+    # The boot writes the log and the frames there and empties the frames folder of old frames: through
+    # a link that could be anywhere, including the repository.
+    frames_dir, log_path = out_dir / "frames", out_dir / "boot.log"
+    for path in (frames_dir, log_path):
+        if paths.is_link(path):
+            print(f"siicl: {path} is a link; siicl writes only to a folder or file of its own", file=sys.stderr)
+            return 2
+        paths.ensure_outside_repo(path)
     out_dir.mkdir(parents=True, exist_ok=True)
     backend = _cpu_backend(args.cpu)
     if backend is None:
         return 2
     process = kernel.Process(mods, npdm.parse(npdm_raw) if npdm_raw else None, cpu=backend)
+    if title_id is not None:
+        process.program_id = title_id
     process.stub_unknown = args.stub_unknown
     process.input_script = script
     process.window = None
     process.gpu = args.gpu if args.gpu is not None else ("vulkan" if args.window else _default_gpu())
-    process.frames_dir = out_dir / "frames"
+    process.frames_dir = frames_dir
     process.max_frames, process.frame_step = args.frames, args.frame_step
-    for old in process.frames_dir.glob("frame-*.png"):
-        old.unlink()
-    log_path = out_dir / "boot.log"
+    for old in frames_dir.glob("frame-*.png"):
+        if FRAME_NAME.fullmatch(old.name) and old.is_file():
+            old.unlink()
     reader = nup.NupReader(source) if not source.is_dir() else None
     if reader is not None:
         process.romfs = _romfs_image(reader)
-    # The save data the game works on, a folder that each boot empties. Without --save the boot starts
-    # as a console that has never run the game; with it, each save starts as a copy of its folder in
-    # the --save folder, and the game's commits replace that folder.
-    process.save_root = out_dir / "save"
-    shutil.rmtree(process.save_root, ignore_errors=True)
-    if args.save:
-        process.save_store = paths.ensure_outside_repo(Path(args.save).expanduser())
-        process.save_store.mkdir(parents=True, exist_ok=True)
-    with log_path.open("w") as log:
-        print(
-            f"siicl boot log for {source.name}" + (f", title {title_id:016X}" if title_id is not None else ""), file=log
-        )
-        if args.window:
-            print(_open_window(process, label), file=log)
-        end = boot.boot(process, log, max_seconds=args.seconds)
-        backend = process.services.get("gpu backend")
-        if backend is not None:
-            print(backend.summary(), file=log)
-            backend.close()
-        if process.window is not None:
-            process.window.close()
-    if reader is not None:
-        reader.close()
+    if store is not None:
+        process.save_store = store
+        store.mkdir(parents=True, exist_ok=True)
+    # A folder of this boot's own, so that a boot never removes save data it did not make, such as the
+    # working copy of another boot with the same output folder.
+    process.save_root = Path(tempfile.mkdtemp(prefix="save-", dir=out_dir))
+    try:
+        with log_path.open("w") as log:
+            print(
+                f"siicl boot log for {source.name}" + (f", title {title_id:016X}" if title_id is not None else ""),
+                file=log,
+            )
+            if args.window:
+                print(_open_window(process, label), file=log)
+            end = boot.boot(process, log, max_seconds=args.seconds)
+            backend = process.services.get("gpu backend")
+            if backend is not None:
+                print(backend.summary(), file=log)
+                backend.close()
+            if process.window is not None:
+                process.window.close()
+    finally:
+        shutil.rmtree(process.save_root, ignore_errors=True)
+        if reader is not None:
+            reader.close()
     print(f"stopped at {process.seconds:.6f} s: {boot.describe_end(process, end)}")
     print(f"Wrote {log_path}", file=sys.stderr)
     return 0
@@ -689,6 +725,17 @@ def cmd_roadmap(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_site(args: argparse.Namespace) -> int:
+    root = paths.project_root()
+    if root is None:
+        print("siicl: run this in a siicl checkout", file=sys.stderr)
+        return 1
+    out = Path(args.out) if args.out else root / "build" / "site"
+    data = site.build(root, out, args.repo_url)
+    print(f"Wrote {out / 'index.html'}: {len(data['commits'])} commits of history, from {data['roadmap_path']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="siicl", description="Research tools toward a Switch 2 compatibility layer.")
     sub = p.add_subparsers(dest="command", required=True)
@@ -844,6 +891,14 @@ def build_parser() -> argparse.ArgumentParser:
     rm.add_argument("--doc", help="the roadmap document (default docs/roadmap.md in this checkout)")
     rm.add_argument("--out", help="the drawing to write (default docs/roadmap.svg in this checkout)")
     rm.set_defaults(func=cmd_roadmap)
+
+    st = sub.add_parser("site", help="build the progress site from docs/roadmap.md and the history of main")
+    st.add_argument("--out", help="the folder to write the site to (default build/site in this checkout)")
+    st.add_argument(
+        "--repo-url",
+        help="the repository's web address for links (default: from GitHub Actions, or the remote origin)",
+    )
+    st.set_defaults(func=cmd_site)
     return p
 
 
@@ -864,6 +919,7 @@ def main(argv: list[str] | None = None) -> int:
         kernel.ProcessError,
         cpu.CpuError,
         roadmap.RoadmapError,
+        site.SiteError,
         KeyError,
     ) as e:
         print(f"siicl: {e}", file=sys.stderr)

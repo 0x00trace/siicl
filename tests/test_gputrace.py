@@ -1,9 +1,13 @@
 """The debugging trace of the Vulkan backend, on synthetic surfaces and a renderer that is not a GPU."""
 
+import os
 import struct
 
-from siicl import gputrace, png, surfaces
+import pytest
+
+from siicl import gputrace, paths, png, surfaces
 from siicl.surfaces import Format, SurfaceDesc
+from tests.test_png import symlink
 
 RGBA8 = Format("RGBA8", surfaces.VK_R8G8B8A8_UNORM, 4)
 
@@ -59,6 +63,45 @@ def test_the_trace_is_off_without_its_environment_variable(monkeypatch, tmp_path
     assert trace.presents == (2, 3) and not trace.images
     trace.close()
     assert (tmp_path / "trace" / "trace.log").exists()
+
+
+def test_a_trace_folder_inside_the_repository_is_refused(monkeypatch):
+    inside = paths.project_root() / "trace-in-repo"
+    with pytest.raises(paths.OutputPathError):
+        gputrace.Trace(inside, FakeRenderer({}))
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(inside))
+    with pytest.raises(paths.OutputPathError):
+        gputrace.Trace.from_environment(FakeRenderer({}))
+    assert not inside.exists()
+
+
+def test_a_trace_log_that_is_a_link_is_refused_and_a_png_replaces_a_link_of_its_name(tmp_path, monkeypatch):
+    elsewhere, folder = tmp_path / "elsewhere", tmp_path / "trace"
+    elsewhere.mkdir()
+    folder.mkdir()
+    (elsewhere / "file").write_bytes(b"not the trace's")
+    symlink(folder / "trace.log", elsewhere / "file")
+    with pytest.raises(paths.OutputPathError, match="is a link"):
+        gputrace.Trace(folder, FakeRenderer({}))
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(folder))
+    with pytest.raises(paths.OutputPathError, match="is a link"):
+        gputrace.Trace.folder_from_environment()
+    if hasattr(os, "O_NOFOLLOW"):  # nor is a link made after the check followed
+        with monkeypatch.context() as patch:
+            patch.setattr(paths, "is_link", lambda path: False)
+            with pytest.raises(OSError):
+                gputrace.Trace(folder, FakeRenderer({}))
+    assert (elsewhere / "file").read_bytes() == b"not the trace's"
+
+    (folder / "trace.log").unlink()
+    name = "000000-f1-texture-1000-RGBA8-1x1.png"
+    symlink(folder / name, elsewhere / "file")
+    trace = gputrace.Trace(folder, FakeRenderer({0x1000: bytes((1, 2, 3, 255))}))
+    trace.dump(surface(0x1000, 1, 1), "texture")
+    trace.close()
+    assert (elsewhere / "file").read_bytes() == b"not the trace's"
+    assert not (folder / name).is_symlink()
+    assert (folder / name).read_bytes() == png.encode(1, 1, bytes((1, 2, 3)), channels=3)
 
 
 def test_a_target_is_written_when_a_pass_stops_writing_it_in_the_presents_asked_for(tmp_path):

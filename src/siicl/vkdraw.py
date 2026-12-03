@@ -381,24 +381,48 @@ class Renderer:
         self._clear(desc, value, rect, level, layer, depth=False)
 
     def clear_depth_stencil(
-        self, desc: SurfaceDesc, depth: float, stencil: int, rect: Rect | None = None, *, level: int = 0, layer: int = 0
+        self,
+        desc: SurfaceDesc,
+        depth: float,
+        stencil: int,
+        rect: Rect | None = None,
+        *,
+        level: int = 0,
+        layer: int = 0,
+        aspects: int = vk.ASPECT_DEPTH | vk.ASPECT_STENCIL,
     ) -> None:
-        """Clear a depth, stencil or depth-stencil surface (one level and layer), or a rectangle of it.
-        A format without one of the aspects ignores its value."""
+        """Clear the depth, the stencil or both (`aspects`) of a depth, stencil or depth-stencil surface
+        (one level and layer), or of a rectangle of it; the other aspect keeps its values. A format
+        without one of the aspects ignores its value."""
         if desc.format.vk not in _DEPTH_PARTS:
             raise ValueError(f"{desc.format.name} is not a depth format")
-        self._clear(desc, struct.pack("<fI", depth, stencil & 0xFF), rect, level, layer, depth=True)
+        aspects &= _aspect(desc.format.vk)
+        if aspects:
+            value = struct.pack("<fI", depth, stencil & 0xFF)
+            self._clear(desc, value, rect, level, layer, depth=True, aspects=aspects)
 
-    def _clear(self, desc: SurfaceDesc, value: bytes, rect: Rect | None, level: int, layer: int, depth: bool) -> None:
+    def _clear(
+        self,
+        desc: SurfaceDesc,
+        value: bytes,
+        rect: Rect | None,
+        level: int,
+        layer: int,
+        depth: bool,
+        aspects: int | None = None,
+    ) -> None:
+        """Clear `aspects` (by default every aspect of the format) of one level and layer, or of a
+        rectangle of it. Layout barriers cover every aspect of the image."""
         gpu = self.gpu
         image = self.image(desc)
         aspect = _aspect(desc.format.vk)
+        cleared = aspect if aspects is None else aspects
         x, y, w, h = self._check_rect(desc, level, layer, rect)
         whole = (x, y, w, h) == (0, 0, *level_extent(desc, level)[:2]) and desc.depth == 1
         clear = gpu.vk.CmdClearDepthStencilImage if depth else gpu.vk.CmdClearColorImage
         buf = (c_uint32 * 4).from_buffer_copy(value.ljust(16, b"\0"))
         if whole:
-            rng = vk.SubresourceRange(aspect, level, 1, layer, 1)
+            rng = vk.SubresourceRange(cleared, level, 1, layer, 1)
 
             def record(cb):
                 gpu.barrier(cb, image, vk.LAYOUT_TRANSFER_DST, aspect)
@@ -407,18 +431,27 @@ class Renderer:
             gpu.submit(record)
             return
         # Vulkan clears whole subresources outside a render pass: clear a scratch image of the
-        # rectangle's size and copy it in. This works for every format the device can copy.
+        # rectangle's size and copy it in. This works for every format the device can copy. To clear
+        # one aspect of a depth-stencil image, the scratch image first gets the rectangle's texels, as
+        # some drivers (lavapipe) copy whole texels even when a copy names one aspect.
         scratch = gpu.create_image(desc.format.vk, (w, h, 1), usage=vk.USAGE_TRANSFER_SRC | vk.USAGE_TRANSFER_DST)
         try:
-            rng = vk.SubresourceRange(aspect, 0, 1, 0, 1)
+            rng = vk.SubresourceRange(cleared, 0, 1, 0, 1)
             copy = vk.ImageCopy(
                 vk.SubresourceLayers(aspect, 0, 0, 1), vk.Offset3D(0, 0, 0),
                 vk.SubresourceLayers(aspect, level, layer, 1), vk.Offset3D(x, y, 0),
                 vk.Extent3D(w, h, 1),
             )  # fmt: skip
+            fill = vk.ImageCopy(copy.dstSubresource, copy.dstOffset, copy.srcSubresource, copy.srcOffset, copy.extent)
 
             def record(cb):
                 gpu.barrier(cb, scratch, vk.LAYOUT_TRANSFER_DST, aspect)
+                if cleared != aspect:
+                    gpu.barrier(cb, image, vk.LAYOUT_TRANSFER_SRC, aspect)
+                    gpu.vk.CmdCopyImage(
+                        cb, image.handle, vk.LAYOUT_TRANSFER_SRC, scratch.handle, vk.LAYOUT_TRANSFER_DST, 1, byref(fill)
+                    )
+                    gpu.barrier(cb, scratch, vk.LAYOUT_TRANSFER_DST, aspect)  # the clear writes after the copy
                 clear(cb, scratch.handle, vk.LAYOUT_TRANSFER_DST, byref(buf), 1, byref(rng))
                 gpu.barrier(cb, scratch, vk.LAYOUT_TRANSFER_SRC, aspect)
                 gpu.barrier(cb, image, vk.LAYOUT_TRANSFER_DST, aspect)

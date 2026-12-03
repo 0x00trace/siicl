@@ -102,6 +102,50 @@ def test_clear_depth_stencil(renderer, fmt):
     assert renderer.read_back(desc) == _fill(13, 7, inside, (1, 1, 2, 2), _fill(13, 7, outside))
 
 
+@pytest.mark.parametrize("fmt", [D24S8, D32S8], ids=["D24S8", "D32S8"])
+def test_clear_depth_or_stencil_only(renderer, fmt):
+    _supported(renderer, fmt)
+    desc = _desc(fmt, address=0x68000 + fmt.vk)
+    renderer.clear_depth_stencil(desc, 0.0, 0x5A)
+    renderer.clear_depth_stencil(desc, 1.0, 0x0F, rect=(1, 1, 2, 2), aspects=vk.ASPECT_DEPTH)
+    renderer.clear_depth_stencil(desc, 0.0, 0x33, rect=(2, 2, 3, 3), aspects=vk.ASPECT_STENCIL)
+    renderer.clear_depth_stencil(desc, 0.0, 0x77, rect=(0, 0, 1, 1), aspects=0)  # nothing
+
+    def texel(depth, stencil):
+        if fmt is D24S8:
+            return struct.pack("<I", stencil << 24 | (0xFFFFFF if depth else 0))
+        return struct.pack("<fI", depth, stencil)
+
+    def inside(x, y, rect):
+        return rect[0] <= x < rect[0] + rect[2] and rect[1] <= y < rect[1] + rect[3]
+
+    expected = b"".join(
+        texel(1.0 if inside(x, y, (1, 1, 2, 2)) else 0.0, 0x33 if inside(x, y, (2, 2, 3, 3)) else 0x5A)
+        for y in range(7)
+        for x in range(13)
+    )
+    assert renderer.read_back(desc) == expected
+    renderer.clear_depth_stencil(desc, 0.0, 0x01, aspects=vk.ASPECT_STENCIL)
+    assert renderer.read_back(desc) == b"".join(
+        texel(1.0 if inside(x, y, (1, 1, 2, 2)) else 0.0, 0x01) for y in range(7) for x in range(13)
+    )
+
+
+def test_a_rectangle_of_one_aspect_is_cleared_only_after_its_scratch_image_is_filled(renderer, monkeypatch):
+    _supported(renderer, D24S8)
+    desc = _desc(D24S8, address=0x6C000)
+    renderer.clear_depth_stencil(desc, 0.0, 0x5A)
+    calls = []
+    for name in ("CmdCopyImage", "CmdPipelineBarrier", "CmdClearDepthStencilImage"):
+        real = getattr(renderer.gpu.vk, name)
+        monkeypatch.setattr(
+            renderer.gpu.vk, name, lambda *args, name=name, real=real: calls.append(name) or real(*args)
+        )
+    renderer.clear_depth_stencil(desc, 1.0, 0, rect=(1, 1, 2, 2), aspects=vk.ASPECT_DEPTH)
+    fill, clear = calls.index("CmdCopyImage"), calls.index("CmdClearDepthStencilImage")
+    assert fill < clear and "CmdPipelineBarrier" in calls[fill:clear]  # both write the scratch image
+
+
 @pytest.mark.parametrize("fmt", [RGBA8, D32, D24S8, D32S8], ids=["RGBA8", "D32", "D24S8", "D32S8"])
 def test_upload_read_back(renderer, fmt):
     _supported(renderer, fmt)

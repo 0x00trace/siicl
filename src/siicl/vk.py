@@ -34,6 +34,7 @@ OPTIONAL_FEATURES = {
     "multiViewport": 18,
     "vertexPipelineStoresAndAtomics": 25,  # the translated shaders write their status buffer
     "fragmentStoresAndAtomics": 26,
+    "shaderClipDistance": 37,  # vertex programs that write clip distances (draws with them are skipped without)
 }
 DEVICE_TYPE_DISCRETE = 2
 
@@ -669,19 +670,48 @@ _VOID = {
 }
 
 
+# Entry points a Vulkan 1.2 loader does not export (Vulkan 1.3's dynamic rendering, used by draws). They
+# are looked up when first used, so that the compute runner works with such a loader.
+_LATE = {"vkCmdBeginRendering", "vkCmdEndRendering"}
+
+
 class _Vk:
     """The Vulkan functions, with their argument types, from the system loader."""
 
     def __init__(self) -> None:
         try:
-            lib = C.CDLL("libvulkan.so.1")
+            self._lib = C.CDLL("libvulkan.so.1")
         except OSError as err:
             raise VulkanError(f"libvulkan.so.1 not found ({err}); install vulkan-icd-loader") from err
-        for name, args in _SIGNATURES.items():
-            fn = getattr(lib, name)
-            fn.argtypes = list(args)
-            fn.restype = None if name in _VOID else c_int32
-            setattr(self, name[2:], fn)
+        for name in _SIGNATURES:
+            if name not in _LATE:
+                setattr(self, name[2:], self._function(name))
+
+    def _function(self, name: str):
+        fn = getattr(self._lib, name)
+        fn.argtypes = list(_SIGNATURES[name])
+        fn.restype = None if name in _VOID else c_int32
+        return fn
+
+    def __getattr__(self, attr: str):
+        """A function of _LATE, looked up at its first use; VulkanError when the loader lacks it."""
+        name = "vk" + attr
+        if name not in _LATE:
+            raise AttributeError(attr)
+        try:
+            fn = self._function(name)
+        except AttributeError:
+            raise VulkanError(f"libvulkan.so.1 has no {name}; it needs a Vulkan 1.3 loader") from None
+        setattr(self, attr, fn)
+        return fn
+
+    def has(self, name: str) -> bool:
+        """Whether the loader exports the function `name` ("vkCmdBeginRendering")."""
+        try:
+            getattr(self, name[2:])
+        except AttributeError, VulkanError:
+            return False
+        return True
 
 
 def _check(result: int, what: str) -> None:
@@ -792,7 +822,9 @@ class Gpu:
         for i in OPTIONAL_FEATURES.values():
             features[i] = supported[i]
         # dynamic rendering (core in 1.3) lets vkdraw draw without render passes and framebuffers
-        self.dynamic_rendering = self.graphics and self.api_version >= API_VERSION_1_3
+        self.dynamic_rendering = (
+            self.graphics and self.api_version >= API_VERSION_1_3 and all(vk.has(name) for name in _LATE)
+        )
         rendering = DynamicRenderingFeatures(ST_DYNAMIC_RENDERING_FEATURES, None, 1)
         dinfo = DeviceCreateInfo(ST_DEVICE, None, 0, 1, C.pointer(queue), 0, None, 0, None, C.pointer(features))
         if self.dynamic_rendering:
@@ -935,6 +967,7 @@ class Gpu:
         _check(vk.AllocateCommandBuffers(dev, byref(info), byref(cb)), "vkAllocateCommandBuffers")
         cbs = (c_void_p * 1)(cb)
         fence = Handle()
+        running = False  # submitted, and not seen to finish
         try:
             _check(vk.BeginCommandBuffer(cb, byref(CommandBufferBeginInfo(ST_BEGIN, None, 1, None))), "vkBegin")
             record(cb)
@@ -942,11 +975,16 @@ class Gpu:
             _check(vk.CreateFence(dev, byref(FenceCreateInfo(ST_FENCE, None, 0)), None, byref(fence)), "vkCreateFence")
             submit = SubmitInfo(ST_SUBMIT, None, 0, None, None, 1, cbs, 0, None)
             _check(vk.QueueSubmit(self.queue, 1, byref(submit), fence), "vkQueueSubmit")
+            running = True
             result = vk.WaitForFences(dev, 1, byref(fence), 1, int(timeout * 1e9))
             if result == TIMEOUT:
                 raise VulkanError(f"the GPU did not finish within {timeout:.0f} s")
             _check(result, "vkWaitForFences")
+            running = False
         finally:
+            if running:
+                # The work may still run: the fence and the command buffer are freed only once it is done.
+                vk.DeviceWaitIdle(dev)
             if fence.value:
                 vk.DestroyFence(dev, fence, None)
             vk.FreeCommandBuffers(dev, self.pool, 1, cbs)
@@ -1046,61 +1084,53 @@ class Gpu:
             w.dstSet = dset
         vk.UpdateDescriptorSets(dev, len(writes), warr, 0, None)
 
-        cb_info = CommandBufferAllocateInfo(ST_COMMAND_BUFFER, None, self.pool, 0, 1)
-        cb = c_void_p()
-        _check(vk.AllocateCommandBuffers(dev, byref(cb_info), byref(cb)), "vkAllocateCommandBuffers")
-        begin = CommandBufferBeginInfo(ST_BEGIN, None, 1, None)
-        _check(vk.BeginCommandBuffer(cb, byref(begin)), "vkBeginCommandBuffer")
+        def record(cb) -> None:
+            def image_barrier(img, layers, src, dst, old, new, src_stage, dst_stage):
+                bar = ImageMemoryBarrier(
+                    ST_IMAGE_BARRIER, None, src, dst, old, new, QUEUE_FAMILY_IGNORED, QUEUE_FAMILY_IGNORED, img,
+                    SubresourceRange(ASPECT_COLOR, 0, 1, 0, layers),
+                )  # fmt: skip
+                vk.CmdPipelineBarrier(cb, src_stage, dst_stage, 0, 0, None, 0, None, 1, byref(bar))
 
-        def image_barrier(img, layers, src, dst, old, new, src_stage, dst_stage):
-            bar = ImageMemoryBarrier(
-                ST_IMAGE_BARRIER, None, src, dst, old, new, QUEUE_FAMILY_IGNORED, QUEUE_FAMILY_IGNORED, img,
-                SubresourceRange(ASPECT_COLOR, 0, 1, 0, layers),
-            )  # fmt: skip
-            vk.CmdPipelineBarrier(cb, src_stage, dst_stage, 0, 0, None, 0, None, 1, byref(bar))
+            def region(surface, dim, layers):
+                depth = 1 if dim.endswith("ARRAY") else surface.depth
+                sub = SubresourceLayers(ASPECT_COLOR, 0, 0, layers)
+                return BufferImageCopy(0, 0, 0, sub, Offset3D(0, 0, 0), Extent3D(surface.width, surface.height, depth))
 
-        def region(surface, dim, layers):
-            depth = 1 if dim.endswith("ARRAY") else surface.depth
-            sub = SubresourceLayers(ASPECT_COLOR, 0, 0, layers)
-            return BufferImageCopy(0, 0, 0, sub, Offset3D(0, 0, 0), Extent3D(surface.width, surface.height, depth))
+            host = MemoryBarrier(ST_MEMORY_BARRIER, None, ACCESS_HOST_WRITE, ACCESS_TRANSFER_READ | ACCESS_SHADER_READ)
+            vk.CmdPipelineBarrier(cb, PIPE_HOST, PIPE_TRANSFER | PIPE_COMPUTE, 0, 1, byref(host), 0, None, 0, None)
+            for img, layers, surface, dim, staging, _, _ in images:
+                image_barrier(
+                    img,
+                    layers,
+                    0,
+                    ACCESS_TRANSFER_WRITE,
+                    LAYOUT_UNDEFINED,
+                    LAYOUT_TRANSFER_DST,
+                    PIPE_TOP,
+                    PIPE_TRANSFER,
+                )
+                r = region(surface, dim, layers)
+                vk.CmdCopyBufferToImage(cb, staging, img, LAYOUT_TRANSFER_DST, 1, byref(r))
+                image_barrier(
+                    img, layers, ACCESS_TRANSFER_WRITE, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE,
+                    LAYOUT_TRANSFER_DST, LAYOUT_GENERAL, PIPE_TRANSFER, PIPE_COMPUTE,
+                )  # fmt: skip
+            vk.CmdBindPipeline(cb, BIND_POINT_COMPUTE, pipeline)
+            vk.CmdBindDescriptorSets(cb, BIND_POINT_COMPUTE, pipeline_layout, 0, 1, byref(dset), 0, None)
+            vk.CmdDispatch(cb, *launch.grid)
+            for img, layers, surface, dim, staging, _, _ in images:
+                image_barrier(
+                    img, layers, ACCESS_SHADER_WRITE, ACCESS_TRANSFER_READ,
+                    LAYOUT_GENERAL, LAYOUT_TRANSFER_SRC, PIPE_COMPUTE, PIPE_TRANSFER,
+                )  # fmt: skip
+                r = region(surface, dim, layers)
+                vk.CmdCopyImageToBuffer(cb, img, LAYOUT_TRANSFER_SRC, staging, 1, byref(r))
+            done = MemoryBarrier(ST_MEMORY_BARRIER, None, ACCESS_SHADER_WRITE | ACCESS_TRANSFER_WRITE, ACCESS_HOST_READ)
+            vk.CmdPipelineBarrier(cb, PIPE_COMPUTE | PIPE_TRANSFER, PIPE_HOST, 0, 1, byref(done), 0, None, 0, None)
 
-        host = MemoryBarrier(ST_MEMORY_BARRIER, None, ACCESS_HOST_WRITE, ACCESS_TRANSFER_READ | ACCESS_SHADER_READ)
-        vk.CmdPipelineBarrier(cb, PIPE_HOST, PIPE_TRANSFER | PIPE_COMPUTE, 0, 1, byref(host), 0, None, 0, None)
-        for img, layers, surface, dim, staging, _, _ in images:
-            image_barrier(
-                img, layers, 0, ACCESS_TRANSFER_WRITE, LAYOUT_UNDEFINED, LAYOUT_TRANSFER_DST, PIPE_TOP, PIPE_TRANSFER
-            )
-            r = region(surface, dim, layers)
-            vk.CmdCopyBufferToImage(cb, staging, img, LAYOUT_TRANSFER_DST, 1, byref(r))
-            image_barrier(
-                img, layers, ACCESS_TRANSFER_WRITE, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE,
-                LAYOUT_TRANSFER_DST, LAYOUT_GENERAL, PIPE_TRANSFER, PIPE_COMPUTE,
-            )  # fmt: skip
-        vk.CmdBindPipeline(cb, BIND_POINT_COMPUTE, pipeline)
-        vk.CmdBindDescriptorSets(cb, BIND_POINT_COMPUTE, pipeline_layout, 0, 1, byref(dset), 0, None)
-        vk.CmdDispatch(cb, *launch.grid)
-        for img, layers, surface, dim, staging, _, _ in images:
-            image_barrier(
-                img, layers, ACCESS_SHADER_WRITE, ACCESS_TRANSFER_READ,
-                LAYOUT_GENERAL, LAYOUT_TRANSFER_SRC, PIPE_COMPUTE, PIPE_TRANSFER,
-            )  # fmt: skip
-            r = region(surface, dim, layers)
-            vk.CmdCopyImageToBuffer(cb, img, LAYOUT_TRANSFER_SRC, staging, 1, byref(r))
-        done = MemoryBarrier(ST_MEMORY_BARRIER, None, ACCESS_SHADER_WRITE | ACCESS_TRANSFER_WRITE, ACCESS_HOST_READ)
-        vk.CmdPipelineBarrier(cb, PIPE_COMPUTE | PIPE_TRANSFER, PIPE_HOST, 0, 1, byref(done), 0, None, 0, None)
-        _check(vk.EndCommandBuffer(cb), "vkEndCommandBuffer")
-
-        fence_info = FenceCreateInfo(ST_FENCE, None, 0)
-        fence = Handle()
-        _check(vk.CreateFence(dev, byref(fence_info), None, byref(fence)), "vkCreateFence")
-        cleanup.append(lambda: vk.DestroyFence(dev, fence, None))
-        cbs = (c_void_p * 1)(cb)
-        submit = SubmitInfo(ST_SUBMIT, None, 0, None, None, 1, cbs, 0, None)
-        _check(vk.QueueSubmit(self.queue, 1, byref(submit), fence), "vkQueueSubmit")
-        result = vk.WaitForFences(dev, 1, byref(fence), 1, int(timeout * 1e9))
-        if result == TIMEOUT:
-            raise VulkanError(f"the GPU did not finish within {timeout:.0f} s")
-        _check(result, "vkWaitForFences")
+        # submit() frees the command buffer and the fence once the work is done, as each run makes new ones.
+        self.submit(record, timeout=timeout)
 
         for _, _, surface, _, _, ptr, size in images:
             surface.data = list(struct.unpack(f"<{size // 4}I", C.string_at(ptr, size)))

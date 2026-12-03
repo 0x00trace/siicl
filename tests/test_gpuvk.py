@@ -6,7 +6,7 @@ import struct
 import pytest
 
 from siicl import drawstate as ds
-from siicl import gpu, gpuvk, png, surfaces, vk, vkdraw
+from siicl import gpu, gpuvk, png, surfaces, translate, vk, vkdraw
 from siicl import surfaces as s
 from tests.sassasm import bra_self, exit_, mov_imm, program, s2r, word
 from tests.test_drawstate import attribute, f
@@ -38,6 +38,14 @@ def renderer():
     yield r
     r.close()
     device.close()
+
+
+@pytest.fixture
+def drawer(renderer):
+    """The renderer, for a test that draws: skipped on a device that can't (Vulkan 1.3 dynamic rendering)."""
+    if not renderer.gpu.dynamic_rendering:
+        pytest.skip(f"{renderer.gpu.name} can't draw with dynamic rendering")
+    return renderer
 
 
 def _floats(*values):
@@ -251,9 +259,9 @@ def red_clear():
     ]
 
 
-def test_an_indexed_quad_is_drawn_from_guest_memory(renderer, tmp_path):
+def test_an_indexed_quad_is_drawn_from_guest_memory(drawer, tmp_path):
     memory, read = quad_memory()
-    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=1, frame_step=1, read=read)
+    backend = gpuvk.VulkanBackend(drawer, frames_dir=tmp_path, max_frames=1, frame_step=1, read=read)
     executor = run(backend, *red_clear(), *quad_state(), *indexed_quad())
     assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
     assert backend.shader_counts == {"vertex programs translated": 1, "pixel programs translated": 1}
@@ -269,11 +277,11 @@ def test_an_indexed_quad_is_drawn_from_guest_memory(renderer, tmp_path):
     assert backend.counts["draws skipped: index buffer not mapped"] == 1
 
 
-def test_a_perspective_varying_read_with_pass_is_the_varying_over_w(renderer, tmp_path):
+def test_a_perspective_varying_read_with_pass_is_the_varying_over_w(drawer, tmp_path):
     # The hardware leaves the second half of the perspective division to the pixel program, which
     # multiplies what IPA.PASS gives by the reciprocal of the position's w. This program does not.
     memory, read = quad_memory(w=4.0)
-    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=1, frame_step=1, read=read)
+    backend = gpuvk.VulkanBackend(drawer, frames_dir=tmp_path, max_frames=1, frame_step=1, read=read)
     executor = run(backend, *red_clear(), *quad_state(), *indexed_quad())
     assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
     executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
@@ -282,12 +290,12 @@ def test_a_perspective_varying_read_with_pass_is_the_varying_over_w(renderer, tm
     assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
 
 
-def test_the_output_components_a_vertex_program_does_not_write_are_0_0_0_1(renderer, tmp_path):
+def test_the_output_components_a_vertex_program_does_not_write_are_0_0_0_1(drawer, tmp_path):
     # A full-screen pass often writes only x and y of the position and of a varying. The hardware gives
     # the rest (0, 0, 0, 1); with w left undefined the quad would not be drawn.
     xy_only = [ald(0, 0x80), ast(0x70, 0, "64"), ald(4, 0x90), ast(0x80, 4, "64"), exit_(), bra_self(5)]
     memory, read = quad_memory(vertex_program=xy_only)
-    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=1, frame_step=1, read=read)
+    backend = gpuvk.VulkanBackend(drawer, frames_dir=tmp_path, max_frames=1, frame_step=1, read=read)
     executor = run(backend, *red_clear(), *quad_state(), *indexed_quad())
     assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
     executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
@@ -295,6 +303,30 @@ def test_the_output_components_a_vertex_program_does_not_write_are_0_0_0_1(rende
     red, green = bytes((255, 0, 0, 255)), bytes((0, 255, 0, 255))
     rows = [red * 64] * 8 + [red * 16 + green * 32 + red * 16] * 16 + [red * 64] * 8
     assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
+
+
+@pytest.mark.parametrize("supported", [True, False], ids=["supported", "unsupported"])
+def test_a_program_that_writes_clip_distances_needs_shader_clip_distance(renderer, request, monkeypatch, supported):
+    memory, read = quad_memory()
+    header = bytearray(vertex_header([0xF, 0xF], [0xF]))
+    header[0x48] |= 1  # writes clip distance 0
+    lines = [*PASS_THROUGH[:4], mov_imm(8, 0x3F800000), ast(0x2C0, 8, ""), exit_(), bra_self(7)]
+    code = bytes(header) + program(*lines)
+    memory[VERTEX_PROGRAM - MEMORY : VERTEX_PROGRAM - MEMORY + len(code)] = code
+    assert gpuvk.translate_program(code, "vertex", 1).clips and not gpuvk.translate_program(code, "vertex", 0).clips
+    if supported:  # the draw is carried out: it needs a device that draws and has the feature
+        request.getfixturevalue("drawer")
+        if not renderer.gpu.features.get("shaderClipDistance"):
+            pytest.skip(f"{renderer.gpu.name} has no shaderClipDistance")
+    else:  # the draw is skipped, so any device will do
+        monkeypatch.setitem(renderer.gpu.features, "shaderClipDistance", False)
+    backend = gpuvk.VulkanBackend(renderer, read=read)
+    run(backend, *red_clear(), *quad_state(), write(THREE_D, gpuvk.USER_CLIP_ENABLE, 1), *indexed_quad())
+    if supported:
+        assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
+    else:
+        assert backend.counts == {"clears": 1, "draws skipped: clip distances not supported": 1}
+        assert any("shaderClipDistance" in note for note in backend.notes)
 
 
 def test_a_program_that_cannot_be_translated_skips_its_draws_and_is_noted_once(renderer):
@@ -306,6 +338,28 @@ def test_a_program_that_cannot_be_translated_skips_its_draws_and_is_noted_once(r
     assert backend.shader_counts == {"vertex programs translated": 1, "pixel programs not translated": 1}
     assert sum("pixel program at" in text for text in backend.notes) == 1
     assert "pixel program at" in backend.summary()
+
+
+@pytest.mark.parametrize("size", [0x6000, 0x48000], ids=["not mapped", "no end"])
+def test_a_program_not_found_is_looked_for_again_once_its_memory_changes(size):
+    memory, read = quad_memory(size)
+    start = PIXEL_PROGRAM - MEMORY
+    pixel = bytes(memory[start : VERTICES - MEMORY])
+    memory[start : VERTICES - MEMORY] = bytes(len(pixel))  # not uploaded yet
+    reads = []
+    backend = gpuvk.VulkanBackend(object(), read=lambda a, n: reads.append(n) or read(a, n))
+    program = ds.Program(5, "pixel", PIXEL_PROGRAM, 4)
+    missing = backend.shader(program)
+    assert missing.error == ("not mapped" if size == 0x6000 else "no end in 0x40000 bytes")
+    reads.clear()
+    assert backend.shader(program) is missing  # the same memory: not looked through again
+    assert len(reads) <= 2
+
+    memory[start : start + len(pixel)] = pixel  # uploaded
+    found = backend.shader(program)
+    assert not found.error and backend.shader(program) is found
+    assert backend.shader_counts == {"pixel programs not found": 1, "pixel programs translated": 1}
+    assert sum("pixel program at" in text for text in backend.notes) == 1
 
 
 def test_descriptor_sets_are_moved_to_the_stage_set():
@@ -376,9 +430,9 @@ def black_clear():
     ]
 
 
-def test_a_block_linear_texture_is_sampled_through_its_header_and_sampler(renderer, tmp_path):
+def test_a_block_linear_texture_is_sampled_through_its_header_and_sampler(drawer, tmp_path):
     memory, read = texture_memory()
-    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=2, frame_step=1, read=read)
+    backend = gpuvk.VulkanBackend(drawer, frames_dir=tmp_path, max_frames=2, frame_step=1, read=read)
     executor = run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
     assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
     assert backend.shader_counts["pixel programs translated, sampling textures"] == 1
@@ -403,7 +457,7 @@ def test_a_block_linear_texture_is_sampled_through_its_header_and_sampler(render
 
 
 @pytest.mark.parametrize("dim", ["3D", "2D"])
-def test_a_3d_texture_one_slice_deep_is_sampled_in_3d_or_as_its_slice(renderer, tmp_path, dim):
+def test_a_3d_texture_one_slice_deep_is_sampled_in_3d_or_as_its_slice(drawer, tmp_path, dim):
     """A 3D texture header of depth one makes a 3D image, so a program sampling it in 3D draws; a
     program sampling it in 2D samples its one slice."""
     memory, read = texture_memory()
@@ -418,7 +472,7 @@ def test_a_3d_texture_one_slice_deep_is_sampled_in_3d_or_as_its_slice(renderer, 
     colour = bytes((10, 200, 30, 255))
     texels = s.swizzle(colour, desc)
     memory[TEXEL - MEMORY : TEXEL - MEMORY + len(texels)] = texels
-    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=2, frame_step=1, read=read)
+    backend = gpuvk.VulkanBackend(drawer, frames_dir=tmp_path, max_frames=2, frame_step=1, read=read)
     executor = run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
     assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
     executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
@@ -442,7 +496,7 @@ ARRAY_PROGRAMS = {
 
 
 @pytest.mark.parametrize(("name", "layer"), [("TEX", 2), ("TLD", 1), ("TXD", 2)])
-def test_a_2d_array_texture_is_sampled_at_the_layer_the_program_names(renderer, tmp_path, name, layer):
+def test_a_2d_array_texture_is_sampled_at_the_layer_the_program_names(drawer, tmp_path, name, layer):
     """A 2D array header of three layers, one colour each, makes a view of every layer, and the
     program's layer register picks the colour."""
     memory, read = texture_memory()
@@ -457,7 +511,7 @@ def test_a_2d_array_texture_is_sampled_at_the_layer_the_program_names(renderer, 
     colours = [bytes((10, 200, 30, 255)), bytes((200, 10, 30, 255)), bytes((30, 10, 200, 255))]
     texels = s.swizzle(b"".join(colours), desc)
     memory[TEXEL - MEMORY : TEXEL - MEMORY + len(texels)] = texels
-    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=2, frame_step=1, read=read)
+    backend = gpuvk.VulkanBackend(drawer, frames_dir=tmp_path, max_frames=2, frame_step=1, read=read)
     executor = run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
     assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
     executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
@@ -467,7 +521,7 @@ def test_a_2d_array_texture_is_sampled_at_the_layer_the_program_names(renderer, 
     assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
 
 
-def test_a_rendered_surface_is_sampled_and_noted_only_when_its_size_or_format_differs(renderer, tmp_path):
+def test_a_rendered_surface_is_sampled_and_noted_only_when_its_size_or_format_differs(drawer, tmp_path):
     """The texture header names a colour target that a clear has filled. A target format and the
     texture format of the same texels have different names, which is no difference."""
     source = ADDRESS + 0x100_0000
@@ -482,7 +536,7 @@ def test_a_rendered_surface_is_sampled_and_noted_only_when_its_size_or_format_di
     for width, noted in ((64, False), (32, True)):
         header = texture_header(source, width, 32, 0, swizzle)
         memory[TIC + 32 * 3 - MEMORY : TIC + 32 * 4 - MEMORY] = header
-        backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path / str(width), max_frames=1, read=read)
+        backend = gpuvk.VulkanBackend(drawer, frames_dir=tmp_path / str(width), max_frames=1, read=read)
         executor = run(backend, *green_clear, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
         assert backend.counts == {"clears": 2, "draws": 1}, backend.summary()
         assert backend.texture_counts == {"rendered surfaces sampled": 1}
@@ -566,6 +620,144 @@ def test_a_draw_whose_texture_pool_is_not_set_is_skipped(renderer):
     backend = gpuvk.VulkanBackend(renderer, read=read)
     run(backend, *black_clear(), *quad_state(), *texture_state()[2:], *indexed_quad())
     assert backend.counts["draws skipped: texture outside its pool"] == 1
+
+
+def test_guest_transfers_follow_every_page_between_their_ends():
+    """GPU pages 0x10000-0x12fff map to CPU 0x80000, 0x90000 and 0x82000: the ends of a transfer over
+    all three look contiguous, and the middle page is somewhere else."""
+    pages = {0x10000: 0x80000, 0x11000: 0x90000, 0x12000: 0x82000}
+    memory = {cpu + i: (cpu >> 12) + i & 0xFF for cpu in (0x80000, 0x81000, 0x82000, 0x90000) for i in range(0x1000)}
+
+    def resolve(address):
+        cpu = pages.get(address & ~0xFFF)
+        return None if cpu is None else cpu + (address & 0xFFF)
+
+    def read(address, n):
+        return bytes(memory[address + i] for i in range(n))
+
+    def write(address, data):
+        for i, b in enumerate(bytes(data)):
+            memory[address + i] = b
+
+    backend = gpuvk.VulkanBackend(object(), resolve=resolve, read=read, write=write)
+    expected = read(0x80800, 0x800) + read(0x90000, 0x1000) + read(0x82000, 0x800)
+    assert backend._read_gpu(0x10800, 0x2000) == expected
+    assert backend._write_gpu(0x10FFE, b"abcd")
+    assert read(0x80FFE, 2) == b"ab" and read(0x90000, 2) == b"cd" and read(0x81000, 2) != b"cd"
+
+    # By mapping ranges: one read for each piece that is contiguous in CPU memory.
+    reads = []
+    extents = {0x10000: (0x80000, 0x1000), 0x11000: (0x90000, 0x1000), 0x12000: (0x82000, 0x1000)}
+
+    def extent(address):
+        found = extents.get(address & ~0xFFF)
+        return None if found is None else (found[0] + (address & 0xFFF), found[1] - (address & 0xFFF))
+
+    backend = gpuvk.VulkanBackend(
+        object(), resolve=resolve, extent=extent, read=lambda a, n: reads.append((a, n)) or read(a, n), write=write
+    )
+    expected = read(0x80800, 0x800) + read(0x90000, 0x1000) + read(0x82000, 0x800)
+    reads.clear()
+    assert backend._read_gpu(0x10800, 0x2000) == expected
+    assert reads == [(0x80800, 0x800), (0x90000, 0x1000), (0x82000, 0x800)]
+
+    del pages[0x11000]  # the middle page unmapped: nothing is read or written
+    backend = gpuvk.VulkanBackend(object(), resolve=resolve, read=read, write=write)
+    before = dict(memory)
+    assert backend._read_gpu(0x10800, 0x2000) is None
+    assert not backend._write_gpu(0x10800, bytes(0x2000))
+    assert memory == before
+
+
+def test_a_storage_surface_too_large_is_refused_before_its_bytes_are_read():
+    fields = {
+        (6, 0): 0x03, (9, 7): s.FLOAT, (12, 10): s.FLOAT, (15, 13): s.FLOAT, (18, 16): s.FLOAT,
+        (21, 19): s.SOURCE_R, (24, 22): s.SOURCE_G, (27, 25): s.SOURCE_B, (30, 28): s.SOURCE_A,
+        (63, 41): LUT >> 9 & 0x7FFFFF, (79, 64): LUT >> 32, (87, 85): s.HEADER_BLOCKLINEAR,
+        (143, 128): 4095, (154, 151): s.TEX_2D, (175, 160): 4095, (189, 176): 0, (191, 191): 1,
+    }  # fmt: skip
+    header = bits(fields)
+    assert s.TextureHeader.parse(header).desc().width == 4096
+    reads = []
+
+    def read(address, n):
+        reads.append(n)
+        return header if address == LUT_TIC else bytes(n)
+
+    backend = gpuvk.VulkanBackend(object(), read=read)
+    binding = translate.Binding(1, "surface", handle=(0, 2), dim="2D", channels=4)
+    assert backend._storage(LUT_TIC, binding) == "surface too large"
+    assert reads == [32]  # the header only
+
+    # 16 texels by 4096 rows is few words, but the pitch makes them 8 GiB of guest memory.
+    fields = {
+        **fields, (87, 85): s.HEADER_PITCH, (63, 37): LUT >> 5 & 0x7FFFFFF, (111, 96): 0xFFFF, (143, 128): 15,
+    }  # fmt: skip
+    header = bits(fields)
+    assert s.TextureHeader.parse(header).desc().pitch == 0xFFFF << 5
+    reads.clear()
+    assert backend._storage(LUT_TIC, binding) == "surface too large"
+    assert reads == [32]
+
+
+@pytest.mark.parametrize("dim", ["2D", "2D_ARRAY"])
+def test_a_storage_surface_is_read_only_as_far_as_the_program_sees_it(dim):
+    """A 16x16 array of 16 layers with 4 levels: an image bound as 2D sees level 0 of layer 0, an
+    array image level 0 of every layer. The levels after the last layer's level 0 are not read."""
+    fields = {
+        (6, 0): 0x03, (9, 7): s.FLOAT, (12, 10): s.FLOAT, (15, 13): s.FLOAT, (18, 16): s.FLOAT,
+        (21, 19): s.SOURCE_R, (24, 22): s.SOURCE_G, (27, 25): s.SOURCE_B, (30, 28): s.SOURCE_A,
+        (63, 41): LUT >> 9 & 0x7FFFFF, (79, 64): LUT >> 32, (87, 85): s.HEADER_BLOCKLINEAR, (127, 124): 3,
+        (143, 128): 15, (154, 151): s.TEX_2D_ARRAY, (175, 160): 15, (189, 176): 15, (191, 191): 1,
+    }  # fmt: skip
+    header = bits(fields)
+    whole = s.TextureHeader.parse(header).desc()
+    assert (whole.layers, whole.levels) == (16, 4)
+    reads = []
+
+    def read(address, n):
+        reads.append(n)
+        return header if address == LUT_TIC else bytes(n)
+
+    backend = gpuvk.VulkanBackend(object(), read=read)
+    found = backend._storage(LUT_TIC, translate.Binding(1, "surface", handle=(0, 2), dim=dim, channels=4))
+    desc, data, linear, surface = found
+    level0 = 16 * 16 * 8  # RGBA16F
+    expected = s.layer_stride(whole) * 15 + level0 if dim == "2D_ARRAY" else level0
+    assert reads == [32, expected] and len(data) == expected < s.surface_size(whole)
+    assert desc.layers == (16 if dim == "2D_ARRAY" else 1) and len(linear) == level0 * desc.layers
+    assert len(surface.data) == 16 * 16 * 4 * desc.layers
+
+
+@pytest.mark.parametrize("vk_format", [s.VK_D24_UNORM_S8_UINT, s.VK_D32_SFLOAT_S8_UINT], ids=["D24S8", "D32S8"])
+@pytest.mark.parametrize("rect", [None, (1, 1, 2, 2)], ids=["whole", "rect"])
+def test_a_depth_or_a_stencil_clear_keeps_the_other_aspect(renderer, vk_format, rect):
+    fmt = next(f for f in s.DEPTH_TARGET_FORMATS.values() if f.vk == vk_format)
+    if not renderer.gpu.format_features(fmt.vk):
+        pytest.skip(f"{renderer.gpu.name} has no {fmt.name}")
+    desc = s.SurfaceDesc(0x7_0000_0000 + 0x10_0000 * vk_format + (0x1000 if rect else 0), 4, 4, fmt)
+    backend = gpuvk.VulkanBackend(renderer)
+
+    def clear(flags, depth, stencil, rect):
+        word = struct.unpack("<I", struct.pack("<f", depth))[0]
+        backend.clear(gpu.Clear(flags, (0, 0, 0, 0), word, stencil, 0, desc.address, None, desc, rect))
+
+    def texel(depth, stencil):
+        if vk_format == s.VK_D24_UNORM_S8_UINT:
+            return struct.pack("<I", stencil << 24 | int(depth * 0xFFFFFF))
+        return struct.pack("<fI", depth, stencil)
+
+    clear(3, 0.0, 0x55, None)  # depth and stencil
+    clear(1, 1.0, 0xAA, rect)  # the depth only
+    clear(2, 0.0, 0x11, rect)  # the stencil only
+    assert backend.counts["clears"] == 3
+    inside = (1, 1, 2, 2) if rect else (0, 0, 4, 4)
+    expected = b"".join(
+        texel(1.0, 0x11) if inside[0] <= x < inside[0] + inside[2] and inside[1] <= y < inside[1] + inside[3]
+        else texel(0.0, 0x55)
+        for y in range(4) for x in range(4)
+    )  # fmt: skip
+    assert renderer.read_back(desc) == expected
 
 
 def test_surface_words_round_trip_through_half_floats():

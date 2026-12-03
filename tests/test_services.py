@@ -711,6 +711,150 @@ def test_bsd_sockets_connect_only_through_the_loopback():
     assert struct.unpack_from("<ii", out) == (-1, net.BSD_ENETUNREACH)
 
 
+def test_bsd_refuses_a_port_in_use_and_ephemeral_ports_skip_ports_in_use():
+    from siicl.services import net
+
+    p = process()
+    session = services.Session(net.Sockets(p))
+    buffer = p.main_thread.stack_top - 0x100
+
+    def call(command, payload, sockaddr=None):
+        kw = {}
+        if sockaddr is not None:
+            p.cpu.write(buffer, sockaddr)
+            kw["sends"] = [ipc.Buffer(buffer, len(sockaddr))]
+        elif command == 16:
+            kw["receives"] = [ipc.Buffer(buffer, 16)]
+        text, msg = send(p, session, cmif(command, payload, **kw))
+        return text, struct.unpack_from("<ii", response(msg)[1])
+
+    def socket():
+        return call(2, struct.pack("<iii", net.AF_INET, 1, 6))[1][0]
+
+    def bind(fd, port, address=(127, 0, 0, 1)):
+        return call(13, struct.pack("<i", fd), struct.pack(">BBH4s8x", 16, net.AF_INET, port, bytes(address)))[1]
+
+    def port_of(fd):
+        call(16, struct.pack("<i", fd))
+        return struct.unpack(">H", p.cpu.read(buffer + 2, 2))[0]
+
+    first, second, third = socket(), socket(), socket()
+    assert bind(first, 5000) == (0, 0)
+    text, result = call(13, struct.pack("<i", second), struct.pack(">BBH4s8x", 16, net.AF_INET, 5000, bytes(4)))
+    assert result == (-1, net.BSD_EADDRINUSE) and text.endswith("0.0.0.0:5000: EADDRINUSE)")
+    assert call(18, struct.pack("<ii", first, 1))[1] == (0, 0)
+
+    state = p.services["bsd"]
+    state.next_port = 5000  # the next ephemeral port is held by the first socket: it is passed over
+    assert bind(second, 0) == (0, 0) and port_of(second) == 5001
+    assert call(18, struct.pack("<ii", third, 1))[1] == (0, 0) and port_of(third) == 5002  # listens unbound
+    assert bind(socket(), 5002) == (-1, net.BSD_EADDRINUSE)
+
+    assert call(26, struct.pack("<i", first))[1] == (0, 0)
+    assert bind(socket(), 5000) == (0, 0)  # free again once closed
+
+
+def test_bsd_bind_takes_a_loopback_address_once():
+    from siicl.services import net
+
+    p = process()
+    session = services.Session(net.Sockets(p))
+    buffer = p.main_thread.stack_top - 0x100
+
+    def call(command, payload, sockaddr=None):
+        kw = {}
+        if sockaddr is not None:
+            p.cpu.write(buffer, sockaddr.ljust(1, b"\0"))
+            kw["sends"] = [ipc.Buffer(buffer, len(sockaddr))]
+        elif command == 16:
+            kw["receives"] = [ipc.Buffer(buffer, 16)]
+        text, msg = send(p, session, cmif(command, payload, **kw))
+        return text, struct.unpack_from("<ii", response(msg)[1])
+
+    def socket():
+        return call(2, struct.pack("<iii", net.AF_INET, net.SOCK_STREAM, 6))[1][0]
+
+    def sockaddr(port, address=(127, 0, 0, 1), family=net.AF_INET):
+        return struct.pack(">BBH4s8x", 16, family, port, bytes(address))
+
+    def bind(fd, address):
+        return call(13, struct.pack("<i", fd), address)[1]
+
+    def port_of(fd):
+        call(16, struct.pack("<i", fd))
+        return struct.unpack(">H", p.cpu.read(buffer + 2, 2))[0]
+
+    first = socket()
+    assert bind(first, sockaddr(5000)) == (0, 0)
+    state = p.services["bsd"]
+    next_port = state.next_port
+    for again in (sockaddr(5001), sockaddr(0), sockaddr(5000)):  # bound once only, and nothing changes
+        assert bind(first, again) == (-1, net.BSD_EINVAL)
+    assert port_of(first) == 5000 and state.next_port == next_port
+    listener = socket()
+    assert call(18, struct.pack("<ii", listener, 1))[1] == (0, 0)  # bound by Listen
+    assert bind(listener, sockaddr(6000)) == (-1, net.BSD_EINVAL)
+
+    # Addresses: siicl has only the loopback, which the any-address means too.
+    sock = socket()
+    assert bind(sock, sockaddr(5002, (10, 0, 0, 1))) == (-1, net.BSD_EADDRNOTAVAIL)
+    assert bind(sock, sockaddr(5002)[:8]) == (-1, net.BSD_EINVAL)  # shorter than a sockaddr_in
+    assert bind(sock, b"") == (-1, net.BSD_EINVAL)
+    assert bind(sock, sockaddr(5002, family=28).ljust(28, b"\0")) == (-1, net.BSD_EAFNOSUPPORT)  # IPv6
+    assert port_of(sock) == 0  # still unbound
+    assert bind(sock, sockaddr(5002, (0, 0, 0, 0))) == (0, 0) and port_of(sock) == 5002
+
+
+def test_bsd_tcp_and_udp_ports_are_apart():
+    from siicl.services import net
+
+    p = process()
+    session = services.Session(net.Sockets(p))
+    buffer = p.main_thread.stack_top - 0x100
+
+    def call(command, payload, sockaddr=None):
+        kw = {}
+        if sockaddr is not None:
+            p.cpu.write(buffer, sockaddr)
+            kw["sends"] = [ipc.Buffer(buffer, len(sockaddr))]
+        elif command == 16:
+            kw["receives"] = [ipc.Buffer(buffer, 16)]
+        _, msg = send(p, session, cmif(command, payload, **kw))
+        return struct.unpack_from("<ii", response(msg)[1])
+
+    def socket(kind):
+        return call(2, struct.pack("<iii", net.AF_INET, kind, 0))[0]
+
+    def sockaddr(port):
+        return struct.pack(">BBH4s8x", 16, net.AF_INET, port, bytes((127, 0, 0, 1)))
+
+    def bind(fd, port):
+        return call(13, struct.pack("<i", fd), sockaddr(port))
+
+    def port_of(fd):
+        call(16, struct.pack("<i", fd))
+        return struct.unpack(">H", p.cpu.read(buffer + 2, 2))[0]
+
+    tcp, udp = socket(net.SOCK_STREAM), socket(net.SOCK_DGRAM | 0x20000000)  # a flag beside the type
+    assert bind(tcp, 5000) == (0, 0) and bind(udp, 5000) == (0, 0)
+    assert bind(socket(net.SOCK_STREAM), 5000) == (-1, net.BSD_EADDRINUSE)
+    assert bind(socket(net.SOCK_DGRAM), 5000) == (-1, net.BSD_EADDRINUSE)
+
+    # An ephemeral port is passed over only for the type that holds it.
+    p.services["bsd"].next_port = 5000
+    first, second = socket(net.SOCK_STREAM), socket(net.SOCK_STREAM)
+    assert bind(first, 0) == (0, 0) and port_of(first) == 5001
+    assert bind(second, 6000) == (0, 0)
+    p.services["bsd"].next_port = 6000
+    other = socket(net.SOCK_DGRAM)
+    assert bind(other, 0) == (0, 0) and port_of(other) == 6000
+
+    # A listener is found only by sockets of its type.
+    assert call(18, struct.pack("<ii", tcp, 1)) == (0, 0)
+    assert call(14, struct.pack("<i", socket(net.SOCK_DGRAM)), sockaddr(5000)) == (-1, net.BSD_ENETUNREACH)
+    assert call(14, struct.pack("<i", socket(net.SOCK_STREAM)), sockaddr(5000)) == (0, 0)
+
+
 def test_csrng_gives_the_same_random_bytes_in_every_run():
     from siicl.services import misc
 

@@ -4,10 +4,11 @@ import io
 
 import pytest
 
-from siicl import addrspace, boot, cli, dynarmic, kernel
+from siicl import addrspace, boot, cli, dynarmic, kernel, paths
 from siicl import npdm as npdm_mod
 from siicl.addrspace import MemoryState
 from tests.builders import AS, assemble, build_npdm, build_nso, build_nup
+from tests.test_png import symlink
 
 pytestmark = [
     pytest.mark.skipif(not AS, reason="aarch64-linux-gnu-binutils is not installed"),
@@ -181,22 +182,89 @@ def _boot_process(monkeypatch):
     return booted
 
 
-def test_boot_command_starts_each_boot_with_empty_save_data(tmp_path, monkeypatch):
-    booted, src, out = _boot_process(monkeypatch), _game(tmp_path), tmp_path / "out"
-    (out / "save" / "a-save").mkdir(parents=True)
+def test_each_boot_works_on_empty_save_data_in_a_folder_of_its_own(tmp_path, monkeypatch):
+    src, out, real, roots = _game(tmp_path), tmp_path / "out", boot.boot, []
+    monkeypatch.setattr(
+        boot,
+        "boot",
+        lambda p, log, **kw: roots.append((p.save_root, list(p.save_root.iterdir()))) or real(p, log, **kw),
+    )
+    # Folders the boot did not make: one of its own name from earlier versions, and the working copy
+    # of another boot that runs with the same output folder.
+    for name in ("save", "save-live"):
+        (out / name / "a-save").mkdir(parents=True)
+        (out / name / "a-save" / "a.bin").write_bytes(b"kept")
     assert cli.main(["boot", str(src), "--out", str(out)]) == 0
-    assert booted[0].save_root == out / "save" and booted[0].save_store is None
-    assert not (out / "save").exists()
+    assert cli.main(["boot", str(src), "--out", str(out)]) == 0
+    assert roots[0][0] != roots[1][0] and [files for _, files in roots] == [[], []]
+    assert all(root.parent == out.resolve() and root.name.startswith("save-") for root, _ in roots)
+    assert not any(root.exists() for root, _ in roots)  # removed when the boot ends
+    assert sorted(f.name for f in out.glob("save*")) == ["save", "save-live"]
+    assert all((out / name / "a-save" / "a.bin").read_bytes() == b"kept" for name in ("save", "save-live"))
 
 
 def test_boot_command_keeps_save_data_in_the_save_folder(tmp_path, monkeypatch):
     booted, src, out, kept = _boot_process(monkeypatch), _game(tmp_path), tmp_path / "out", tmp_path / "kept"
-    (out / "save" / "a-save").mkdir(parents=True)
     (kept / "a-save").mkdir(parents=True)
     (kept / "a-save" / "a.bin").write_bytes(b"seeded")
     assert cli.main(["boot", str(src), "--out", str(out), "--save", str(kept)]) == 0
-    assert booted[0].save_root == out / "save" and booted[0].save_store == kept.resolve()
-    assert not (out / "save").exists()  # the copy the game works on starts afresh
+    assert booted[0].save_root.parent == out.resolve() and booted[0].save_store == kept.resolve()
     assert (kept / "a-save" / "a.bin").read_bytes() == b"seeded"
     assert cli.main(["boot", str(src), "--out", str(out), "--save", str(tmp_path / "new")]) == 0
     assert (tmp_path / "new").is_dir()
+    # A folder in the output folder will do, even the one earlier versions emptied at each boot.
+    (out / "save" / "a-save").mkdir(parents=True)
+    (out / "save" / "a-save" / "a.bin").write_bytes(b"kept")
+    assert cli.main(["boot", str(src), "--out", str(out), "--save", str(out / "save")]) == 0
+    assert (out / "save" / "a-save" / "a.bin").read_bytes() == b"kept"
+
+
+@pytest.mark.parametrize("name", ["frames", "boot.log"])
+def test_boot_command_refuses_a_frames_folder_or_a_log_that_is_a_link(tmp_path, capsys, name):
+    src, out, elsewhere = _game(tmp_path), tmp_path / "out", tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "frame-0001.png").write_bytes(b"not the boot's")
+    out.mkdir()
+    (out / name).symlink_to(elsewhere if name == "frames" else elsewhere / "boot.log")
+    assert cli.main(["boot", str(src), "--out", str(out)]) == 2
+    assert "is a link" in capsys.readouterr().err
+    assert sorted(f.name for f in elsewhere.iterdir()) == ["frame-0001.png"]
+
+
+def test_boot_command_removes_only_the_frame_files_of_earlier_boots(tmp_path):
+    src, frames = _game(tmp_path), tmp_path / "out" / "frames"
+    (frames / "frame-0002.png").mkdir(parents=True)  # a folder the boot did not make
+    (frames / "frame-0001.png").write_bytes(b"an earlier boot's frame")
+    (frames / "other.png").write_bytes(b"not a frame")
+    kept = ["frame-.png", "frame-0003-edited.png", "frame-final.png"]  # not the names the boot writes
+    for name in kept:
+        (frames / name).write_bytes(b"not a frame")
+    assert cli.main(["boot", str(src), "--out", str(tmp_path / "out")]) == 0
+    assert sorted(f.name for f in frames.iterdir()) == sorted(["frame-0002.png", "other.png", *kept])
+
+
+def test_boot_command_refuses_a_gpu_trace_folder_inside_the_repository(tmp_path, capsys, monkeypatch):
+    inside = paths.project_root() / "trace-in-repo"
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(inside))
+    assert cli.main(["boot", str(_game(tmp_path)), "--out", str(tmp_path / "out")]) == 1
+    assert "inside the SIICL repository" in capsys.readouterr().err
+    assert not inside.exists() and not (tmp_path / "out").exists()
+
+
+def test_boot_command_refuses_a_gpu_trace_log_that_is_a_link(tmp_path, capsys, monkeypatch):
+    trace, elsewhere = tmp_path / "trace", tmp_path / "elsewhere"
+    trace.mkdir()
+    elsewhere.write_bytes(b"not the trace's")
+    symlink(trace / "trace.log", elsewhere)
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(trace))
+    assert cli.main(["boot", str(_game(tmp_path)), "--out", str(tmp_path / "out")]) == 1
+    assert "is a link" in capsys.readouterr().err
+    assert elsewhere.read_bytes() == b"not the trace's" and not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("save", ["out", "."], ids=["same", "parent"])
+def test_boot_command_refuses_a_save_folder_that_holds_its_output_folder(tmp_path, capsys, save):
+    src, out = _game(tmp_path), tmp_path / "out"
+    assert cli.main(["boot", str(src), "--out", str(out), "--save", str(tmp_path / save)]) == 2
+    assert "where the boot keeps the copy of the save data" in capsys.readouterr().err
+    assert not (out / "boot.log").exists()

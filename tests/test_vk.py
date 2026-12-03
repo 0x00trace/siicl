@@ -14,6 +14,57 @@ from tests.sassasm import bra_self, exit_, program, s2r, store
 from tests.test_translate import BRX_CASES, BRX_INFO, BRX_PROGRAM, BRX_TABLE, INFO, PROGRAMS, fbits, launch_for
 
 
+class FakeVulkan:
+    """Records the Vulkan calls made to it; each returns VK_SUCCESS but those in `results`."""
+
+    def __init__(self, results=None):
+        self.calls, self.results = [], results or {}
+
+    def __getattr__(self, name):
+        def call(*args):
+            self.calls.append(name)
+            if name == "CreateFence":
+                args[-1]._obj.value = 7  # the fence handle, through byref()
+            return self.results.get(name, 0)
+
+        return call
+
+
+def test_a_submit_that_times_out_lets_the_work_finish_before_freeing_it():
+    g = vk.Gpu.__new__(vk.Gpu)
+    g.vk, g.device, g.pool, g.queue = FakeVulkan({"WaitForFences": vk.TIMEOUT}), 1, 2, 3
+    with pytest.raises(vk.VulkanError, match="did not finish"):
+        g.submit(lambda cb: None, timeout=1)
+    calls = g.vk.calls
+    assert calls.index("WaitForFences") < calls.index("DeviceWaitIdle") < calls.index("DestroyFence")
+    assert calls.index("DeviceWaitIdle") < calls.index("FreeCommandBuffers")
+
+    g.vk = FakeVulkan()  # work that finishes in time is not waited for twice
+    g.submit(lambda cb: None)
+    assert "DeviceWaitIdle" not in g.vk.calls and g.vk.calls[-2:] == ["DestroyFence", "FreeCommandBuffers"]
+
+
+def test_a_vulkan_1_2_loader_opens_without_the_entry_points_of_draws(monkeypatch):
+    class Loader:  # a libvulkan without Vulkan 1.3's functions
+        def __getattr__(self, name):
+            if name in ("vkCmdBeginRendering", "vkCmdEndRendering"):
+                raise AttributeError(name)
+            return lambda *args: 0
+
+    monkeypatch.setattr(vk.C, "CDLL", lambda name: Loader())
+    functions = vk._Vk()
+    assert functions.CreateInstance() == 0 and functions.has("vkCreateInstance")
+    assert not functions.has("vkCmdBeginRendering")
+    with pytest.raises(vk.VulkanError, match="vkCmdBeginRendering"):
+        functions.CmdBeginRendering(None, None)
+    with pytest.raises(AttributeError):
+        functions.NoSuchFunction  # noqa: B018
+
+
+def test_shader_clip_distance_is_enabled_when_the_device_has_it():
+    assert vk.OPTIONAL_FEATURES["shaderClipDistance"] == 37  # its index in VkPhysicalDeviceFeatures
+
+
 @pytest.fixture(scope="module")
 def gpu():
     try:
@@ -37,6 +88,19 @@ NVIDIA = 0x10DE
 
 def is_nan(bits):
     return bits & 0x7F800000 == 0x7F800000 and bits & 0x7FFFFF != 0
+
+
+def test_a_run_frees_its_command_buffer(gpu, monkeypatch):
+    lines, cbufs, info = PROGRAMS["int"]
+    prog = interp.Program(program(*lines), info)
+    tr = translate.translate(prog.instructions, info)
+    calls = []
+    for name in ("AllocateCommandBuffers", "FreeCommandBuffers"):
+        real = getattr(gpu.vk, name)
+        monkeypatch.setattr(gpu.vk, name, lambda *args, name=name, real=real: calls.append(name) or real(*args))
+    for _ in range(2):
+        assert gpu.run(tr, launch_for(prog, cbufs)).status == 0
+    assert calls == ["AllocateCommandBuffers", "FreeCommandBuffers"] * 2
 
 
 @pytest.mark.parametrize("name", ["float", "int", "shared"])
