@@ -1615,10 +1615,11 @@ impl Translator<'_> {
                     "out"
                 };
                 self.m.name(var, &format!("{dir}{n}"));
-                if storage == storage::Input && self.stage == "fragment" {
-                    if let Some(dec) = self.interpolation(n)? {
-                        self.m.decorate(var, dec, &[]);
-                    }
+                if storage == storage::Input
+                    && self.stage == "fragment"
+                    && let Some(dec) = self.interpolation(n)?
+                {
+                    self.m.decorate(var, dec, &[]);
                 }
             }
             Attr::Named(name) => {
@@ -1819,8 +1820,8 @@ impl Translator<'_> {
             .ok_or_else(stop_iteration)?;
         let base = (index as i64 + 1) * 16 + op.value;
         let mut targets = Vec::new();
-        for chunk in self.constants.chunks_exact(4) {
-            let word = i64::from(u32::from_le_bytes(chunk.try_into().unwrap_or_default()));
+        for chunk in self.constants.as_chunks::<4>().0 {
+            let word = i64::from(u32::from_le_bytes(*chunk));
             let at = (word + base) & 0xFFFF_FFFF;
             let (n, rest) = (at / 16, at % 16);
             if rest == 0 && (n as usize) < self.ins.len() && !targets.contains(&(n as usize)) {
@@ -2163,13 +2164,13 @@ pub(crate) fn mods(ins: &Instruction, allowed: &[&str]) -> Result<Mods> {
 }
 
 /// FTZ, then SAT, as the modifiers ask (`_finish`).
-pub(crate) fn finish(t: &mut Translator<'_>, r: u32, mods: &Mods) -> u32 {
+fn finish(t: &mut Translator<'_>, r: u32, mods: &Mods) -> u32 {
     let r = if mods.has("FTZ") { t.ftz(r) } else { r };
     if mods.has("SAT") { t.sat(r) } else { r }
 }
 
 /// The boolean operation of a predicate combination, `AND`, `OR` or `XOR` (`_combine`).
-pub(crate) fn combine(t: &mut Translator<'_>, op: &str, c: u32, q: u32) -> Result<u32> {
+fn combine(t: &mut Translator<'_>, op: &str, c: u32, q: u32) -> Result<u32> {
     let op = match op {
         "AND" => Op::LogicalAnd,
         "OR" => Op::LogicalOr,
@@ -2180,13 +2181,7 @@ pub(crate) fn combine(t: &mut Translator<'_>, op: &str, c: u32, q: u32) -> Resul
 }
 
 /// The bit field of `size` bits at `offset` of `x`, sign- or zero-extended (`_int_field`).
-pub(crate) fn int_field(
-    t: &mut Translator<'_>,
-    x: u32,
-    offset: u32,
-    size: u32,
-    is_signed: bool,
-) -> u32 {
+fn int_field(t: &mut Translator<'_>, x: u32, offset: u32, size: u32, is_signed: bool) -> u32 {
     if size == 32 {
         return x;
     }
