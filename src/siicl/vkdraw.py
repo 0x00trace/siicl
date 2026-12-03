@@ -451,6 +451,7 @@ class Renderer:
                     gpu.vk.CmdCopyImage(
                         cb, image.handle, vk.LAYOUT_TRANSFER_SRC, scratch.handle, vk.LAYOUT_TRANSFER_DST, 1, byref(fill)
                     )
+                    gpu.barrier(cb, scratch, vk.LAYOUT_TRANSFER_DST, aspect)  # the clear writes after the copy
                 clear(cb, scratch.handle, vk.LAYOUT_TRANSFER_DST, byref(buf), 1, byref(rng))
                 gpu.barrier(cb, scratch, vk.LAYOUT_TRANSFER_SRC, aspect)
                 gpu.barrier(cb, image, vk.LAYOUT_TRANSFER_DST, aspect)

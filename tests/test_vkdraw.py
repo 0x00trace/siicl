@@ -131,6 +131,21 @@ def test_clear_depth_or_stencil_only(renderer, fmt):
     )
 
 
+def test_a_rectangle_of_one_aspect_is_cleared_only_after_its_scratch_image_is_filled(renderer, monkeypatch):
+    _supported(renderer, D24S8)
+    desc = _desc(D24S8, address=0x6C000)
+    renderer.clear_depth_stencil(desc, 0.0, 0x5A)
+    calls = []
+    for name in ("CmdCopyImage", "CmdPipelineBarrier", "CmdClearDepthStencilImage"):
+        real = getattr(renderer.gpu.vk, name)
+        monkeypatch.setattr(
+            renderer.gpu.vk, name, lambda *args, name=name, real=real: calls.append(name) or real(*args)
+        )
+    renderer.clear_depth_stencil(desc, 1.0, 0, rect=(1, 1, 2, 2), aspects=vk.ASPECT_DEPTH)
+    fill, clear = calls.index("CmdCopyImage"), calls.index("CmdClearDepthStencilImage")
+    assert fill < clear and "CmdPipelineBarrier" in calls[fill:clear]  # both write the scratch image
+
+
 @pytest.mark.parametrize("fmt", [RGBA8, D32, D24S8, D32S8], ids=["RGBA8", "D32", "D24S8", "D32S8"])
 def test_upload_read_back(renderer, fmt):
     _supported(renderer, fmt)
