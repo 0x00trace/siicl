@@ -52,7 +52,10 @@ _ADDRESS = {
     3: vkdraw.ADDRESS_CLAMP_TO_BORDER, 4: vkdraw.ADDRESS_CLAMP_TO_EDGE,
 }  # fmt: skip
 _VIEW = {"2D": vk.VIEW_TYPE_2D, "3D": vk.VIEW_TYPE_3D, "CUBE": vk.VIEW_TYPE_CUBE, "ARRAY_2D": vk.VIEW_TYPE_2D_ARRAY}
-MAX_TEXTURE_BYTES = 64 << 20  # textures larger than this are not read
+# Textures larger than this are not read: the limit keeps a header that is not a texture's from
+# reading gigabytes at every present. An array of a few dozen compressed layers with their
+# mipmaps is tens of megabytes.
+MAX_TEXTURE_BYTES = 256 << 20
 
 # Program kind: the translator's stage, the descriptor set of its buffers and its Vulkan stage bit.
 STAGES = {"vertex": ("vertex", 0, vk.STAGE_VERTEX_BIT), "pixel": ("fragment", 1, vk.STAGE_FRAGMENT_BIT)}
@@ -487,6 +490,8 @@ class VulkanBackend:
             return texture.desc, components
         size = surfaces.surface_size(desc)
         if size > MAX_TEXTURE_BYTES:
+            shape = f"{_describe(desc)}x{desc.depth} layers {desc.layers} levels {desc.levels}"
+            self.texture_counts[f"too large: {shape} of {size} bytes"] += 1
             return "draws skipped: texture too large"
         data = self._read_gpu(desc.address, size)
         if data is None:

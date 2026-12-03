@@ -491,6 +491,30 @@ def test_a_rendered_surface_is_sampled_and_noted_only_when_its_size_or_format_di
         assert (tmp_path / str(width) / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
 
 
+def test_a_texture_over_the_size_limit_skips_its_draws_and_is_named_in_the_summary(renderer, monkeypatch):
+    """The limit is on the bytes of all the layers and levels. A texture over it is counted with its
+    shape and size, so the log shows which limit would let it through."""
+    _, read = texture_memory()
+    backend = gpuvk.VulkanBackend(renderer, read=read)
+    monkeypatch.setattr(gpuvk, "MAX_TEXTURE_BYTES", 1)
+    run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
+    assert backend.counts == {"clears": 1, "draws skipped: texture too large": 1}, backend.summary()
+    [(text, count)] = backend.texture_counts.items()
+    assert text == f"too large: {TEXEL:#x} A8B8G8R8_UNORM 16x16x1 layers 1 levels 1 of 1024 bytes" and count == 1
+    assert text in backend.summary()
+    monkeypatch.undo()
+    run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
+    assert backend.counts["draws"] == 1, backend.summary()
+
+    # The limit itself holds an array of a dozen uncompressed 2048x2048 layers, and not a hundred.
+    swizzle = (s.SOURCE_R, s.SOURCE_G, s.SOURCE_B, s.SOURCE_A)
+    size = lambda layers: s.surface_size(  # noqa: E731
+        s.TextureHeader.parse(texture_header(TEXEL, 2048, 2048, 4, swizzle, s.TEX_2D_ARRAY, layers)).desc()
+    )
+    assert size(12) >= 12 * 2048 * 2048 * 4
+    assert size(12) <= gpuvk.MAX_TEXTURE_BYTES < size(100)
+
+
 def test_a_draw_whose_texture_pool_is_not_set_is_skipped(renderer):
     memory, read = texture_memory()
     backend = gpuvk.VulkanBackend(renderer, read=read)
