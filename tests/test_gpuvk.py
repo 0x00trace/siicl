@@ -322,10 +322,12 @@ TIC, TSC, CBUF, TEXEL = MEMORY + 0x6000, MEMORY + 0x6200, MEMORY + 0x6400, MEMOR
 QUADRANTS = [(255, 0, 0, 128), (0, 255, 0, 128), (0, 0, 255, 128), (255, 255, 0, 128)]
 
 
-def texture_header(address, width, height, block_height_log2, swizzle, kind=s.TEX_2D, layers=1):
-    """A version 3 (block-linear) header of an A8B8G8R8 UNORM texture, 2D unless kind says otherwise."""
+def texture_header(
+    address, width, height, block_height_log2, swizzle, kind=s.TEX_2D, layers=1, fmt=0x08, types=(s.UNORM,) * 4
+):
+    """A version 3 (block-linear) header of a texture, A8B8G8R8 UNORM and 2D unless told otherwise."""
     fields = {
-        (6, 0): 0x08, (9, 7): s.UNORM, (12, 10): s.UNORM, (15, 13): s.UNORM, (18, 16): s.UNORM,
+        (6, 0): fmt, (9, 7): types[0], (12, 10): types[1], (15, 13): types[2], (18, 16): types[3],
         (21, 19): swizzle[0], (24, 22): swizzle[1], (27, 25): swizzle[2], (30, 28): swizzle[3],
         (63, 41): address >> 9 & 0x7FFFFF, (79, 64): address >> 32, (87, 85): s.HEADER_BLOCKLINEAR,
         (101, 99): block_height_log2, (143, 128): width - 1, (154, 151): kind, (175, 160): height - 1,
@@ -489,6 +491,50 @@ def test_a_rendered_surface_is_sampled_and_noted_only_when_its_size_or_format_di
         black, green = bytes((0, 0, 0, 255)), bytes((0, 255, 0, 255))
         rows = [black * 64] * 8 + [black * 16 + green * 32 + black * 16] * 16 + [black * 64] * 8
         assert (tmp_path / str(width) / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
+
+
+STENCIL_PROGRAM = [
+    ipa(4, 0x80),
+    ipa(5, 0x84),
+    tex("TEX", 0, 4, 5, 2, 0x20),
+    ("I2FP.F32.U32 R0, R0", 0x245, {16: 0, 32: 0, 75: 2, 84: 2}),
+    (
+        "FMUL R0, R0, 0.0039215688593685626984",
+        0x820,
+        {16: 0, 24: 0, 32: struct.unpack("<I", struct.pack("<f", 1 / 255))[0], 84: 4},
+    ),
+    ("I2FP.F32.U32 R3, R3", 0x245, {16: 3, 32: 3, 75: 2, 84: 2}),
+    exit_(),
+    bra_self(7),
+]
+
+
+def test_the_stencil_of_a_depth_stencil_surface_is_sampled_as_an_unsigned_integer(renderer, tmp_path):
+    """A header of the D32 float and S8 layout whose swizzle's x names its UINT component samples the
+    stencil a clear wrote, as an integer the program converts to a colour."""
+    source = ADDRESS + 0x100_0000
+    memory, read = texture_memory()
+    pixel = pixel_header({0: 0xAA}, 0xF, 0) + program(*STENCIL_PROGRAM)
+    memory[PIXEL_PROGRAM - MEMORY : PIXEL_PROGRAM - MEMORY + len(pixel)] = pixel
+    swizzle = (s.SOURCE_G, s.SOURCE_ZERO, s.SOURCE_ZERO, s.SOURCE_ONE_INT)
+    types = (s.FLOAT, s.UINT, s.UNORM, s.UNORM)
+    header = texture_header(source, 64, 32, 0, swizzle, fmt=0x05, types=types)
+    memory[TIC + 32 * 3 - MEMORY : TIC + 32 * 4 - MEMORY] = header
+    stencil_clear = [
+        write(THREE_D, gpu.SET_ZT_A, source >> 32, source & 0xFFFFFFFF, 0x19, 0),  # ZF32_X24S8
+        write(THREE_D, surfaces.ZT_SIZE_A, 64, 32, 1 << 16),
+        write(THREE_D, gpu.SET_STENCIL_CLEAR_VALUE, 0x80),
+        write(THREE_D, gpu.CLEAR_SURFACE, 0x2),
+    ]
+    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=1, read=read)
+    executor = run(backend, *stencil_clear, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
+    assert backend.counts == {"clears": 2, "draws": 1}, backend.summary()
+    assert backend.texture_counts == {"rendered surfaces sampled": 1}
+    assert backend.shader_counts["pixel programs translated, sampling textures, integer texture variant"] == 1
+    executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
+    black, red = bytes((0, 0, 0, 255)), bytes((0x80, 0, 0, 255))
+    rows = [black * 64] * 8 + [black * 16 + red * 32 + black * 16] * 16 + [black * 64] * 8
+    assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
 
 
 def test_a_texture_over_the_size_limit_skips_its_draws_and_is_named_in_the_summary(renderer, monkeypatch):
