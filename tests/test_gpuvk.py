@@ -12,7 +12,17 @@ from tests.sassasm import bra_self, exit_, program, s2r
 from tests.test_drawstate import attribute, f
 from tests.test_gpu import COMPUTE, THREE_D, bind, qmd_words, write
 from tests.test_surfaces import bits
-from tests.test_translate_graphics import PASS_THROUGH, VARYING, ipa, pixel_header, spirv_ops, tex, vertex_header
+from tests.test_translate_graphics import (
+    PASS_THROUGH,
+    VARYING,
+    ald,
+    ast,
+    ipa,
+    pixel_header,
+    spirv_ops,
+    tex,
+    vertex_header,
+)
 
 ADDRESS = 0x12_3400_0000
 A8B8G8R8 = 0xD5
@@ -203,14 +213,14 @@ def quad_state():
     return [write(THREE_D, method, value) for method, value in regs.items()]
 
 
-def quad_memory(size=0x6000, w=1.0):
+def quad_memory(size=0x6000, w=1.0, vertex_program=PASS_THROUGH):
     """The programs, vertices and indices of the quad. It covers the same pixels at any clip `w`."""
     memory, read = guest(size)
 
     def put(address, data):
         memory[address - MEMORY : address - MEMORY + len(data)] = data
 
-    vertex = vertex_header([0xF, 0xF], [0xF]) + program(*PASS_THROUGH)
+    vertex = vertex_header([0xF, 0xF], [0xF]) + program(*vertex_program)
     pixel = pixel_header({0: 0xAA}, 0xF, 0) + program(*VARYING)
     put(VERTEX_PROGRAM, vertex)
     put(PIXEL_PROGRAM, pixel)
@@ -269,6 +279,21 @@ def test_a_perspective_varying_read_with_pass_is_the_varying_over_w(renderer, tm
     executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
     red, quarter_green = bytes((255, 0, 0, 255)), bytes((0, 64, 0, 255))
     rows = [red * 64] * 8 + [red * 16 + quarter_green * 32 + red * 16] * 16 + [red * 64] * 8
+    assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
+
+
+def test_the_output_components_a_vertex_program_does_not_write_are_0_0_0_1(renderer, tmp_path):
+    # A full-screen pass often writes only x and y of the position and of a varying. The hardware gives
+    # the rest (0, 0, 0, 1); with w left undefined the quad would not be drawn.
+    xy_only = [ald(0, 0x80), ast(0x70, 0, "64"), ald(4, 0x90), ast(0x80, 4, "64"), exit_(), bra_self(5)]
+    memory, read = quad_memory(vertex_program=xy_only)
+    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=1, frame_step=1, read=read)
+    executor = run(backend, *red_clear(), *quad_state(), *indexed_quad())
+    assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
+    executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
+    # The varying is (0, 1) from the vertices and (0, 1) by default: opaque green.
+    red, green = bytes((255, 0, 0, 255)), bytes((0, 255, 0, 255))
+    rows = [red * 64] * 8 + [red * 16 + green * 32 + red * 16] * 16 + [red * 64] * 8
     assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
 
 

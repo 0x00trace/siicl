@@ -277,7 +277,9 @@ def translate_graphics(
     A vertex program reads generic attribute i as an Input vec4 of floats at Location i, and the vertex
     and instance id as the VertexIndex and InstanceIndex built-ins. It writes the position to the Position
     built-in, the point size to PointSize, and generic varying i to an Output vec4 of floats at Location i.
-    Every varying the header's output map names is declared, written or not. Constant buffers and the
+    Every varying the header's output map names is declared, written or not. The components of the
+    position and of a varying that the program does not write are (0, 0, 0, 1), as on the hardware, so a
+    program that writes only x and y of the position still draws. Constant buffers and the
     status buffer are storage buffers as in compute programs, so the device needs
     vertexPipelineStoresAndAtomics.
 
@@ -726,6 +728,12 @@ class _Translator:
         blocks = list(zip(starts, starts[1:] + [n], strict=True))
         body: list[int] = []
         m.code = body
+        if self.stage == "vertex":
+            # The hardware gives (0, 0, 0, 1) to the components a vertex program does not write.
+            unwritten = m.composite(self.vec4f, m.f32(0), m.f32(0), m.f32(0), m.f32(0x3F800000))
+            for (storage, attr), var in self.attrs.items():
+                if storage == "Output" and (attr == "position" or isinstance(attr, int)):
+                    m.op("OpStore", var, unwritten)
         if self.stage == "vertex" and self.clips:
             var = self.clip_var()
             for k in range(self.clips.bit_length()):
