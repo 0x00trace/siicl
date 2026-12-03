@@ -76,7 +76,15 @@ fn graphics(
     header: &GraphicsHeader,
     stage: &str,
 ) -> Result<Translation> {
-    translate::translate_graphics(instructions, header, stage, DEFAULT_STEP_LIMIT, 0xFF, &[])
+    translate::translate_graphics(
+        instructions,
+        header,
+        stage,
+        DEFAULT_STEP_LIMIT,
+        0xFF,
+        &[],
+        &[],
+    )
 }
 
 /// The code of an attribute size (`ALD.64` and so on).
@@ -954,6 +962,58 @@ fn array_texture_is_an_arrayed_image(form: &str, dim: u32) {
     assert_eq!(arrayed, [true]);
 }
 
+/// A binding named unsigned is an image of u32, whose texels the registers take as they are
+/// (`test_unsigned_texture_is_an_image_of_unsigned_integers`).
+#[test]
+fn unsigned_texture_is_an_image_of_unsigned_integers() {
+    let forms = [
+        "implicit-2d",
+        "explicit-lod",
+        "fetch",
+        "gradient",
+        "array-fetch",
+        "query",
+    ];
+    for form in forms {
+        let (line, binding) = pixel_texture_form(form);
+        let program = texture_program(vec![line.line()]);
+        let header = fragment_header();
+        let plain = graphics(&program, &header, "fragment").unwrap();
+        let numbers: Vec<u32> = plain
+            .bindings
+            .iter()
+            .filter(|b| b.kind == "texture")
+            .map(|b| b.binding)
+            .collect();
+        let tr = translate::translate_graphics(
+            &program,
+            &header,
+            "fragment",
+            DEFAULT_STEP_LIMIT,
+            0xFF,
+            &[],
+            &numbers,
+        )
+        .unwrap_or_else(|err| panic!("{form}: {err:?}"));
+        validate(&tr.spirv);
+        let ops = spirv_ops(&tr.spirv);
+        // OpTypeInt 32, unsigned.
+        let u32 = ops
+            .iter()
+            .find(|(opcode, w)| *opcode == 21 && w[1..] == [32, 0])
+            .map(|(_, w)| w[0])
+            .unwrap();
+        // OpTypeImage's sampled type.
+        let sampled: Vec<bool> = ops
+            .iter()
+            .filter(|(opcode, _)| *opcode == 25)
+            .map(|(_, w)| w[1] == u32)
+            .collect();
+        assert_eq!(sampled, [true], "{form}");
+        assert_eq!(texture_bindings(&tr), [binding], "{form}");
+    }
+}
+
 #[test]
 fn texture_binding_numbers() {
     let program = texture_program(vec![
@@ -1297,6 +1357,7 @@ fn clip_distances_the_user_clip_enables_leave_out_are_dropped() {
             "vertex",
             DEFAULT_STEP_LIMIT,
             clip_enable,
+            &[],
             &[],
         )
         .unwrap()

@@ -659,8 +659,12 @@ pub fn translate(
 /// `constants` is the program's constant buffer 1, the constant data that ships with the program. A
 /// BRX's possible targets are the words of its jump tables there (see `Translator::brx_targets`).
 ///
-/// Python's defaults are a step_limit of [`DEFAULT_STEP_LIMIT`], a clip_enable of 0xFF and no
-/// constants.
+/// The texture bindings numbered in `unsigned_textures` are images of unsigned integers, whose texels
+/// the program's registers receive as they are, not as floats: the runner binds such a view when the
+/// texture is an integer one, such as the stencil of a depth-stencil surface.
+///
+/// Python's defaults are a step_limit of [`DEFAULT_STEP_LIMIT`], a clip_enable of 0xFF, no
+/// constants and no unsigned textures.
 pub fn translate_graphics(
     instructions: &[Instruction],
     header: &GraphicsHeader,
@@ -668,6 +672,7 @@ pub fn translate_graphics(
     step_limit: u32,
     clip_enable: u32,
     constants: &[u8],
+    unsigned_textures: &[u32],
 ) -> Result<Translation> {
     if !matches!(stage, "vertex" | "fragment") {
         return Err(Error::unsupported(format!(
@@ -699,6 +704,7 @@ pub fn translate_graphics(
         stage,
         constants,
     );
+    tr.unsigned_textures = unsigned_textures;
     tr.clips = (u32::from(header.clip_distances()) & clip_enable) as u8;
     tr.run()
 }
@@ -876,6 +882,10 @@ struct Translator<'a> {
     info: Option<&'a ComputeInfo<'a>>,
     /// Constant buffer 1, which graphics programs read through their bindings.
     constants: &'a [u8],
+    /// The texture binding numbers sampled as unsigned integers.
+    unsigned_textures: &'a [u32],
+    /// Their image types.
+    unsigned_images: Vec<u32>,
     header: Option<&'a GraphicsHeader>,
     stage: &'static str,
     /// The clip distances written to ClipDistance (a mask).
@@ -959,6 +969,8 @@ impl<'a> Translator<'a> {
             ins: instructions,
             info,
             constants: info.map_or(constants, |info| info.constants),
+            unsigned_textures: &[],
+            unsigned_images: Vec::new(),
             header,
             stage,
             clips: header.map_or(0, GraphicsHeader::clip_distances),
@@ -1476,14 +1488,21 @@ impl Translator<'_> {
             if image_dim == dim::Dim1D {
                 self.m.capability(capability::Sampled1D);
             }
+            let unsigned = !shadow
+                && self
+                    .unsigned_textures
+                    .contains(&(self.bindings.len() as u32));
             let image = self.m.image(
-                self.f32,
+                if unsigned { self.u32 } else { self.f32 },
                 image_dim,
                 arrayed,
                 image_format::Unknown,
                 shadow,
                 true,
             );
+            if unsigned {
+                self.unsigned_images.push(image);
+            }
             let ty = self.m.sampled_image(image);
             let ptr = self.m.pointer(storage::UniformConstant, ty);
             let var = self.m.variable(ptr, storage::UniformConstant, None, false);

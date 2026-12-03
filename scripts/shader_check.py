@@ -15,6 +15,8 @@ and never inside the repository (see CLAUDE.md):
 The calls are the runtime's (siicl.gpuvk):
 
     graphics KIND CLIP    translate_program(program, KIND, CLIP, constants), the program a header and its code
+    graphics KIND CLIP unsigned=N,...
+                          the same with the texture bindings N, ... sampled as unsigned integers
     compute               translate_compute(code, a launch of the program's own shape)
     compute-info          translate.translate(code, the program's ComputeInfo with its constants)
     scaled                scaled_copy_shape(code)
@@ -23,7 +25,9 @@ The options of a compute case are the program's launch shape, `X,Y,Z SHARED REGI
 size, its bytes of shared memory and its registers; a compute-info case adds its constants in hex, or
 `-` for none. The options of a graphics case are the constant data it passes in hex, or `-` for none:
 as the runtime does, a program with BRX gets its constant data, where the compiler puts the jump tables
-(see graphics_constants), and the others none. The scaled call has none: `-`.
+(see graphics_constants), and the others none. A program that samples textures has a second case with
+every texture binding that is not a compare sampled as unsigned integers, as the runtime samples the
+stencil of a depth-stencil surface. The scaled call has none: `-`.
 
 The result is the metadata as text: `error=...` with the error's text, or the bindings and what else the
 call returns (see `describe`).
@@ -132,10 +136,14 @@ def cases(binary: bytes) -> tuple[str, list[tuple[str, bytes, str, bytes | None,
     # The runtime passes a program with BRX its constant buffer 1, which holds its jump tables.
     constants = graphics_constants(binary, sh) if gpuvk._has_brx(data) else b""
     for clip in clips:
+        call = f"graphics {kind} {clip:#04x}"
         shader = gpuvk.translate_program(data, kind, clip, constants)
-        out.append(
-            (f"graphics {kind} {clip:#04x}", data, constants.hex() or "-", shader.spirv or None, describe(shader))
-        )
+        out.append((call, data, constants.hex() or "-", shader.spirv or None, describe(shader)))
+        unsigned = sorted(b.binding for b in shader.bindings if b.kind == "texture" and not b.shadow)
+        if unsigned:
+            shader = gpuvk.translate_program(data, kind, clip, constants, frozenset(unsigned))
+            call += f" unsigned={','.join(map(str, unsigned))}"
+            out.append((call, data, constants.hex() or "-", shader.spirv or None, describe(shader)))
     return sh.stage, out
 
 
