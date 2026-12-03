@@ -199,6 +199,8 @@ def cmd_boot(args: argparse.Namespace) -> int:
     if backend is None:
         return 2
     process = kernel.Process(mods, npdm.parse(npdm_raw) if npdm_raw else None, cpu=backend)
+    if title_id is not None:
+        process.program_id = title_id
     process.stub_unknown = args.stub_unknown
     process.input_script = script
     process.window = None

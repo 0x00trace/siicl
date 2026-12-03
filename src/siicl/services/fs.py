@@ -284,13 +284,30 @@ SAVE_SPACES = {0: "system", 1: "user", 2: "SD system", 3: "temporary", 4: "SD us
 SAVE_TYPES = {0: "system", 1: "account", 2: "BCAT", 3: "device", 4: "temporary", 5: "cache", 6: "system BCAT"}
 
 
+def _commit_paths(target: Path) -> tuple[Path, Path]:
+    """The folders a commit of target works with beside it: the new copy, and the copy it replaces."""
+    return target.with_name(target.name + ".commit"), target.with_name(target.name + ".old")
+
+
+def recover_folder(target: Path) -> None:
+    """Undo what a commit of target (commit_folder) that was stopped on the way left behind, so that
+    target holds the last commit that finished. Without target, the .old copy is that commit: the run
+    stopped between moving it aside and moving the new copy in. A leftover new copy is dropped, as the
+    commit never answered the game, and so is a leftover .old copy beside target."""
+    staged, old = _commit_paths(target)
+    if not target.exists() and old.is_dir():
+        old.rename(target)
+    shutil.rmtree(staged, ignore_errors=True)
+    shutil.rmtree(old, ignore_errors=True)
+
+
 def commit_folder(source: Path, target: Path) -> None:
     """Replace the folder target with a copy of the folder source. The copy is written beside target
-    first, so that a run stopped on the way never leaves target with only some of the new files."""
-    staged, old = target.with_name(target.name + ".commit"), target.with_name(target.name + ".old")
-    shutil.rmtree(staged, ignore_errors=True)
+    first, and target is moved aside only until the copy takes its place, so that wherever a run stops
+    on the way, recover_folder brings back either the last commit or this one, never a part of one."""
+    staged, old = _commit_paths(target)
+    recover_folder(target)
     shutil.copytree(source, staged)
-    shutil.rmtree(old, ignore_errors=True)
     if target.exists():
         target.rename(old)
     staged.rename(target)
@@ -312,21 +329,26 @@ class FileSystemProxy(Service):
     def OpenSaveDataFileSystem(self, call: Call) -> int:
         """Arguments: the save data space (a byte, padded to 8), then the save data attribute: the
         program ID (0 for the caller), the user ID (16 bytes), a system save data ID, the type, the
-        rank and an index. siicl keeps each save in a folder of process.save_root and creates it when
-        the game first opens it, as the console creates the save data a game declares when it starts."""
+        rank and an index. siicl keeps each save in a folder of process.save_root named by the space
+        and the attribute, with the caller's program ID for 0, and creates it when the game first
+        opens it, as the console creates the save data a game declares when it starts."""
         space, program, user_lo, user_hi, system_id, kind, rank, index = call.args("B7xQQQQBBH")
         name = f"{SAVE_TYPES.get(kind, f'type {kind}')} save"
+        owner = program or getattr(self.process, "program_id", 0)
         call.note(
-            f"{SAVE_SPACES.get(space, f'space {space}')} space, {name}, program {program:#x}, "
-            f"user {user_hi:016x}{user_lo:016x}, system ID {system_id:#x}, rank {rank}, index {index}"
+            f"{SAVE_SPACES.get(space, f'space {space}')} space, {name}, program {owner:#x}"
+            + (" (the caller)" if not program else "")
+            + f", user {user_hi:016x}{user_lo:016x}, system ID {system_id:#x}, rank {rank}, index {index}"
         )
         root = getattr(self.process, "save_root", None)
         if root is None:
             return RESULT_TARGET_NOT_FOUND
-        key = f"{space}-{kind}-{program:016x}-{user_hi:016x}{user_lo:016x}-{system_id:016x}-{index}"
+        key = f"{space}-{kind}-{owner:016x}-{user_hi:016x}{user_lo:016x}-{system_id:016x}-{rank}-{index}"
         folder, store = root / key, getattr(self.process, "save_store", None)
         store = store / key if store is not None else None
         if not folder.is_dir():
+            if store is not None:
+                recover_folder(store)  # a commit a run stopped in the middle of
             if store is not None and store.is_dir():
                 shutil.copytree(store, folder)
             else:

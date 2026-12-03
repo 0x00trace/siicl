@@ -1,5 +1,6 @@
 """Tests for the save data file system of fsp-srv, with requests the tests build and a temporary folder."""
 
+import shutil
 import struct
 
 import pytest
@@ -11,6 +12,7 @@ from tests.test_services import cmif, process, response, send
 pytestmark = pytest.mark.usefixtures("cpu_backend")  # each test runs on Unicorn and on dynarmic
 
 USER = (0x1111_2222_3333_4444, 0x5555_6666_7777_8888)
+PROGRAM = 0x0400_0000_0000_1000  # the program ID of the NPDM process() builds
 
 
 def opened(p, msg):
@@ -18,8 +20,8 @@ def opened(p, msg):
     return services.Session(p.handles.get(msg.move_handles[0]).obj)
 
 
-def open_save(p):
-    attribute = struct.pack("<B7xQQQQBBH", 1, 0, *USER, 0, 1, 0, 0).ljust(0x48, b"\0")
+def open_save(p, program=0, rank=0):
+    attribute = struct.pack("<B7xQQQQBBH", 1, program, *USER, 0, 1, rank, 0).ljust(0x48, b"\0")
     text, msg = send(p, services.Session(fs.FileSystemProxy(p)), cmif(51, attribute))
     return text, msg
 
@@ -48,7 +50,7 @@ def test_a_save_opens_as_a_folder_of_the_save_root(tmp_path):
     assert response(msg)[0] == fs.RESULT_TARGET_NOT_FOUND  # no save root: no save data
     p.save_root = tmp_path
     text, msg = open_save(p)
-    assert "user space, account save, program 0x0, user 55556666777788881111222233334444" in text
+    assert f"user space, account save, program {PROGRAM:#x} (the caller), user 55556666777788881111222233334444" in text
     save = opened(p, msg)
     assert isinstance(save.obj, fs.FileSystem) and save.obj.root.parent == tmp_path and save.obj.root.is_dir()
 
@@ -90,9 +92,25 @@ def test_files_and_folders_are_created_written_read_and_listed(tmp_path):
     assert response(save(4, b"", "/data")[1])[0] == 0 and not (root / "data").exists()
 
 
-def save_key(user=USER):
+def save_key(user=USER, program=PROGRAM, rank=0):
     """The name of the folder that holds the save open_save opens, in the save root and in the store."""
-    return f"1-1-{0:016x}-{user[1]:016x}{user[0]:016x}-{0:016x}-0"
+    return f"1-1-{program:016x}-{user[1]:016x}{user[0]:016x}-{0:016x}-{rank}-0"
+
+
+def test_program_id_0_names_the_calling_title_and_each_title_and_rank_has_its_own_save(tmp_path):
+    p = process()
+    assert p.program_id == PROGRAM
+    p.save_root, p.save_store = tmp_path / "work", tmp_path / "store"
+    assert opened(p, open_save(p)[1]).obj.root.name == save_key()
+    assert opened(p, open_save(p, program=PROGRAM)[1]).obj.root.name == save_key()  # the same save
+    assert opened(p, open_save(p, rank=1)[1]).obj.root.name == save_key(rank=1)
+    other = process()
+    other.program_id = 0x0400_0000_0000_2000
+    other.save_root, other.save_store = tmp_path / "work", tmp_path / "store"
+    assert opened(other, open_save(other)[1]).obj.root.name == save_key(program=other.program_id)
+    assert sorted(f.name for f in p.save_root.iterdir()) == sorted(
+        [save_key(), save_key(rank=1), save_key(program=other.program_id)]
+    )
 
 
 def test_a_save_starts_as_a_copy_of_its_folder_in_the_store(tmp_path):
@@ -138,3 +156,55 @@ def test_without_a_store_a_commit_keeps_the_files_where_they_are(tmp_path):
     assert response(save(10)[1])[0] == 0
     assert sorted(f.name for f in tmp_path.iterdir()) == [save_key()]
     assert (tmp_path / save_key() / "a.bin").exists()
+
+
+def commit(p, files):
+    """Open the save, write files (name -> bytes) into it and commit it."""
+    save = Requests(p, opened(p, open_save(p)[1]))
+    for name, data in files.items():
+        (save.session.obj.root / name).write_bytes(data)
+    assert response(save(10)[1])[0] == 0
+
+
+def test_a_commit_a_run_stopped_in_the_middle_leaves_the_last_commit_that_finished(tmp_path, monkeypatch):
+    p = process()
+    p.save_root, p.save_store = tmp_path / "work", tmp_path / "store"
+    commit(p, {"a.bin": b"first"})
+    store = p.save_store / save_key()
+    assert (store / "a.bin").read_bytes() == b"first"
+
+    # Stop the next commit between moving the store's folder aside and moving the new copy in.
+    real, renames = fs.Path.rename, []
+
+    def rename(path, target):
+        renames.append(path.name)
+        if path.name.endswith(".commit"):
+            raise KeyboardInterrupt
+        return real(path, target)
+
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(fs.Path, "rename", rename)
+        commit(p, {"a.bin": b"second"})
+    assert renames == [save_key(), save_key() + ".commit"]
+    assert not store.exists() and (store.with_name(save_key() + ".old") / "a.bin").read_bytes() == b"first"
+
+    # The next boot finds the last commit that finished, and nothing else beside it.
+    shutil.rmtree(p.save_root)
+    save = Requests(p, opened(p, open_save(p)[1]))
+    assert (save.session.obj.root / "a.bin").read_bytes() == b"first"
+    assert sorted(f.name for f in p.save_store.iterdir()) == [save_key()]
+    assert (store / "a.bin").read_bytes() == b"first"
+
+    # A commit stopped while it copied leaves the store as it was; one stopped after it moved the new
+    # copy in has finished, and only its .old copy is left to remove.
+    for name in (".commit", ".old"):
+        (store.with_name(save_key() + name)).mkdir()
+        (store.with_name(save_key() + name) / "a.bin").write_bytes(b"left over")
+    fs.recover_folder(store)
+    assert sorted(f.name for f in p.save_store.iterdir()) == [save_key()]
+    assert (store / "a.bin").read_bytes() == b"first"
+
+    commit(p, {"a.bin": b"third"})
+    assert (store / "a.bin").read_bytes() == b"third"
+    assert sorted(f.name for f in p.save_store.iterdir()) == [save_key()]
+
