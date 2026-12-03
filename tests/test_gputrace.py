@@ -125,7 +125,7 @@ def test_a_target_is_written_when_a_pass_stops_writing_it_in_the_presents_asked_
     trace.presented("2")
     trace.close()
     assert len(list(tmp_path.glob("*.png"))) == 2
-    assert (tmp_path / "trace.log").read_text().splitlines() == [
+    assert (tmp_path / "trace.log").read_text(encoding="utf-8").splitlines() == [
         "000001 f1 clear",
         "000002 f1 draw",
         f"       {name} min/mean/max 0/0.75/1 0/0/0 0/0.25/1 0/0.75/1",

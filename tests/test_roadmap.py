@@ -98,24 +98,24 @@ def test_svg_draws_one_block_for_each_stage():
 
 def test_cli_writes_and_checks_the_drawing(tmp_path, capsys):
     doc, out = tmp_path / "roadmap.md", tmp_path / "roadmap.svg"
-    doc.write_text(DOC)
+    doc.write_text(DOC, encoding="utf-8")
     args = ["roadmap", "--doc", str(doc), "--out", str(out)]
     assert cli.main([*args, "--check"]) == 1
     assert cli.main(args) == 0
     assert cli.main([*args, "--check"]) == 0
-    doc.write_text(DOC.replace("| Planned |", "| Done |"))
+    doc.write_text(DOC.replace("| Planned |", "| Done |"), encoding="utf-8")
     capsys.readouterr()
     assert cli.main([*args, "--check"]) == 1
     assert "does not match" in capsys.readouterr().err
-    doc.write_text(DOC.replace("| Planned |", "| Started |"))
+    doc.write_text(DOC.replace("| Planned |", "| Started |"), encoding="utf-8")
     assert cli.main(args) == 1
     assert "unknown status" in capsys.readouterr().err
 
 
 def test_docs_roadmap_svg_matches_the_stage_tables():
     docs = paths.project_root() / "docs"
-    drawn = roadmap.render_svg(roadmap.parse((docs / "roadmap.md").read_text()))
-    assert drawn == (docs / "roadmap.svg").read_text(), (
+    drawn = roadmap.render_svg(roadmap.parse((docs / "roadmap.md").read_text(encoding="utf-8")))
+    assert drawn == (docs / "roadmap.svg").read_text(encoding="utf-8"), (
         "docs/roadmap.svg does not match the stage tables in docs/roadmap.md. Run: uv run siicl roadmap"
     )
 

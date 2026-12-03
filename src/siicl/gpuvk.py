@@ -1121,6 +1121,9 @@ class VulkanBackend:
         parts = [f"{n} {what}" for what, n in sorted(self.counts.items())]
         shown = f", {self.window_shown} shown in the window" if self.window_shown else ""
         lines = [f"vulkan: {', '.join(parts) or 'nothing'}, {len(self.frames)} frames written{shown}"]
+        gpu = getattr(self.renderer, "gpu", None)
+        if isinstance(gpu, vk.Gpu):
+            lines.insert(0, f"vulkan device: {gpu.description()}")
         if self.shader_counts:
             lines.append("vulkan programs: " + ", ".join(f"{n} {w}" for w, n in sorted(self.shader_counts.items())))
         if self.texture_counts:

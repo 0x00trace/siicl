@@ -11,6 +11,6 @@ def cpu_backend(request, monkeypatch):
     `pytest.mark.usefixtures("cpu_backend")`; every process the test starts then uses that backend."""
     if request.param == "dynarmic":
         if not dynarmic.available():
-            pytest.skip("libsiicl_dynarmic.so is not built; see native/CMakeLists.txt")
+            pytest.skip(f"{dynarmic.library_path().name} is not built; see native/CMakeLists.txt")
         monkeypatch.setattr(kernel, "Cpu", dynarmic.Cpu)
     return request.param

@@ -13,7 +13,11 @@
 extern "C" {
 #endif
 
+#ifdef _WIN32
+#define SD_API __declspec(dllexport)
+#else
 #define SD_API __attribute__((visibility("default")))
+#endif
 
 typedef struct sd_machine sd_machine;
 typedef struct sd_core sd_core;

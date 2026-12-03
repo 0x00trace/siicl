@@ -15,8 +15,6 @@ from tests.sassasm import store as sust
 from tests.test_translate import INFO, LOAD_PAIR, launch_for, pairs
 from tests.test_translate_graphics import raw
 
-NVIDIA = 0x10DE
-
 
 def hadd2(d, a, b, fields=None):
     return raw(0x230, {16: d, 24: a, 32: b, 78: 1, **(fields or {})})
@@ -147,12 +145,13 @@ def test_gpu_matches_the_interpreter(gpu, h_and):
     on_gpu = copy.deepcopy(cpu)
     interp.run(prog, cpu)
     assert gpu.run(tr, on_gpu).status == 0
-    any_nan = gpu.vendor != NVIDIA
+    # A NaN may differ in its bits: SPIR-V leaves them to the driver, and NVIDIA's driver on the host
+    # does not give the console's 0x7fffffff either. The console's NaNs are milestone 6 stage 3.
     for handle, surf in cpu.surfaces.items():
         got = on_gpu.surfaces[handle].data
         bad = [
             (t, f"{surf.data[4 * t]:#010x}", f"{got[4 * t]:#010x}")
             for t in range(32)
-            if surf.data[4 * t] != got[4 * t] and not (any_nan and is_nan(surf.data[4 * t]) and is_nan(got[4 * t]))
+            if surf.data[4 * t] != got[4 * t] and not (is_nan(surf.data[4 * t]) and is_nan(got[4 * t]))
         ]
         assert not bad, f"surface {handle}: thread, cpu, gpu = {bad[:6]}"

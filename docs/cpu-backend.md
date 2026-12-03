@@ -121,6 +121,20 @@ cmake --build build/native
 
 `siicl.dynarmic` loads `build/native/libsiicl_dynarmic.so`, or the file that `$SIICL_DYNARMIC` names. Its tests skip when the library isn't built.
 
+### For Windows
+
+The Windows build is cross-compiled on Linux with MinGW-w64 (pacman package `mingw-w64-gcc`). It also builds `lz4.dll` from the submodule `native/lz4`, since Windows has no system liblz4 for `siicl.lz4` to load:
+
+```sh
+git submodule update --init native/dynarmic native/lz4
+cmake -S native -B build/native-windows -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake -DCMAKE_BUILD_TYPE=Release
+cmake --build build/native-windows
+```
+
+It writes `siicl_dynarmic.dll` and `lz4.dll`, which link MinGW's C and C++ runtimes statically and so import only Windows' own DLLs. On Windows siicl loads them from `build/native`, or from the files that `$SIICL_DYNARMIC` and `$SIICL_LZ4` name. `scripts/windows.sh` copies them there. dynarmic needs only Boost's header-only parts, so the build hands it the build host's Boost headers through a folder that holds nothing else (`native/cmake/boost-headers`).
+
+Windows has no `MAP_NORESERVE`. So on Windows the page tables count against the commit limit: 2.1 GiB for a 39-bit address space. They still take physical memory only where they are touched. The tables can't be committed bit by bit as pages are mapped, because dynarmic reads the entries of unmapped pages too.
+
 - A `Machine` holds the page tables and the exclusive monitor; each `Core` is one CPU. `Core.run()` returns the same `siicl.cpu.Stop` as `Cpu.run()`.
 - Pages that can be both read and written go into dynarmic's page table, so the generated code reaches them directly. Accesses to other pages, such as code and read-only data, and accesses that cross a page boundary go to callbacks that check the permissions.
 - A data fault stops the run at the instruction that made it, with its registers unchanged. Undefined instructions and `BRK` leave the PC at the instruction, as `siicl.cpu` does.

@@ -1,4 +1,5 @@
-"""A window that shows the frames a game presents, through Xlib.
+"""A window that shows the frames a game presents, through Xlib on Linux and Win32 on Windows
+(siicl.win32window).
 
 siicl calls the system `libX11.so.6` through ctypes and blits each frame with `XPutImage`, which
 splits a large image into requests itself. It needs no Vulkan surface: the Vulkan backend reads the
@@ -10,6 +11,8 @@ from __future__ import annotations
 import ctypes as C
 import os
 from ctypes import POINTER, Structure, byref, c_char_p, c_int, c_long, c_uint, c_ulong, c_void_p
+
+from siicl import paths
 
 # Event types and input masks (X.h).
 KEY_PRESS, KEY_RELEASE, EXPOSE, DESTROY_NOTIFY, CLIENT_MESSAGE = 2, 3, 12, 17, 33
@@ -246,7 +249,12 @@ class Window:
 
 def open_window(title: str, width: int, height: int) -> Window | None:
     """A new window of width x height, or None without DISPLAY or when Xlib or the display cannot be
-    opened, or the display's pixel format is not one siicl fills."""
+    opened, or the display's pixel format is not one siicl fills. On Windows, a Win32 window, or None
+    when Windows cannot create one."""
+    if paths.WINDOWS:
+        from siicl import win32window
+
+        return win32window.open_window(title, width, height)
     if not os.environ.get("DISPLAY"):
         return None
     lib = _xlib()

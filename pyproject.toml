@@ -27,9 +27,14 @@ pythonpath = ["src", "."]
 [tool.ruff]
 line-length = 120
 target-version = "py314"
+extend-exclude = ["native"]  # third-party submodules
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "UP"]
+# PLW1514: open text files with an explicit encoding, since Windows' default is not UTF-8. It is a preview
+# rule, so preview is on for the rules selected by name only.
+select = ["E", "F", "W", "I", "B", "UP", "PLW1514"]
+preview = true
+explicit-preview-rules = true
 
 [dependency-groups]
 dev = [

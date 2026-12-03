@@ -396,7 +396,7 @@ def walked_ref(root: Path, env: Mapping[str, str] | None = None) -> str:
 
 def collect(root: Path, repo: str | None = None, env: Mapping[str, str] | None = None) -> dict:
     """Everything the page shows, from the checkout at root."""
-    text = (root / ROADMAP).read_text()
+    text = (root / ROADMAP).read_text(encoding="utf-8")
     milestones = roadmap.parse(text)
     info = roadmap.details(text)
     past = history(root)
@@ -461,7 +461,7 @@ def build(root: Path, out: Path, repo: str | None = None, env: Mapping[str, str]
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, dest)
     title, description = describe_page(data)
-    page = (ASSETS / "index.html").read_text()
+    page = (ASSETS / "index.html").read_text(encoding="utf-8")
     page = page.replace("{{title}}", html.escape(title)).replace("{{description}}", html.escape(description))
-    (out / "index.html").write_text(page.replace(DATA_MARK, inline_json(data)))
+    (out / "index.html").write_text(page.replace(DATA_MARK, inline_json(data)), encoding="utf-8", newline="\n")
     return data

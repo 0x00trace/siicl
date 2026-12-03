@@ -25,10 +25,10 @@ from __future__ import annotations
 
 import ctypes
 import mmap
-import os
 from ctypes import POINTER, Structure, byref, c_char_p, c_int, c_uint32, c_uint64, c_void_p
 from pathlib import Path
 
+from siicl import paths
 from siicl.cpu import EXECUTE, PAGE, READ, WRITE, GuestMemoryError, Stop
 
 assert (READ, WRITE, EXECUTE) == (1, 2, 4), "the C library uses Unicorn's permission values"
@@ -113,10 +113,9 @@ _lib: ctypes.CDLL | None = None
 
 
 def library_path() -> Path:
-    """Where the library is: $SIICL_DYNARMIC, or build/native in the repository."""
-    if env := os.environ.get("SIICL_DYNARMIC"):
-        return Path(env)
-    return Path(__file__).resolve().parents[2] / "build" / "native" / "libsiicl_dynarmic.so"
+    """Where the library is: $SIICL_DYNARMIC, or build/native in the repository (libsiicl_dynarmic.so,
+    or siicl_dynarmic.dll on Windows)."""
+    return paths.native_library("siicl_dynarmic", "SIICL_DYNARMIC")
 
 
 def available() -> bool:

@@ -28,6 +28,7 @@ def test_channel_offsets_from_the_visual_masks():
 
 
 def test_no_display_no_window(monkeypatch):
+    monkeypatch.setattr(window.paths, "WINDOWS", False)
     monkeypatch.delenv("DISPLAY", raising=False)
     assert window.open_window("siicl test", 16, 16) is None
 

@@ -6,6 +6,7 @@ of tests/test_translate.py, with inputs chosen to hit edge cases.
 
 import copy
 import struct
+from types import SimpleNamespace
 
 import pytest
 
@@ -59,6 +60,24 @@ def test_a_vulkan_1_2_loader_opens_without_the_entry_points_of_draws(monkeypatch
         functions.CmdBeginRendering(None, None)
     with pytest.raises(AttributeError):
         functions.NoSuchFunction  # noqa: B018
+
+
+@pytest.mark.parametrize(("windows", "name"), [(False, "libvulkan.so.1"), (True, "vulkan-1.dll")])
+def test_the_vulkan_loader_has_the_platforms_file_name(monkeypatch, windows, name):
+    monkeypatch.setattr(vk.paths, "WINDOWS", windows)
+    assert vk.loader_name() == name
+    monkeypatch.setattr(vk.C, "CDLL", lambda name: (_ for _ in ()).throw(OSError("missing")))
+    with pytest.raises(vk.VulkanError, match=rf"{name} not found"):
+        vk._Vk()
+
+
+def test_a_device_describes_itself_with_its_vulkan_and_driver_versions():
+    gpu = object.__new__(vk.Gpu)
+    gpu.name, gpu.api_version = "GPU", (1 << 22) | (4 << 12) | 303
+    gpu.vendor, gpu.driver_version = 0x10DE, (621 << 22) | (47 << 14)  # NVIDIA's encoding
+    assert gpu.description() == "GPU, Vulkan 1.4.303, driver 621.47"
+    gpu.vendor, gpu.driver_version = 0x10005, (25 << 22) | (3 << 12) | 1  # Mesa's: Vulkan's encoding
+    assert gpu.description() == "GPU, Vulkan 1.4.303, driver 25.3.1"
 
 
 def test_shader_clip_distance_is_enabled_when_the_device_has_it():
@@ -174,3 +193,13 @@ def test_brx_to_an_address_outside_its_table_stops(gpu):
     launch = launch_for(prog, {1: struct.pack("<4I", 0x50, 0x70, 0x90, 0x60)})
     assert gpu.run(tr, launch).status == translate.STATUS_BRX
     assert [launch.surfaces[0, 1].data[4 * t] for t in range(4)] == [0x11, 0x22, 0x33, 0]
+
+
+def test_the_driver_version_is_read_as_its_vendor_packs_it(monkeypatch):
+    gpu = SimpleNamespace(
+        name="GPU", api_version=1 << 22 | 3 << 12 | 280, vendor=0x8086, driver_version=101 << 14 | 5333
+    )
+    monkeypatch.setattr(vk.paths, "WINDOWS", True)  # Intel's Windows driver: 18 bits major, 14 minor
+    assert vk.Gpu.description(gpu) == "GPU, Vulkan 1.3.280, driver 101.5333"
+    monkeypatch.setattr(vk.paths, "WINDOWS", False)  # Mesa's: Vulkan's own packing
+    assert vk.Gpu.description(gpu) == "GPU, Vulkan 1.3.280, driver 0.405.1237"

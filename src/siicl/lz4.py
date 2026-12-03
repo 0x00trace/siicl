@@ -2,6 +2,9 @@
 
 NSO segments are raw LZ4 blocks, not LZ4 frames, so the `lz4` command cannot
 read them. ctypes keeps the project free of PyPI dependencies.
+
+Windows has no system liblz4: there siicl loads the lz4.dll that native/ builds
+(see docs/cpu-backend.md), or the file $SIICL_LZ4 names.
 """
 
 from __future__ import annotations
@@ -10,6 +13,8 @@ import ctypes
 import ctypes.util
 from collections.abc import Iterable
 
+from siicl import paths
+
 _INT_MAX = 0x7FFFFFFF
 _lib: ctypes.CDLL | None = None
 
@@ -17,7 +22,16 @@ _lib: ctypes.CDLL | None = None
 def _load() -> ctypes.CDLL:
     global _lib
     if _lib is None:
-        lib = ctypes.CDLL(ctypes.util.find_library("lz4") or "liblz4.so.1")
+        if paths.WINDOWS:
+            path = paths.native_library("lz4", "SIICL_LZ4")
+            try:
+                lib = ctypes.CDLL(str(path))
+            except OSError as err:
+                raise OSError(
+                    f"cannot load {path} ({err}); build it from native/ as docs/cpu-backend.md says"
+                ) from None
+        else:
+            lib = ctypes.CDLL(ctypes.util.find_library("lz4") or "liblz4.so.1")
         lib.LZ4_decompress_safe.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
         lib.LZ4_decompress_safe.restype = ctypes.c_int
         lib.LZ4_compressBound.argtypes = [ctypes.c_int]
