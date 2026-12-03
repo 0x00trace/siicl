@@ -39,6 +39,8 @@ _INTEGER_FORMATS = {
 }  # fmt: skip
 
 # Depth and stencil formats: the aspects, as (aspect bit, bytes per texel in a buffer copy).
+# The UNORM format with the same bytes as an sRGB colour format (VkFormat numbers).
+_UNORM_OF_SRGB = {43: 37, 50: 44, 57: 51}
 _DEPTH_PARTS = {
     surfaces.VK_D16_UNORM: ((vk.ASPECT_DEPTH, 2),),
     surfaces.VK_X8_D24_UNORM_PACK32: ((vk.ASPECT_DEPTH, 4),),
@@ -266,6 +268,7 @@ class Renderer:
         self._views: dict[tuple, int] = {}
         self._samplers: dict[Sampler, int] = {}
         self._stream: vk.HostBuffer | None = None
+        self._scratch: dict[tuple, vk.Image] = {}  # by VkFormat and size: scaled_copy's UNORM images
 
     def close(self) -> None:
         if self.gpu.device:
@@ -285,11 +288,19 @@ class Renderer:
                 v.DestroySampler(dev, sampler, None)
             if self._stream is not None:
                 self._stream.destroy()
-            for image in self.images.values():
+            for image in [*self.images.values(), *self._scratch.values()]:
                 image.destroy()
             if self._staging is not None:
                 self._staging.destroy()
-        for cache in (self.images, self.pipelines, self._layouts, self._set_layouts, self._modules, self._views):
+        for cache in (
+            self.images,
+            self._scratch,
+            self.pipelines,
+            self._layouts,
+            self._set_layouts,
+            self._modules,
+            self._views,
+        ):
             cache.clear()
         self._samplers.clear()
         self._staging = self._stream = None
@@ -477,6 +488,51 @@ class Renderer:
             gpu.barrier(cb, image, vk.LAYOUT_TRANSFER_DST, _aspect(desc.format.vk))
             for region, _ in regions:
                 gpu.vk.CmdCopyBufferToImage(cb, staging.handle, image.handle, vk.LAYOUT_TRANSFER_DST, 1, byref(region))
+
+        gpu.submit(record)
+
+    def scaled_copy(self, src: SurfaceDesc, dst: SurfaceDesc) -> None:
+        """Fill level 0, layer 0 of a colour surface with level 0, layer 0 of another scaled to its
+        size with linear filtering, as a compute program that samples `src` at each texel centre of
+        `dst` and stores the result there writes it. A store into an sRGB image writes the values as
+        they are, without encoding them: the copy goes through an image of the matching UNORM format."""
+        for desc in (src, dst):
+            self._check_rect(desc, 0, 0, None)
+            if desc.is_3d or desc.format.vk in _DEPTH_PARTS or desc.format.vk in _INTEGER_FORMATS:
+                raise ValueError(f"a scaled copy of a {desc.format.name} surface")
+        gpu, source, target = self.gpu, self.image(src), self.image(dst)
+        needed = vk.FEATURE_BLIT_SRC | vk.FEATURE_FILTER_LINEAR
+        if gpu.format_features(src.format.vk) & needed != needed:
+            raise vk.VulkanError(f"{gpu.name} can't blit {src.format.name} with linear filtering")
+        unorm = _UNORM_OF_SRGB.get(dst.format.vk)
+        blit_to = target
+        if unorm is not None:
+            key = (unorm, dst.width, dst.height)
+            blit_to = self._scratch.get(key)
+            if blit_to is None:
+                usage = vk.USAGE_TRANSFER_SRC | vk.USAGE_TRANSFER_DST
+                blit_to = self._scratch[key] = gpu.create_image(unorm, (dst.width, dst.height, 1), usage=usage)
+        layers = vk.SubresourceLayers(vk.ASPECT_COLOR, 0, 0, 1)
+        origin = vk.Offset3D(0, 0, 0)
+        blit = vk.ImageBlit(
+            layers, (vk.Offset3D * 2)(origin, vk.Offset3D(src.width, src.height, 1)),
+            layers, (vk.Offset3D * 2)(origin, vk.Offset3D(dst.width, dst.height, 1)),
+        )  # fmt: skip
+        copy = vk.ImageCopy(layers, origin, layers, origin, vk.Extent3D(dst.width, dst.height, 1))
+
+        def record(cb):
+            gpu.barrier(cb, source, vk.LAYOUT_TRANSFER_SRC, vk.ASPECT_COLOR)
+            gpu.barrier(cb, blit_to, vk.LAYOUT_TRANSFER_DST, vk.ASPECT_COLOR)
+            gpu.vk.CmdBlitImage(
+                cb, source.handle, vk.LAYOUT_TRANSFER_SRC, blit_to.handle, vk.LAYOUT_TRANSFER_DST, 1, byref(blit),
+                FILTER_LINEAR,
+            )  # fmt: skip
+            if blit_to is not target:
+                gpu.barrier(cb, blit_to, vk.LAYOUT_TRANSFER_SRC, vk.ASPECT_COLOR)
+                gpu.barrier(cb, target, vk.LAYOUT_TRANSFER_DST, vk.ASPECT_COLOR)
+                gpu.vk.CmdCopyImage(
+                    cb, blit_to.handle, vk.LAYOUT_TRANSFER_SRC, target.handle, vk.LAYOUT_TRANSFER_DST, 1, byref(copy)
+                )
 
         gpu.submit(record)
 

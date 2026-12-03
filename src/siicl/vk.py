@@ -66,6 +66,7 @@ USAGE_COLOR_ATTACHMENT, USAGE_DEPTH_STENCIL_ATTACHMENT = 0x10, 0x20
 PIPE_ALL_COMMANDS = 0x10000
 ACCESS_MEMORY_READ, ACCESS_MEMORY_WRITE = 0x8000, 0x10000
 FEATURE_COLOR_ATTACHMENT, FEATURE_DEPTH_STENCIL_ATTACHMENT = 0x80, 0x200  # VkFormatFeatureFlagBits
+FEATURE_BLIT_SRC, FEATURE_BLIT_DST, FEATURE_FILTER_LINEAR = 0x400, 0x800, 0x1000
 
 # Graphics (siicl.vkdraw)
 ST_VERTEX_INPUT, ST_INPUT_ASSEMBLY, ST_VIEWPORT_STATE, ST_RASTERIZATION, ST_MULTISAMPLE = 19, 20, 22, 23, 24
@@ -409,6 +410,15 @@ ImageCopy = _struct(
         ("extent", Extent3D),
     ],
 )
+ImageBlit = _struct(
+    "ImageBlit",
+    [
+        ("srcSubresource", SubresourceLayers),
+        ("srcOffsets", Offset3D * 2),
+        ("dstSubresource", SubresourceLayers),
+        ("dstOffsets", Offset3D * 2),
+    ],
+)
 FormatProperties = _struct(
     "FormatProperties",
     [("linearTilingFeatures", c_uint32), ("optimalTilingFeatures", c_uint32), ("bufferFeatures", c_uint32)],
@@ -598,6 +608,7 @@ _SIGNATURES = {
     "vkCmdClearColorImage": (c_void_p, Handle, c_int32, P, c_uint32, P),
     "vkCmdClearDepthStencilImage": (c_void_p, Handle, c_int32, P, c_uint32, P),
     "vkCmdCopyImage": (c_void_p, Handle, c_int32, Handle, c_int32, c_uint32, P),
+    "vkCmdBlitImage": (c_void_p, Handle, c_int32, Handle, c_int32, c_uint32, P, c_int32),
     "vkGetPhysicalDeviceFeatures": (c_void_p, P),
     "vkCreateGraphicsPipelines": (c_void_p, Handle, c_uint32, P, P, P),
     "vkCreateSampler": (c_void_p, P, P, P),
@@ -654,6 +665,7 @@ _VOID = {
     "vkCmdClearColorImage",
     "vkCmdClearDepthStencilImage",
     "vkCmdCopyImage",
+    "vkCmdBlitImage",
 }
 
 
