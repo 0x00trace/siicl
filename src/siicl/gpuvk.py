@@ -45,6 +45,8 @@ TIC_POOL, TSC_POOL = 0x1574, 0x155C
 SAMPLER_BINDING = 0x1234  # bit 0 set: a handle's sampler index is its texture index ("via header")
 USER_CLIP_ENABLE = 0x1510
 # A texture header's component sources (0 zero, 2-5 R-A, 6 and 7 one) as VkComponentSwizzle values.
+# Depth-stencil formats, whose stencil a texture can sample as unsigned integers.
+_STENCIL_FORMATS = {surfaces.VK_D24_UNORM_S8_UINT, surfaces.VK_D32_SFLOAT_S8_UINT}
 _SWIZZLE = {0: 1, 2: 3, 3: 4, 4: 5, 5: 6, 6: 2, 7: 2}
 # A sampler's address modes as VkSamplerAddressMode; the mirror-once modes (5-7) are approximated.
 _ADDRESS = {
@@ -115,17 +117,22 @@ def _has_brx(data: bytes) -> bool:
     return any(struct.unpack_from("<H", data, i)[0] & 0xFFF == 0x949 for i in range(start, len(data) - size + 1, size))
 
 
-def translate_program(data: bytes, kind: str, clip_enable: int = 0xFF, constants: bytes = b"") -> Shader:
+def translate_program(
+    data: bytes, kind: str, clip_enable: int = 0xFF, constants: bytes = b"", unsigned: frozenset[int] = frozenset()
+) -> Shader:
     """Translate a vertex or pixel program, its header followed by its code, for draws, with the user
     clip distances `clip_enable` enables. `constants` is its constant buffer 1, where the compiler puts
-    the program's own constant data, such as BRX's jump tables."""
+    the program's own constant data, such as BRX's jump tables. The texture bindings numbered in
+    `unsigned` sample views of unsigned integers, such as the stencil of a depth-stencil surface."""
     stage, number, _ = STAGES[kind]
     try:
         header = nvshader.GraphicsHeader.parse(data[: nvshader.SPH_SIZE])
         code = data[nvshader.SPH_SIZE :]
         size = nvshader.INSTRUCTION_SIZE
         instructions = [sass.decode(*struct.unpack_from("<QQ", code, i), i) for i in range(0, len(code), size)]
-        tr = translate.translate_graphics(instructions, header, stage, clip_enable=clip_enable, constants=constants)
+        tr = translate.translate_graphics(
+            instructions, header, stage, clip_enable=clip_enable, constants=constants, unsigned_textures=unsigned
+        )
     except Exception as err:  # a program the translator fails on is skipped, not fatal
         return Shader(kind, error=f"{type(err).__name__}: {err}")
     return Shader(
@@ -435,14 +442,24 @@ class VulkanBackend:
                 found = self._texture(raw_tic, b)
                 if isinstance(found, str):
                     return found
-                desc, components = found
-                textures[number, b.binding] = (desc, sampler(surfaces.SamplerDesc.parse(raw_tsc), self.note),
-                                               components, _VIEW[b.dim])  # fmt: skip
+                desc, components, stencil = found
+                how = sampler(surfaces.SamplerDesc.parse(raw_tsc), self.note)
+                if stencil:  # integers are not filtered, and their border colours are integers
+                    border = how.border | 1 if how.border <= vkdraw.BORDER_INT_OPAQUE_WHITE else how.border
+                    nearest = vkdraw.FILTER_NEAREST
+                    how = replace(how, mag_filter=nearest, min_filter=nearest, mipmap=vkdraw.MIPMAP_NEAREST,
+                                  border=border)  # fmt: skip
+                textures[number, b.binding] = (desc, how, components, _VIEW[b.dim], stencil)
+
         return textures
 
-    def _texture(self, raw: bytes, binding: translate.Binding) -> tuple[SurfaceDesc, tuple] | str:
-        """The surface a texture header names and its view's swizzle, uploaded when guest memory has
-        changed, or why a draw that samples it is skipped."""
+    def _texture(self, raw: bytes, binding: translate.Binding) -> tuple[SurfaceDesc, tuple, bool] | str:
+        """The surface a texture header names, its view's swizzle and whether the view is of its stencil,
+        uploaded when guest memory has changed, or why a draw that samples it is skipped.
+
+        A depth-stencil header whose swizzle's x names the component of type UINT samples the stencil:
+        the view of the stencil aspect holds it in R, so the sources naming it read R, and the others
+        (the depth) read zero."""
         header = surfaces.TextureHeader.parse(raw)
         if header.format is None:
             self.texture_counts[f"unknown format {header.components:#x}/{header.data_types[0]}"] += 1
@@ -454,6 +471,16 @@ class VulkanBackend:
             self.note(f"{binding.dim} textures are not bound")
             return "draws skipped: 1D texture"
         components = tuple(_SWIZZLE.get(source, 1) for source in header.swizzle)
+        part = header.swizzle[0] - 2  # the component x reads (R, G, B, A), when one
+        stencil = header.format.vk in _STENCIL_FORMATS and 0 <= part < 4 and header.data_types[part] == surfaces.UINT
+        if stencil:
+            if binding.shadow:
+                self.note("a depth comparison with a stencil texture")
+                return "draws skipped: depth comparison of a stencil texture"
+            components = tuple(
+                3 if source == part + 2 else 1 if 2 <= source <= 5 else _SWIZZLE.get(source, 1)
+                for source in header.swizzle
+            )
         desc = header.desc()
         if desc.volume and desc.depth == 1 and binding.dim != "3D":
             desc = replace(desc, volume=False)  # one slice of a 3D texture sampled as 2D
@@ -478,16 +505,19 @@ class VulkanBackend:
             # The same format has one name as a render target and another as a texture.
             if (target.width, target.height, target.format.vk) != (desc.width, desc.height, desc.format.vk):
                 self.note("a rendered surface sampled with another size or format: its image is used as it is")
+            if stencil and target.format.vk not in _STENCIL_FORMATS:
+                self.note("the stencil of a rendered surface without one")
+                return "draws skipped: stencil of a surface without one"
             self.texture_counts["rendered surfaces sampled"] += 1
             if self.trace is not None:
                 self._sampled.append(f"rendered {_describe(target)} header {_describe(desc)} {header.swizzle}")
-            return target, components
+            return target, components, stencil
         key = (desc.address, raw)
         texture = self.textures.get(key)
         if self.trace is not None:
             self._sampled.append(f"memory {_describe(desc)} levels {desc.levels} {header.swizzle}")
         if texture is not None and texture.epoch == self.epoch:
-            return texture.desc, components
+            return texture.desc, components, stencil
         size = surfaces.surface_size(desc)
         if size > MAX_TEXTURE_BYTES:
             shape = f"{_describe(desc)}x{desc.depth} layers {desc.layers} levels {desc.levels}"
@@ -499,7 +529,7 @@ class VulkanBackend:
         crc = zlib.crc32(data)
         if texture is not None and texture.crc == crc:
             texture.epoch = self.epoch
-            return texture.desc, components
+            return texture.desc, components, stencil
         cpu_desc = desc.with_address(cpu)
         try:
             for level in range(desc.levels):
@@ -514,7 +544,7 @@ class VulkanBackend:
         self.textures[key] = Texture(cpu_desc, crc, self.epoch)
         if self.trace is not None:
             self.trace.dump(cpu_desc, "texture")
-        return cpu_desc, components
+        return cpu_desc, components, stencil
 
     def _draw(self, event: gpu.Draw) -> str:
         """Carry out a draw and say how it went: "draws", or why it was skipped."""
@@ -537,6 +567,12 @@ class VulkanBackend:
         textures = self.texture_bindings(event.regs, state, shaders)
         if isinstance(textures, str):
             return textures
+        for kind, p in programs.items():  # a program sampling stencil views reads them as integers
+            unsigned = frozenset(b for (n, b), t in textures.items() if n == STAGES[kind][1] and t[4])
+            if unsigned:
+                shaders[kind] = self.shader(p, clip_enable, self._bank1(state, p), unsigned)
+                if shaders[kind].error:
+                    return "draws skipped: untranslated program"
         vertex, pixel = shaders["vertex"], shaders.get("pixel")
 
         colors: list[SurfaceDesc | None] = []
@@ -691,15 +727,21 @@ class VulkanBackend:
                 self.cache.wrote(desc)
         return "draws"
 
-    def shader(self, program: drawstate.Program, clip_enable: int = 0xFF, constants: bytes = b"") -> Shader:
+    def shader(
+        self,
+        program: drawstate.Program,
+        clip_enable: int = 0xFF,
+        constants: bytes = b"",
+        unsigned: frozenset[int] = frozenset(),
+    ) -> Shader:
         """The translation of a program, made once for each GPU address and code (and, for vertex
-        programs, user clip enables, and for programs with BRX, the jump tables in its constant buffer
-        1, `constants`)."""
+        programs, user clip enables, for programs with BRX, the jump tables in its constant buffer
+        1, `constants`, and the texture bindings it samples as unsigned integers, `unsigned`)."""
         address, kind = program.address, program.kind
         clips = clip_enable & 0xFF if kind == "vertex" else 0xFF
         length = self._lengths.get(address)
         if length is not None and (data := self._read_gpu(address, length)) is not None:
-            if (found := self.shaders.get(self._key(address, data, kind, clips, constants))) is not None:
+            if (found := self.shaders.get(self._key(address, data, kind, clips, constants, unsigned))) is not None:
                 return found
         if length is None and (found := self._missing.get((address, kind))) is not None:
             return found
@@ -710,10 +752,12 @@ class VulkanBackend:
             found = self._missing[address, kind] = Shader(kind, error=data)
             return found
         self._lengths[address] = len(data)
-        key = self._key(address, data, kind, clips, constants)
+        key = self._key(address, data, kind, clips, constants, unsigned)
         if (found := self.shaders.get(key)) is None:
-            found = self.shaders[key] = translate_program(data, kind, clips, constants if _has_brx(data) else b"")
+            tables = constants if _has_brx(data) else b""
+            found = self.shaders[key] = translate_program(data, kind, clips, tables, unsigned)
             what = "translated, sampling textures" if found.textures else "translated"
+            what += ", integer texture variant" if unsigned else ""
             what = "not translated" if found.error else what
             self.shader_counts[f"{kind} programs {what}"] += 1
             if found.error:
@@ -721,9 +765,11 @@ class VulkanBackend:
         return found
 
     @staticmethod
-    def _key(address: int, data: bytes, kind: str, clips: int, constants: bytes) -> tuple[int, bytes, str, int, bytes]:
+    def _key(
+        address: int, data: bytes, kind: str, clips: int, constants: bytes, unsigned: frozenset[int] = frozenset()
+    ) -> tuple[int, bytes, str, int, bytes, frozenset[int]]:
         tables = hashlib.sha1(constants).digest() if _has_brx(data) else b""
-        return address, hashlib.sha1(data).digest(), kind, clips, tables
+        return address, hashlib.sha1(data).digest(), kind, clips, tables, unsigned
 
     def _bank1(self, state: drawstate.DrawState, program: drawstate.Program) -> bytes:
         """The bytes of a program's constant buffer 1, empty when it is not bound or not mapped."""
@@ -913,7 +959,9 @@ class VulkanBackend:
         found = self._texture(raws[0], translate.Binding(0, "texture", dim="2D"))
         if isinstance(found, str):
             return found.replace("draws skipped", "dispatches not carried out")
-        source, components = found
+        source, components, stencil = found
+        if stencil:
+            return "dispatches not carried out: scaled copy of a stencil"
         header = surfaces.TextureHeader.parse(raws[1])
         if header.format is None or not header.plausible:
             return "dispatches not carried out: surface header not valid"
