@@ -121,6 +121,9 @@ Services so far, each with the commands the sample has used:
 | `nifm:u` | Network requests, which fail: siicl has no network |
 | `bsd:u`, `bsd:s` | Socket clients register. Sockets connect only to each other, through loopback: Socket, Bind, Listen, Connect, Accept, GetSockName and Close |
 | `acc:u0` | One user account |
+| `csrng` | Random bytes, made from a fixed seed so that every run is the same |
+| `ssl`, `ssl:s` | TLS: the game sets the interface version and makes no connection |
+| `chat:u` | Chat between players: a user service object whose event is never signalled |
 | `ldr:ro` | Takes the process handle |
 | `hid` | Input: the applet resource and its shared memory, which stays zeroed, so no controllers are connected. The memory takes the size of its first mapping (0x40000 bytes in the sample, as on the Switch 1). |
 | Graphics supervisor | Reached with ISelfController GetGraphicsSupervisor, not through `sm:`. Its sessions include the display library's. See below. |

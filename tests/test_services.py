@@ -371,3 +371,51 @@ def test_bsd_sockets_connect_only_through_the_loopback():
     assert struct.unpack_from("<ii", out) == (-1, net.BSD_EBADF)
     _, out = call(14, struct.pack("<i", client), sockaddr((127, 0, 0, 1), port))
     assert struct.unpack_from("<ii", out) == (-1, net.BSD_ENETUNREACH)
+
+
+def test_csrng_gives_the_same_random_bytes_in_every_run():
+    from siicl.services import misc
+
+    def draw(sizes):
+        p = process()
+        session = services.Session(misc.RandomNumbers(p))
+        buffer = p.main_thread.stack_top - 0x100
+        out = []
+        for size in sizes:
+            p.cpu.write(buffer, bytes(size))
+            text, msg = send(p, session, cmif(0, receives=[ipc.Buffer(buffer, size)]))
+            assert response(msg)[0] == 0 and text == f"csrng GetRandomBytes({size:#x} bytes)"
+            out.append(p.cpu.read(buffer, size))
+        return out
+
+    first, second = draw([0x30, 0x10])
+    assert len(set(first)) > 8 and first != bytes(0x30)
+    assert second != first[:0x10]
+    assert draw([0x30, 0x10]) == [first, second]
+
+
+def test_ssl_takes_the_interface_version():
+    from siicl.services import net
+
+    p = process()
+    session = services.Session(net.Ssl(p))
+    text, msg = send(p, session, cmif(5, struct.pack("<I", 4)))
+    assert text == "ssl SetInterfaceVersion(version 4)" and response(msg)[0] == 0
+    assert p.services["ssl interface version"] == 4
+
+
+def test_chat_makes_a_user_service_with_an_event_nobody_signals():
+    from siicl.kernel import ReadableEvent
+    from siicl.services import misc
+
+    p = process()
+    session = services.Session(misc.Chat(p))
+    text, msg = send(p, session, cmif(0))
+    assert text == "chat:u CreateUserService -> chat IUserService"
+    user = services.Session(p.handles.get(msg.move_handles[0]).obj)
+    assert isinstance(user.obj, misc.ChatUserService)
+    _, msg = send(p, user, cmif(0))
+    event = p.handles.get(msg.copy_handles[0])
+    assert isinstance(event, ReadableEvent) and not event.signaled
+    _, again = send(p, user, cmif(0))
+    assert p.handles.get(again.copy_handles[0]) is event

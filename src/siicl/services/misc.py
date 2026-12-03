@@ -1,6 +1,8 @@
-"""Small services a game opens at startup: parental controls, add-on content and error contexts."""
+"""Small services a game opens at startup: parental controls, add-on content, error contexts and random numbers."""
 
 from __future__ import annotations
+
+import hashlib
 
 from siicl.kernel import Event
 from siicl.services.base import Call, Service, command, service, stub
@@ -96,4 +98,49 @@ class ErrorContext(Service):
     @command(0)
     def CreateContextRegistrar(self, call: Call) -> int:
         call.push_object(ContextRegistrar(self.process))
+        return 0
+
+
+@service("csrng")
+class RandomNumbers(Service):
+    """Random bytes. siicl makes them from a fixed seed, so that every run is the same."""
+
+    name = "csrng"
+
+    @command(0)
+    def GetRandomBytes(self, call: Call) -> int:
+        buffer = call.out_buffer(0)
+        counter = self.process.services.get("csrng counter", 0)
+        data = bytearray()
+        while len(data) < buffer.size:
+            data += hashlib.sha256(b"siicl csrng %d" % counter).digest()
+            counter += 1
+        self.process.services["csrng counter"] = counter
+        call.write(buffer, bytes(data[: buffer.size]))
+        call.note(f"{buffer.size:#x} bytes")
+        return 0
+
+
+class ChatUserService(Service):
+    name = "chat IUserService"
+
+    @command(0)
+    def GetEvent(self, call: Call) -> int:
+        call.copy(self.process.services.setdefault("chat event", Event("chat")).readable)
+        return 0
+
+
+@service("chat:u")
+class Chat(Service):
+    """Voice and video chat between players, new on the Switch 2. No public documentation names the commands.
+
+    The SDK's chat library makes a user service object with command 0 and takes an event from the object's
+    command 0. siicl never signals the event: nobody chats.
+    """
+
+    name = "chat:u"
+
+    @command(0)
+    def CreateUserService(self, call: Call) -> int:
+        call.push_object(ChatUserService(self.process))
         return 0

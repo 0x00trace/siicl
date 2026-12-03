@@ -366,3 +366,17 @@ class Sockets(Service):
         call.note(call.payload[:16].hex())
         call.push("i", 0)
         return 0
+
+
+@service("ssl", "ssl:s")
+class Ssl(Service):
+    """TLS. The game only says which version of the interface it speaks: without a network it makes no connection."""
+
+    name = "ssl"
+
+    @command(5)
+    def SetInterfaceVersion(self, call: Call) -> int:
+        (version,) = call.args("I")
+        self.process.services["ssl interface version"] = version
+        call.note(f"version {version}")
+        return 0
