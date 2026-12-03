@@ -236,8 +236,11 @@ def test_boot_command_removes_only_the_frame_files_of_earlier_boots(tmp_path):
     (frames / "frame-0002.png").mkdir(parents=True)  # a folder the boot did not make
     (frames / "frame-0001.png").write_bytes(b"an earlier boot's frame")
     (frames / "other.png").write_bytes(b"not a frame")
+    kept = ["frame-.png", "frame-0003-edited.png", "frame-final.png"]  # not the names the boot writes
+    for name in kept:
+        (frames / name).write_bytes(b"not a frame")
     assert cli.main(["boot", str(src), "--out", str(tmp_path / "out")]) == 0
-    assert sorted(f.name for f in frames.iterdir()) == ["frame-0002.png", "other.png"]
+    assert sorted(f.name for f in frames.iterdir()) == sorted(["frame-0002.png", "other.png", *kept])
 
 
 def test_boot_command_refuses_a_gpu_trace_folder_inside_the_repository(tmp_path, capsys, monkeypatch):
