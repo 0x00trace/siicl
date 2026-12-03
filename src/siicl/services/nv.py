@@ -196,8 +196,10 @@ CHARACTERISTICS = dict(
     # Bit 8 (SUPPORT_TSG) enables timeslice groups; bit 26 (SUPPORT_SYNCPOINT_ADDRESS) makes NvRmGpu
     # ask the address space for the syncpoint shim ('A' 11), without which it can't find a syncpoint's
     # GPU address and aborts; bits 40..43 enable the 2D, 3D, Compute and I2M engine classes in NvRmGpu's
-    # class list.
-    flags=0x55 | (1 << 8) | (1 << 26) | (0xF << 40),
+    # class list. Bit 34 (SUPPORT_MAPPING_MODIFY) lets NvRmGpu change the memory kind of a mapping: without
+    # it NVN can't initialize a texture in a compressible pool whose kind isn't the device's default (a
+    # render target), and the texture's GPU address stays 0.
+    flags=0x55 | (1 << 8) | (1 << 26) | (1 << 34) | (0xF << 40),
     twod_class=0x902D,
     threed_class=0xC797,  # AMPERE_B
     compute_class=0xC7C0,  # AMPERE_COMPUTE_B

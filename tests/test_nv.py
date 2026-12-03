@@ -69,6 +69,7 @@ def test_characteristics_describe_the_switch_2_gpu(driver):
     flags = struct.unpack_from("<Q", out2, 0x50)[0]
     assert flags & (1 << 8)  # SUPPORT_TSG enables timeslice groups
     assert flags & (1 << 26)  # SUPPORT_SYNCPOINT_ADDRESS makes NvRmGpu ask for the syncpoint shim
+    assert flags & (1 << 34)  # SUPPORT_MAPPING_MODIFY lets NVN give a render target its memory kind
     assert (flags >> 40) & 0xF == 0xF  # 2D, 3D, Compute and I2M engine classes enabled
     assert struct.unpack_from("<IIII", out2, 0x58)[1:] == (0xC797, 0xC7C0, 0xC76F)
 
@@ -178,6 +179,27 @@ def test_gpu_memory_unmap_and_destroy_remove_mappings_and_signal():
     assert sync.signaled
     assert memory.cpu_address(1, 0x105_0000_0010) is None
     assert handle not in memory.handles
+
+
+def test_gpu_memory_kind_change_answers_the_incompressible_kind_and_signals():
+    p = process()
+    spaces = gfx.Session497(p)
+    _, msg = send(p, services.Session(spaces), tipc(12, struct.pack("<I", 1)))
+    sync = p.handles.get(msg.move_handles[0])
+    manager = services.Session(gfx.GpuMemoryManager(p, spaces))
+    send(p, manager, tipc(101, struct.pack("<QQ", 0x105_0000_0000, 0x105_0000_2FFF) + bytes(8)))
+    handle = struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 16), 12)[0]
+    send(p, manager, tipc(211, struct.pack("<IQQQQ", 1, 0x105_0000_0000, 0x105_0000_2FFF, handle, 0)))
+    sync.event.clear()
+
+    # The client leaves the padding after each byte as it found it, so the test fills it with junk.
+    arguments = struct.pack("<IQQB3sB3sB3sI", 1, 0x105_0000_1000, 0x105_0000_1FFF, 8, b"abc", 6, b"def", 1, b"ghi", 1)
+    send(p, manager, tipc(212, arguments))
+    result, applied = struct.unpack_from("<IB", p.cpu.read(p.main_thread.tls, 17), 8)
+    memory = gfx.gpu_memory(p)
+    assert (result, applied) == (0, 6)
+    assert sync.signaled
+    assert memory.cpu_address(1, 0x105_0000_1010) == 0x105_0000_1010
 
 
 def request(direction, kind, number, size):

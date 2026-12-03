@@ -356,6 +356,20 @@ class GpuMemoryManager(Service):
     # From nn::gpu::sdk::NormalUnmapGpuMemory4K: the GPU address space's index, the first and last GPU
     # address, a flag byte, and the index of the sync event to signal. The client reads a u64 after the
     # result; siicl answers the size of the range.
+    @command(212, "command 212 (modify memory kind)")
+    def ModifyMemoryKind4K(self, call: Call) -> int:
+        # From nn::gpu::sdk::NormalModifyMemoryKind4K, which stands in for nvgpu's mapping-modify ioctl:
+        # a range of mapped GPU addresses, and the memory kinds to give it when the GPU can compress it
+        # and when it can't. The answer is the kind that was applied. siicl compresses nothing.
+        space, first, last, compressible, incompressible, flag, event = call.args("IQQB3xB3xB3xI")
+        call.note(
+            f"space {space}, {first:#x}-{last:#x}, kinds {compressible} and {incompressible}, "
+            f"flag {flag}, event {event}"
+        )
+        call.push("B", incompressible)
+        self._signal(event)
+        return 0
+
     @command(213, "command 213 (unmap GPU memory)")
     def UnmapGpuMemory4K(self, call: Call) -> int:
         space, first, last, flag, event = call.args("IQQB3xI")
