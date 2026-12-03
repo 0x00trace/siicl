@@ -17,6 +17,8 @@ USER_NICKNAME = b"siicl"
 # The errno values bsd answers after the -1 of a failed call.
 BSD_EBADF = 9
 BSD_EAGAIN = 11
+BSD_EINVAL = 22
+BSD_EAFNOSUPPORT = 97
 BSD_EADDRINUSE = 98
 BSD_EADDRNOTAVAIL = 99
 BSD_ENETUNREACH = 101
@@ -338,24 +340,39 @@ class Sockets(Service):
         call.push("iiI", new_fd, 0, len(address))
         return 0
 
+    # A sockaddr_in (16 bytes) of the loopback, the one interface siicl has: 127.0.0.1, or the
+    # any-address 0.0.0.0, which is the loopback here. Port 0 takes an ephemeral port. A socket is bound
+    # once, by Bind, or by Connect or Listen when it is not.
     @command(13)
     def Bind(self, call: Call) -> int:
         fd = call.arg("i")
         if (sock := self._socket(call, fd)) is None:
             return 0
         sockaddr = call.in_buffer(0)
-        if (inet := _inet_address(sockaddr)) is None:
-            call.note(f"fd {fd}, {sockaddr.hex()}")
-        else:
-            state = self._state()
-            port = inet[1] or state.alloc_port(sock.kind)
-            if port is None or state.in_use(sock.kind, port, sock):
-                call.note(f"fd {fd}, {_format(inet[0], port or 0)}: EADDRINUSE")
-                call.push("ii", -1, BSD_EADDRINUSE)
-                return 0
-            sock.address, sock.port = inet[0], port
-            call.note(f"fd {fd}, {_format(sock.address, sock.port)}")
+        inet = _inet_address(sockaddr)
+        text = f"fd {fd}, {_format(*inet) if inet else sockaddr.hex()}"
+        if len(sockaddr) < 2 or (sockaddr[1] == AF_INET and len(sockaddr) < 16):
+            return self._fail(call, text, "EINVAL", BSD_EINVAL)
+        if sockaddr[1] != AF_INET:
+            return self._fail(call, text, "EAFNOSUPPORT", BSD_EAFNOSUPPORT)
+        if inet[0] not in LOOPBACK_ADDRS:
+            return self._fail(call, text, "EADDRNOTAVAIL", BSD_EADDRNOTAVAIL)
+        if sock.port:
+            return self._fail(call, text, f"EINVAL, bound to port {sock.port} already", BSD_EINVAL)
+        state = self._state()
+        port = inet[1] or state.alloc_port(sock.kind)
+        if port is None or state.in_use(sock.kind, port, sock):
+            return self._fail(call, f"fd {fd}, {_format(inet[0], port or 0)}", "EADDRINUSE", BSD_EADDRINUSE)
+        sock.address, sock.port = inet[0], port
+        call.note(f"fd {fd}, {_format(sock.address, sock.port)}")
         call.push("ii", 0, 0)
+        return 0
+
+    @staticmethod
+    def _fail(call: Call, text: str, name: str, number: int) -> int:
+        """Answer a call that failed: -1 and the errno `number`, noted as `name` after `text`."""
+        call.note(f"{text}: {name}")
+        call.push("ii", -1, number)
         return 0
 
     # siicl has no network: a socket connects only to a socket listening on the loopback.
