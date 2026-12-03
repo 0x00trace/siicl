@@ -39,7 +39,7 @@ The milestones are numbered in the order they are expected to finish. Work for a
 | [5. The whole game](#milestone-5-the-whole-game) | Every part of the game works, from its start to its end |
 | [6. Parity with the console](#milestone-6-parity-with-the-console) | Measured on recorded routes, siicl matches the console |
 
-The reference host is the machine the measurements in these documents are made on: a Ryzen 9 9900X CPU and an RTX 5080 GPU. It runs Windows 11, with Linux in WSL2, whose only Vulkan driver (Mesa's lavapipe) renders on the CPU: its images are right but slow, so the measurements of speed are made with siicl running natively on Windows.
+The reference host is the machine the measurements in these documents are made on: a Ryzen 9 9900X CPU and an RTX 5080 GPU. It runs Windows 11, with Linux in WSL2. In WSL on this machine the only Vulkan driver is Mesa's lavapipe, which renders on the CPU: its images are right but slow. The measurements so far, such as the CPU speeds in cpu-backend.md, were made in WSL. GPU speed and frame times will be measured with siicl running natively on Windows, once milestone 4 stage 5 builds it.
 
 ## Keeping this roadmap up to date
 
@@ -220,7 +220,7 @@ A person plays the sample from the start of the game to its end, in real time, i
 
 ### What "done" means
 
-On every route recorded in milestone 5, each measure in [Parity with the console](#parity-with-the-console) is within its limit.
+On every route recorded in milestone 5, each measure in [Parity with the console](#parity-with-the-console) is within its limit, both with siicl running natively on Windows on the reference host and with siicl running natively on Linux on a host with a GPU.
 
 ### Stages
 
