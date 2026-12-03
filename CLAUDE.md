@@ -33,7 +33,7 @@ Never commit game files or anything taken from them. This covers dumps, extracte
 
 ## Environment
 
-- Targets: native Linux and native Windows (stage 5 of milestone 4 in `docs/roadmap.md` builds the Windows side). Keep platform code behind the seams that milestone's design decisions name: the Vulkan loader, the window and its input, the native libraries, file locks and paths. Don't add assumptions that hold only on Linux to new code. In WSL, Vulkan has only lavapipe, which renders on the CPU: its images are right, but speed is measured natively on Windows.
+- Targets: native Linux and native Windows (stage 5 of milestone 4 in `docs/roadmap.md` builds the Windows side). Keep platform code behind the seams that milestone's design decisions name: the Vulkan loader, the window and its input, the native libraries, file locks and paths. Don't add assumptions that hold only on Linux to new code. In WSL on the reference host, Vulkan has only lavapipe, which renders on the CPU: its images are right, but speed is measured natively on Windows.
 
 - Python 3.14. The runtime uses the standard library (`compression.zstd`, and `ctypes` for the system liblz4, pacman package `lz4`) and one package from PyPI: `unicorn`, the CPU emulator that runs game code. Add no other runtime packages without asking.
 - The scanner runs `aarch64-linux-gnu-objdump` (pacman package `aarch64-linux-gnu-binutils`). Tests also use `aarch64-linux-gnu-as` from the same package.
