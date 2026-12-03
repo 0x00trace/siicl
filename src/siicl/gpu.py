@@ -4,6 +4,7 @@ An `Executor` follows one channel: the gpfifo decoder (subchannel to class), the
 engine per bound class. The 3D and compute engines keep a register file, apply the shadow RAM
 control, run macros through `siicl.mme` (a macro's emits re-enter the engine, its STATE reads the
 registers), and turn the methods that do work (clears, draws, dispatches) into events for a backend.
+Inline-to-memory uploads and the copy engine (`siicl.gpucopy`) write guest memory directly.
 `NullBackend` only records them. Semaphore releases still come from `gpfifo.Semaphores`, which sees
 every write that reaches an engine, macro emits included.
 
@@ -16,7 +17,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from siicl import gpfifo, mme
+from siicl import gpfifo, gpucopy, mme
 
 THREE_D, COMPUTE = gpfifo.THREE_D, 0xC7C0
 
@@ -58,6 +59,7 @@ KNOWN_3D = (
     (0x100, 0x104),  # no operation
     (0x110, 0x114),  # wait for idle
     (0x124, 0x128),  # shadow RAM control
+    *gpucopy.INLINE_METHODS,
     (0x200, 0x2E4),  # instance count, root tables, cache invalidations, single-method draws
     (0x300, 0x308),
     (0x500, 0x570),  # MME memory address and DMA
@@ -90,7 +92,7 @@ KNOWN_COMPUTE = (
     (0x100, 0x104),
     (0x110, 0x114),
     (0x124, 0x128),
-    (0x1B0, 0x1B8),  # inline data
+    *gpucopy.INLINE_METHODS,
     (0x2B4, 0x2C4),  # PCAS
     (0x318, 0x420),  # inline QMD
     (0x1B00, 0x1B10),
@@ -179,6 +181,9 @@ class MacroEngine(Engine):
         self.shadow: dict[int, int] = {}
         self.shadow_mode = TRACK
         self.caller = mme.Caller(executor.ram, self.state, self.write, executor.note, uploads=self.uploads)
+        self.upload = gpucopy.InlineUpload(self)
+        self.actions[gpucopy.LAUNCH_DMA] = self.upload.launch_dma
+        self.actions[gpucopy.LOAD_INLINE_DATA] = self.upload.load
 
     def write(self, method: int, value: int) -> None:
         if self.caller.write(method, value):
@@ -308,18 +313,47 @@ class EngineCompute(MacroEngine):
         self.executor.event(Dispatch(self.state(SEND_PCAS_A) << 8, qmd))
 
 
-ENGINES: dict[int, type[Engine]] = {THREE_D: Engine3D, COMPUTE: EngineCompute}
+class EngineInline(Engine):
+    """The inline-to-memory class: uploads only."""
+
+    known = gpucopy.KNOWN_INLINE
+
+    def __init__(self, executor: Executor, klass: int) -> None:
+        super().__init__(executor, klass)
+        self.upload = gpucopy.InlineUpload(self)
+        self.actions[gpucopy.LAUNCH_DMA] = self.upload.launch_dma
+        self.actions[gpucopy.LOAD_INLINE_DATA] = self.upload.load
+
+
+class EngineCopy(Engine):
+    """The copy class: buffer and pitch-linear copies and fills. Its semaphore is gpfifo.Semaphores'."""
+
+    known = gpucopy.KNOWN_COPY
+
+    def __init__(self, executor: Executor, klass: int) -> None:
+        super().__init__(executor, klass)
+        self.actions[gpucopy.COPY_LAUNCH_DMA] = lambda value: gpucopy.copy(self, value)
+
+
+ENGINES: dict[int, type[Engine]] = {
+    THREE_D: Engine3D,
+    COMPUTE: EngineCompute,
+    gpucopy.INLINE: EngineInline,
+    gpucopy.COPY: EngineCopy,
+}
 
 
 @dataclass
 class Executor:
     """Runs one channel's pushbuffer segments through its engines. `read(address, size)` reads GPU
-    memory for the engines (None when unmapped). Each run returns the semaphore releases to write."""
+    memory for the engines (None when unmapped) and `write(address, data)` writes it (False when
+    unmapped). Each run returns the semaphore releases to write."""
 
     decoder: gpfifo.Decoder = field(default_factory=gpfifo.Decoder)
     semaphores: gpfifo.Semaphores | None = None
     backend: NullBackend = field(default_factory=NullBackend)
     read: Callable[[int, int], bytes | None] = lambda address, size: None
+    write: Callable[[int, bytes], bool] = lambda address, data: False
     ram: mme.MacroRam = field(default_factory=lambda: mme.MacroRam(dram_offset=True))
     engines: dict[int, Engine] = field(default_factory=dict)
     counts: Counter = field(default_factory=Counter)  # events since the last stats()
@@ -330,6 +364,7 @@ class Executor:
         if self.semaphores is None:
             self.semaphores = gpfifo.Semaphores(self.decoder)
         self.releases: list[gpfifo.Release] = []
+        self.seen: set[str] = set()  # keys of the messages given once
 
     def run(self, words: list[int] | tuple[int, ...]) -> list[gpfifo.Release]:
         self.releases = []
@@ -358,6 +393,12 @@ class Executor:
 
     def note(self, message: str) -> None:
         self.notes.append(message)
+
+    def once(self, key: str, message: str) -> None:
+        """A message given only the first time its key comes up."""
+        if key not in self.seen:
+            self.seen.add(key)
+            self.note(message)
 
     def unknown_method(self, klass: int, method: int) -> None:
         if not self.unknown[(klass, method)]:

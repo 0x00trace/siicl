@@ -655,10 +655,13 @@ class NvHostGpu(Device):
         def read(address: int, size: int) -> bytes | None:
             return memory.read(self.process.cpu, address, size)
 
+        def write(address: int, data: bytes) -> bool:
+            return memory.write(self.process.cpu, address, data)
+
         if self.executor is None and getattr(self.process, "gpu", "null") != "off":
-            self.executor = gpu.Executor(self.decoder, self.semaphores, read=read)
+            self.executor = gpu.Executor(self.decoder, self.semaphores, read=read, write=write)
         if self.executor is not None:
-            self.executor.read = read
+            self.executor.read, self.executor.write = read, write
         for entry, segment in gpfifo.read_segments(entries, read):
             if segment is None:
                 unmapped.append(f"{entry.address:#x}")
