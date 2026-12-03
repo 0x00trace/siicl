@@ -1,0 +1,336 @@
+"""The progress site: one static page about the roadmap and how far the work has come.
+
+`siicl site` builds it from the repository alone: the current docs/roadmap.md, and for each first-parent commit
+of HEAD its date, subject, pull request, roadmap and number of tests. The page inlines that data as JSON, so it
+also works opened from a file, and it makes no request to any other host. GitHub Actions builds it on each push
+to main and deploys it to GitHub Pages (.github/workflows/pages.yml).
+
+The page itself (index.html, style.css, app.js, the font and the icon) is in site_assets/, next to this file.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+from siicl import roadmap
+
+ASSETS = Path(__file__).with_name("site_assets")
+ROADMAP = "docs/roadmap.md"
+DATA_MARK = "{{data}}"
+
+# A test is a function named test_ in a Python file under tests/, as pytest collects them.
+TEST_PATTERN = r"^[[:space:]]*(async[[:space:]]+)?def test_"
+TEST_PATHS = "tests/*.py"
+
+# The type of a conventional commit, as the word the timeline shows.
+KINDS = {
+    "feat": "Feature",
+    "fix": "Fix",
+    "docs": "Docs",
+    "chore": "Chore",
+    "refactor": "Refactor",
+    "test": "Test",
+    "perf": "Performance",
+    "build": "Build",
+    "ci": "Build",
+    "style": "Chore",
+    "revert": "Revert",
+}
+OTHER_KIND = "Change"
+
+SQUASH = re.compile(r"^(?P<title>.*?)\s*\(#(?P<pr>\d+)\)$")
+MERGE = re.compile(r"^Merge pull request #(?P<pr>\d+) from (?P<branch>\S+)")
+CONVENTIONAL = re.compile(r"^(?P<type>[A-Za-z]+)(?:\((?P<scope>[^)]*)\))?!?:\s*(?P<text>\S.*)$")
+URL_REMOTE = re.compile(
+    r"^(?P<scheme>https?|ssh|git)://(?:[^@/]+@)?(?P<host>[^/:]+)(?::\d+)?/(?P<path>[^\s:]+?/[^\s:]+?)(?:\.git)?/?$"
+)
+SCP_REMOTE = re.compile(r"^(?:[^@/\s]+@)?(?P<host>[^/:\s]+):(?P<path>[^/\s:][^\s:]*?/[^\s:]+?)(?:\.git)?/?$")
+
+
+class SiteError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Commit:
+    sha: str
+    date: str
+    """The committer date, in ISO 8601 with the committer's time zone."""
+    subject: str
+    body: str
+
+
+def _git(root: Path, *args: str, stdin: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(root), "-c", "log.showSignature=false", *args],
+            input=stdin,
+            capture_output=True,
+            check=False,
+        )
+    except FileNotFoundError as err:
+        raise SiteError("git is not installed") from err
+
+
+def _text(out: bytes) -> str:
+    return out.decode("utf-8", errors="replace")
+
+
+def first_parent_log(root: Path, rev: str = "HEAD") -> list[Commit]:
+    """The first-parent commits of rev, oldest first: on main, one for each merged pull request."""
+    r = _git(root, "log", "--first-parent", "--reverse", "--format=%H%x1f%cI%x1f%s%x1f%b%x1e", rev, "--")
+    if r.returncode:
+        raise SiteError(f"git log failed in {root}: {_text(r.stderr).strip()}")
+    commits = []
+    for record in _text(r.stdout).split("\x1e"):
+        record = record.lstrip("\n")
+        if record:
+            sha, date, subject, body = record.split("\x1f", 3)
+            commits.append(Commit(sha, date, subject, body.strip()))
+    return commits
+
+
+def pull_request(subject: str, body: str = "") -> tuple[int | None, str]:
+    """The pull request number of a commit on main and its title.
+
+    A squash merge ends its subject with (#N). A merge commit's subject is "Merge pull request #N from
+    owner/branch", and the first line of its body is the title.
+    """
+    if m := MERGE.match(subject):
+        title = next((line.strip() for line in body.splitlines() if line.strip()), m["branch"])
+        return int(m["pr"]), title
+    if m := SQUASH.match(subject):
+        return int(m["pr"]), m["title"]
+    return None, subject
+
+
+def describe(title: str) -> tuple[str, str | None, str]:
+    """The kind of change (Feature, Fix, ...), the scope, and the description in sentence case, from a
+    conventional commit title such as "feat(boot): run games on dynarmic"."""
+    m = CONVENTIONAL.match(title)
+    if not m:
+        return OTHER_KIND, None, _sentence_case(title.strip())
+    return KINDS.get(m["type"].lower(), OTHER_KIND), m["scope"] or None, _sentence_case(m["text"].strip())
+
+
+def _sentence_case(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+def blobs(root: Path, specs: list[str]) -> list[str | None]:
+    """The text of each object, such as "sha:docs/roadmap.md", or None where the commit has no such file."""
+    if not specs:
+        return []
+    r = _git(root, "cat-file", "--batch", stdin="".join(f"{s}\n" for s in specs).encode())
+    if r.returncode:
+        raise SiteError(f"git cat-file failed: {_text(r.stderr).strip()}")
+    out, pos, texts = r.stdout, 0, []
+    for _ in specs:
+        end = out.index(b"\n", pos)
+        header = out[pos:end].split()
+        pos = end + 1
+        if len(header) == 3 and header[1] in (b"blob", b"tree", b"commit", b"tag"):
+            size = int(header[2])
+            texts.append(_text(out[pos : pos + size]) if header[1] == b"blob" else None)
+            pos += size + 1
+        else:
+            texts.append(None)
+    return texts
+
+
+def count_tests(root: Path, shas: list[str]) -> dict[str, int]:
+    """The number of test functions in tests/ at each commit."""
+    counts = dict.fromkeys(shas, 0)
+    for i in range(0, len(shas), 200):
+        chunk = shas[i : i + 200]
+        r = _git(root, "grep", "--count", "--extended-regexp", TEST_PATTERN, *chunk, "--", TEST_PATHS)
+        if r.returncode not in (0, 1):
+            raise SiteError(f"git grep failed: {_text(r.stderr).strip()}")
+        for line in _text(r.stdout).splitlines():
+            where, _, n = line.rpartition(":")
+            counts[where.partition(":")[0]] += int(n)
+    return counts
+
+
+def web_url(remote: str) -> str | None:
+    """The web address of a repository from the URL of a git remote, in its https, ssh or scp-like form."""
+    remote = remote.strip()
+    if m := URL_REMOTE.match(remote):
+        scheme = m["scheme"] if m["scheme"] in ("http", "https") else "https"
+        return f"{scheme}://{m['host']}/{m['path']}"
+    if m := SCP_REMOTE.match(remote):
+        return f"https://{m['host']}/{m['path']}"
+    return None
+
+
+def repo_url(root: Path, given: str | None = None, env: Mapping[str, str] | None = None) -> str | None:
+    """The repository's web address for links: the one given, else the one GitHub Actions names, else the
+    address of the remote origin. None when there is none."""
+    if given:
+        return web_url(given) or given.rstrip("/")
+    env = os.environ if env is None else env
+    if env.get("GITHUB_SERVER_URL") and env.get("GITHUB_REPOSITORY"):
+        return f"{env['GITHUB_SERVER_URL'].rstrip('/')}/{env['GITHUB_REPOSITORY']}"
+    r = _git(root, "remote", "get-url", "origin")
+    return web_url(_text(r.stdout)) if r.returncode == 0 else None
+
+
+def _parse(text: str | None) -> list[roadmap.Milestone] | None:
+    if text is None:
+        return None
+    try:
+        return roadmap.parse(text)
+    except roadmap.RoadmapError:
+        return None
+
+
+def _progress_note(text: str | None, milestones: list[roadmap.Milestone] | None) -> tuple[int, str] | None:
+    """The progress paragraph of the current milestone, or else of the first milestone that has one (also when
+    the stage tables can't be read)."""
+    notes = roadmap.details(text).progress if text is not None else {}
+    if not notes:
+        return None
+    if milestones is not None and (number := roadmap.current(milestones).number) in notes:
+        return number, notes[number]
+    return min(notes.items())
+
+
+def _stage_events(sha: str, before: dict, after: dict) -> list[dict]:
+    """How the stages changed from one readable roadmap to the next. A stage is known by its milestone and
+    name: a stage first seen is added, and a stage no longer there is removed."""
+    events = []
+    for (milestone, name), (number, status) in after.items():
+        event = {"sha": sha, "milestone": milestone, "stage": number, "name": name, "status": status}
+        if (milestone, name) not in before:
+            events.append({**event, "kind": "added"})
+        elif before[(milestone, name)][1] != status:
+            events.append({**event, "kind": "status", "from": before[(milestone, name)][1]})
+    for (milestone, name), (number, status) in before.items():
+        if (milestone, name) not in after:
+            events.append(
+                {"sha": sha, "milestone": milestone, "stage": number, "name": name, "status": status, "kind": "removed"}
+            )
+    return events
+
+
+def history(root: Path) -> dict:
+    """The first-parent commits of HEAD, oldest first, with the tests and the roadmap at each, the changes to
+    the stages, and each change to the progress paragraph."""
+    commits = first_parent_log(root)
+    if not commits:
+        raise SiteError(f"{root} has no commits")
+    docs = blobs(root, [f"{c.sha}:{ROADMAP}" for c in commits])
+    tests = count_tests(root, [c.sha for c in commits])
+    rows, events, notes = [], [], []
+    stages: dict | None = None
+    last_doc: str | None = None
+    last_note: tuple[int, str] | None = None
+    for c, doc in zip(commits, docs, strict=True):
+        pr, title = pull_request(c.subject, c.body)
+        kind, scope, text = describe(title)
+        row = {
+            "sha": c.sha,
+            "date": c.date,
+            "subject": c.subject,
+            "pr": pr,
+            "kind": kind,
+            "scope": scope,
+            "title": text,
+            "tests": tests[c.sha],
+            "done": None,
+            "total": None,
+            "roadmap": doc is not None and doc != last_doc,
+        }
+        milestones = _parse(doc)
+        if milestones is not None:
+            now = {(m.number, s.name): (s.number, s.status) for m in milestones for s in m.stages}
+            events += _stage_events(c.sha, stages or {}, now)
+            stages = now
+            row["done"] = sum(m.count(roadmap.DONE) for m in milestones)
+            row["total"] = len(now)
+        note = _progress_note(doc, milestones)
+        if note is not None and note != last_note:
+            notes.append({"sha": c.sha, "date": c.date, "pr": pr, "milestone": note[0], "text": note[1]})
+            last_note = note
+        last_doc = doc if doc is not None else last_doc
+        rows.append(row)
+    return {"commits": rows, "events": events, "progress": notes}
+
+
+def collect(root: Path, repo: str | None = None) -> dict:
+    """Everything the page shows, from the checkout at root."""
+    text = (root / ROADMAP).read_text()
+    milestones = roadmap.parse(text)
+    info = roadmap.details(text)
+    past = history(root)
+    head = past["commits"][-1]
+    return {
+        "built": {"sha": head["sha"], "date": head["date"]},
+        "repo": repo_url(root, repo),
+        "roadmap_path": ROADMAP,
+        "current": roadmap.current(milestones).number,
+        "milestones": [
+            {
+                "number": m.number,
+                "name": m.name,
+                "goal": info.goals.get(m.number, ""),
+                "progress": info.progress.get(m.number),
+                "stages": [
+                    {
+                        "number": s.number,
+                        "name": s.name,
+                        "status": s.status,
+                        "work": info.cells.get((m.number, s.number), {}).get("Work", ""),
+                        "done_when": info.cells.get((m.number, s.number), {}).get("Done when", ""),
+                    }
+                    for s in m.stages
+                ],
+            }
+            for m in milestones
+        ],
+        **past,
+    }
+
+
+def inline_json(data: object) -> str:
+    """JSON that is safe inside a <script> element: no "<", ">" or "&" outside an escape."""
+    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
+def describe_page(data: dict) -> tuple[str, str]:
+    """The page's title and description, for the <head> and for search results."""
+    milestones = data["milestones"]
+    current = next(m for m in milestones if m["number"] == data["current"])
+    stages = [s for m in milestones for s in m["stages"]]
+    done = sum(s["status"] == roadmap.DONE for s in stages)
+    title = f"SIICL: {current['name']}"
+    description = (
+        f"Progress of SIICL, a Switch 2 compatibility layer for Linux. Milestone {current['number']} of "
+        f"{milestones[-1]['number']}: {current['name']}. {done} of {len(stages)} stages done."
+    )
+    return title, description
+
+
+def build(root: Path, out: Path, repo: str | None = None) -> dict:
+    """Write the site into out and return the data it shows."""
+    data = collect(root, repo)
+    out.mkdir(parents=True, exist_ok=True)
+    for path in sorted(ASSETS.rglob("*")):
+        if path.is_file() and path.name != "index.html" and "__pycache__" not in path.parts:
+            dest = out / path.relative_to(ASSETS)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, dest)
+    title, description = describe_page(data)
+    page = (ASSETS / "index.html").read_text()
+    page = page.replace("{{title}}", html.escape(title)).replace("{{description}}", html.escape(description))
+    (out / "index.html").write_text(page.replace(DATA_MARK, inline_json(data)))
+    return data
