@@ -40,6 +40,14 @@ def renderer():
     device.close()
 
 
+@pytest.fixture
+def drawer(renderer):
+    """The renderer, for a test that draws: skipped on a device that can't (Vulkan 1.3 dynamic rendering)."""
+    if not renderer.gpu.dynamic_rendering:
+        pytest.skip(f"{renderer.gpu.name} can't draw with dynamic rendering")
+    return renderer
+
+
 def _floats(*values):
     return struct.unpack("<4I", struct.pack("<4f", *values))
 
@@ -251,9 +259,9 @@ def red_clear():
     ]
 
 
-def test_an_indexed_quad_is_drawn_from_guest_memory(renderer, tmp_path):
+def test_an_indexed_quad_is_drawn_from_guest_memory(drawer, tmp_path):
     memory, read = quad_memory()
-    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=1, frame_step=1, read=read)
+    backend = gpuvk.VulkanBackend(drawer, frames_dir=tmp_path, max_frames=1, frame_step=1, read=read)
     executor = run(backend, *red_clear(), *quad_state(), *indexed_quad())
     assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
     assert backend.shader_counts == {"vertex programs translated": 1, "pixel programs translated": 1}
@@ -269,11 +277,11 @@ def test_an_indexed_quad_is_drawn_from_guest_memory(renderer, tmp_path):
     assert backend.counts["draws skipped: index buffer not mapped"] == 1
 
 
-def test_a_perspective_varying_read_with_pass_is_the_varying_over_w(renderer, tmp_path):
+def test_a_perspective_varying_read_with_pass_is_the_varying_over_w(drawer, tmp_path):
     # The hardware leaves the second half of the perspective division to the pixel program, which
     # multiplies what IPA.PASS gives by the reciprocal of the position's w. This program does not.
     memory, read = quad_memory(w=4.0)
-    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=1, frame_step=1, read=read)
+    backend = gpuvk.VulkanBackend(drawer, frames_dir=tmp_path, max_frames=1, frame_step=1, read=read)
     executor = run(backend, *red_clear(), *quad_state(), *indexed_quad())
     assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
     executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
@@ -282,12 +290,12 @@ def test_a_perspective_varying_read_with_pass_is_the_varying_over_w(renderer, tm
     assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
 
 
-def test_the_output_components_a_vertex_program_does_not_write_are_0_0_0_1(renderer, tmp_path):
+def test_the_output_components_a_vertex_program_does_not_write_are_0_0_0_1(drawer, tmp_path):
     # A full-screen pass often writes only x and y of the position and of a varying. The hardware gives
     # the rest (0, 0, 0, 1); with w left undefined the quad would not be drawn.
     xy_only = [ald(0, 0x80), ast(0x70, 0, "64"), ald(4, 0x90), ast(0x80, 4, "64"), exit_(), bra_self(5)]
     memory, read = quad_memory(vertex_program=xy_only)
-    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=1, frame_step=1, read=read)
+    backend = gpuvk.VulkanBackend(drawer, frames_dir=tmp_path, max_frames=1, frame_step=1, read=read)
     executor = run(backend, *red_clear(), *quad_state(), *indexed_quad())
     assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
     executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
@@ -298,7 +306,7 @@ def test_the_output_components_a_vertex_program_does_not_write_are_0_0_0_1(rende
 
 
 @pytest.mark.parametrize("supported", [True, False], ids=["supported", "unsupported"])
-def test_a_program_that_writes_clip_distances_needs_shader_clip_distance(renderer, monkeypatch, supported):
+def test_a_program_that_writes_clip_distances_needs_shader_clip_distance(renderer, request, monkeypatch, supported):
     memory, read = quad_memory()
     header = bytearray(vertex_header([0xF, 0xF], [0xF]))
     header[0x48] |= 1  # writes clip distance 0
@@ -306,7 +314,12 @@ def test_a_program_that_writes_clip_distances_needs_shader_clip_distance(rendere
     code = bytes(header) + program(*lines)
     memory[VERTEX_PROGRAM - MEMORY : VERTEX_PROGRAM - MEMORY + len(code)] = code
     assert gpuvk.translate_program(code, "vertex", 1).clips and not gpuvk.translate_program(code, "vertex", 0).clips
-    monkeypatch.setitem(renderer.gpu.features, "shaderClipDistance", supported)
+    if supported:  # the draw is carried out: it needs a device that draws and has the feature
+        request.getfixturevalue("drawer")
+        if not renderer.gpu.features.get("shaderClipDistance"):
+            pytest.skip(f"{renderer.gpu.name} has no shaderClipDistance")
+    else:  # the draw is skipped, so any device will do
+        monkeypatch.setitem(renderer.gpu.features, "shaderClipDistance", False)
     backend = gpuvk.VulkanBackend(renderer, read=read)
     run(backend, *red_clear(), *quad_state(), write(THREE_D, gpuvk.USER_CLIP_ENABLE, 1), *indexed_quad())
     if supported:
@@ -415,9 +428,9 @@ def black_clear():
     ]
 
 
-def test_a_block_linear_texture_is_sampled_through_its_header_and_sampler(renderer, tmp_path):
+def test_a_block_linear_texture_is_sampled_through_its_header_and_sampler(drawer, tmp_path):
     memory, read = texture_memory()
-    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=2, frame_step=1, read=read)
+    backend = gpuvk.VulkanBackend(drawer, frames_dir=tmp_path, max_frames=2, frame_step=1, read=read)
     executor = run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
     assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
     assert backend.shader_counts["pixel programs translated, sampling textures"] == 1
@@ -442,7 +455,7 @@ def test_a_block_linear_texture_is_sampled_through_its_header_and_sampler(render
 
 
 @pytest.mark.parametrize("dim", ["3D", "2D"])
-def test_a_3d_texture_one_slice_deep_is_sampled_in_3d_or_as_its_slice(renderer, tmp_path, dim):
+def test_a_3d_texture_one_slice_deep_is_sampled_in_3d_or_as_its_slice(drawer, tmp_path, dim):
     """A 3D texture header of depth one makes a 3D image, so a program sampling it in 3D draws; a
     program sampling it in 2D samples its one slice."""
     memory, read = texture_memory()
@@ -457,7 +470,7 @@ def test_a_3d_texture_one_slice_deep_is_sampled_in_3d_or_as_its_slice(renderer, 
     colour = bytes((10, 200, 30, 255))
     texels = s.swizzle(colour, desc)
     memory[TEXEL - MEMORY : TEXEL - MEMORY + len(texels)] = texels
-    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=2, frame_step=1, read=read)
+    backend = gpuvk.VulkanBackend(drawer, frames_dir=tmp_path, max_frames=2, frame_step=1, read=read)
     executor = run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
     assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
     executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
@@ -481,7 +494,7 @@ ARRAY_PROGRAMS = {
 
 
 @pytest.mark.parametrize(("name", "layer"), [("TEX", 2), ("TLD", 1), ("TXD", 2)])
-def test_a_2d_array_texture_is_sampled_at_the_layer_the_program_names(renderer, tmp_path, name, layer):
+def test_a_2d_array_texture_is_sampled_at_the_layer_the_program_names(drawer, tmp_path, name, layer):
     """A 2D array header of three layers, one colour each, makes a view of every layer, and the
     program's layer register picks the colour."""
     memory, read = texture_memory()
@@ -496,7 +509,7 @@ def test_a_2d_array_texture_is_sampled_at_the_layer_the_program_names(renderer, 
     colours = [bytes((10, 200, 30, 255)), bytes((200, 10, 30, 255)), bytes((30, 10, 200, 255))]
     texels = s.swizzle(b"".join(colours), desc)
     memory[TEXEL - MEMORY : TEXEL - MEMORY + len(texels)] = texels
-    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=2, frame_step=1, read=read)
+    backend = gpuvk.VulkanBackend(drawer, frames_dir=tmp_path, max_frames=2, frame_step=1, read=read)
     executor = run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
     assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
     executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
@@ -506,7 +519,7 @@ def test_a_2d_array_texture_is_sampled_at_the_layer_the_program_names(renderer, 
     assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
 
 
-def test_a_rendered_surface_is_sampled_and_noted_only_when_its_size_or_format_differs(renderer, tmp_path):
+def test_a_rendered_surface_is_sampled_and_noted_only_when_its_size_or_format_differs(drawer, tmp_path):
     """The texture header names a colour target that a clear has filled. A target format and the
     texture format of the same texels have different names, which is no difference."""
     source = ADDRESS + 0x100_0000
@@ -521,7 +534,7 @@ def test_a_rendered_surface_is_sampled_and_noted_only_when_its_size_or_format_di
     for width, noted in ((64, False), (32, True)):
         header = texture_header(source, width, 32, 0, swizzle)
         memory[TIC + 32 * 3 - MEMORY : TIC + 32 * 4 - MEMORY] = header
-        backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path / str(width), max_frames=1, read=read)
+        backend = gpuvk.VulkanBackend(drawer, frames_dir=tmp_path / str(width), max_frames=1, read=read)
         executor = run(backend, *green_clear, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
         assert backend.counts == {"clears": 2, "draws": 1}, backend.summary()
         assert backend.texture_counts == {"rendered surfaces sampled": 1}
