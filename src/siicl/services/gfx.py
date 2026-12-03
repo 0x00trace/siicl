@@ -409,6 +409,7 @@ class DisplaySession(Service):
     def __init__(self, process) -> None:
         super().__init__(process)
         self.events: dict[int, Event] = {}
+        self.presents = 0  # the frames presented
 
     # The client stores the u32 after the result and requires it to be below 0x400. siicl answers 1.
     @command(1, "command 1 (count)")
@@ -517,6 +518,36 @@ class DisplaySession(Service):
         layer = call.arg("Q")
         endpoint = call.payload[8:16].split(b"\0", 1)[0].decode("ascii", "replace")
         call.note(f"layer {layer:#x}, {endpoint!r}")
+        return 0
+
+    # The client's layer handle (a u64) and two u32s. The SDK's `SetLayerNextExtendedSwapInterval`
+    # sends it, so they are the swap interval of the layer's next frame; the window sends it just before
+    # it presents a frame, when the game has changed the interval. The client reads only the result.
+    @command(351, "command 351 (next swap interval)")
+    def NextSwapInterval(self, call: Call) -> int:
+        layer, first, second = call.args("QII")
+        call.note(f"layer {layer:#x}, {first}, {second}")
+        return 0
+
+    # Presents a frame; the SDK's `NativeWindow::Present` sends it. The request holds the layer handle
+    # (a u64), the frame slot (a u8 at 8), a u32 at 12, 64 bytes of present parameters at 16 (the size of
+    # the image as width - 1 and height - 1, two u16s at 4 in them) and the 16-byte sync handle of the
+    # rendering at 80. The reply holds a u64, which the client stores as the layer's free frame slots, and
+    # 16 bytes, which it keeps with the frame as the fence that releases the slot. siicl shows no frames:
+    # every slot stays free, and the slot is released when the rendering is done, so the fence is the
+    # rendering's own.
+    @command(229, "command 229 (present)")
+    def Present(self, call: Call) -> int:
+        layer, slot, value = call.args("QB3xI")
+        width, height = call.args("HH", 16 + 4)
+        sync = bytes(call.payload[80:96]).ljust(16, b"\0")
+        self.presents += 1
+        call.note(
+            f"layer {layer:#x}, slot {slot}, {value}, {width + 1}x{height + 1}, sync {sync.hex()}, "
+            f"frame {self.presents}"
+        )
+        call.push("Q", self.FRAME_SLOTS)
+        call.push("16s", sync)
         return 0
 
     # A u32 (1 in the sample); the client reads one handle, then the result, and polls the handle until

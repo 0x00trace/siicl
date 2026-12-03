@@ -376,6 +376,30 @@ def test_the_display_session_accepts_watches_of_display_properties():
         assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
 
 
+def test_the_display_session_takes_the_next_swap_interval():
+    from siicl.services import gfx
+
+    p = process()
+    session = services.Session(gfx.DisplaySession(p))
+    text, _ = send(p, session, tipc(351, struct.pack("<QII", 0x1234, 2, 0)))
+    assert text == "vi2 session command 351 (next swap interval)(layer 0x1234, 2, 0)"
+    assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
+
+
+def test_the_display_session_presents_a_frame_and_hands_back_its_fence():
+    from siicl.services import gfx
+
+    p = process()
+    session = services.Session(gfx.DisplaySession(p))
+    params = struct.pack("<IHH", 0, 639, 359).ljust(64, b"\0")
+    sync = struct.pack("<iIII", -2, 0, 5, 0)
+    text, _ = send(p, session, tipc(229, struct.pack("<QB3xI", 0x1234, 2, 1) + params + sync))
+    assert text == (f"vi2 session command 229 (present)(layer 0x1234, slot 2, 1, 640x360, sync {sync.hex()}, frame 1)")
+    reply = p.cpu.read(p.main_thread.tls, 36)
+    assert struct.unpack_from("<IQ", reply, 8) == (0, gfx.DisplaySession.FRAME_SLOTS)
+    assert reply[20:36] == sync
+
+
 def test_the_display_session_reserves_timestamp_recorders():
     from siicl.services import gfx
 

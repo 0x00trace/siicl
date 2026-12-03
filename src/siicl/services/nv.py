@@ -125,7 +125,9 @@ class NvService(Service):
                 f"GPU driver ioctl {describe_request(request)} on {dev.path} is not implemented "
                 f"(input {data.hex() or 'none'}{second})"
             )
-        error, out, out2 = handler(dev, call, request, bytearray(data))
+        # A read-only ioctl may come with no input: the handler still gets the argument's full size.
+        size = (request >> 16) & 0x3FFF
+        error, out, out2 = handler(dev, call, request, bytearray(data).ljust(size, b"\0"))
         call.write(call.out_buffer(0), bytes(out))
         if outputs == 2 and out2 is not None:
             call.write(call.out_buffer(1), bytes(out2))

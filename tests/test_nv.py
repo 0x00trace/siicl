@@ -122,8 +122,8 @@ def test_the_syncpoint_shim_lies_at_the_top_of_the_address_space(driver):
     fd = open_device(p, session, "/dev/nvhost-as-gpu")[1][0]
     start, end = 0x800_0000, 0xA0_0000_0000
     call_ioctl(p, session, fd, 0x40284109, struct.pack("<IiIIQQQ", 0x4, 1, 0, 0, start, end, 0))
-    _, error, arg, _ = call_ioctl(p, session, fd, 0x8010410B, bytes(0x10))
-    base, size, count = struct.unpack_from("<QII", arg)
+    _, error, _, _ = call_ioctl(p, session, fd, 0x8010410B, b"")  # a read ioctl may send no input
+    base, size, count = struct.unpack_from("<QII", p.cpu.read(0x4800_1000, 0x10))
     assert error == 0 and size == 0x1000 and count > 0 and base == end - size * count
 
 
