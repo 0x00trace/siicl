@@ -155,6 +155,7 @@ Supervisor:
 | 1202 | the same | Nothing | Handle: a session for the chat library (see below) |
 | 1203 | the chat library's finalization | Nothing | Result |
 | 1510 | the window system's image setup | An image preference of 16 u32s (0, a version, (width - 1) and (height - 1) as two u16s, a format code, a usage mask, flags, zeros) and a u32, probably the number of images | The size and the alignment the image's memory needs, two u64s after the result. The client raises the alignment to at least 0x1000 and rounds the size up to it. siicl answers for 4 bytes a pixel in the GPU's block-linear layout (the height rounded up to 128 rows) and a 4 KiB alignment, until it knows the formats. The window system checks each image of a window against this answer: it refuses the window when the image's memory pool is smaller than the size, or when the image's offset in the pool is not a multiple of the alignment. The sample puts its window images one page into their pools, so the alignment is a page at most. |
+| 435 | the window system's insert-texture, for each window image (the SDK's native image size calculation) | The same arguments as command 1510, with 1 in the version word | The size of the image's memory, one u64 after the result. The client makes the image from the game's memory with this size. siicl answers the size it answers to command 1510. |
 
 The session from 202: command 1 returns a u32, which must be below 0x400; command 21 sends it back, capped at 63. siicl answers 63.
 

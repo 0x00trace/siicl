@@ -238,6 +238,18 @@ def test_the_supervisor_answers_the_memory_a_window_image_needs():
     assert (result, size, alignment) == (0, 448 * 128 * 2, 0x1000)
 
 
+def test_the_supervisor_answers_the_size_of_a_window_image():
+    from siicl.services import gfx
+
+    p = process()
+    session = services.Session(gfx.GraphicsSupervisor(p))
+    preference = struct.pack("<16I", 0, 1, (300 - 1) | (200 - 1) << 16, 0, 5, 0x20, 1, 1, *[0] * 8)
+    text, _ = send(p, session, tipc(435, preference + struct.pack("<I", 1)))
+    assert text.startswith("gsv IGraphicsSupervisor command 435 (image size)(300x200, format 5")
+    result, size = struct.unpack_from("<IQ", p.cpu.read(p.main_thread.tls, 20), 8)
+    assert (result, size) == (0, 1216 * 256)
+
+
 def test_the_supervisor_hands_the_chat_library_a_session_with_an_event():
     from siicl.kernel import ReadableEvent
     from siicl.services import gfx
