@@ -93,3 +93,44 @@ def test_the_codec_client_sizes_buffers_and_starts_a_manager_with_an_event():
     assert isinstance(p.handles.get(msg.copy_handles[0]), ReadableEvent)
     text, msg = send(p, manager, cmif(0, struct.pack("<I", 3), statics=[ipc.Buffer(static, 0x120, 0)]))
     assert "instance 3: Opus, 48000 Hz, 1 channels" in text and response(msg)[0] == 0
+
+
+def test_auddmg_u_accepts_every_stream_format_and_reports_a_profile_without_latency():
+    p = process()
+    name, out = p.main_thread.stack_top - 0x1000, p.main_thread.stack_top - 0x800
+    _, msg = send(p, services.Session(audio.AudioDeviceManager(p)), cmif(0, struct.pack("<I4xQQ", 2, 0x51, 0)))
+    manager = opened(p, msg)
+    p.cpu.write(name, audio.AudioDevice.OUTPUT + b"\0")
+    statics = [ipc.Buffer(name, len(audio.AudioDevice.OUTPUT) + 1, 0)]
+    text, msg = send(p, manager, cmif(300, struct.pack("<IIII", 5, 2, 48000, 1), sends=statics))
+    assert response(msg)[0] == 0
+    assert text.endswith("functionality 1: format 5, 2 channels, 48000 Hz)")
+    p.cpu.write(out, b"\xff" * 0x228)
+    request = cmif(401, struct.pack("<I", 1), sends=statics, receives=[ipc.Buffer(out, 0x228)])
+    _, msg = send(p, manager, request)
+    assert response(msg)[0] == 0
+    profile = p.cpu.read(out, 0x228)
+    assert struct.unpack_from("<QI", profile, audio.AudioDeviceManagerSession.PROFILE_LATENCY) == (0, 1)
+    assert profile[: audio.AudioDeviceManagerSession.PROFILE_LATENCY] == bytes(0x218)
+
+
+def test_audsmx_u_opens_an_output_stream_whose_data_event_is_signaled():
+    p = process()
+    name = p.main_thread.stack_top - 0x1000
+    request = cmif(0, struct.pack("<I4xQ", 1, 0), pid=0, copy_handles=[0xFFFF8001])
+    text, msg = send(p, services.Session(audio.SystemMixer(p)), request)
+    assert text.startswith("audsmx:u OpenUserSession(1, 0x0")
+    session = opened(p, msg)
+    p.cpu.write(name, b"stream\0")
+    payload = struct.pack("<IIQQQ", audio.SystemMixerSession.ENDPOINT, 0, 0x51, 0, 0)
+    _, msg = send(p, session, cmif(1, payload, sends=[ipc.Buffer(name, 7)]))
+    assert word(msg) == 1
+    stream = opened(p, msg)
+    _, msg = send(p, stream, cmif(0, struct.pack("<IIIiiI", 5, 2, 48000, 0x600, 2, 0)))
+    assert response(msg)[0] == 0
+    _, msg = send(p, stream, cmif(4, struct.pack("<f4xQ", 0.5, 0)))
+    assert response(msg)[0] == 0
+    assert stream.obj.gain == 0.5
+    _, msg = send(p, stream, cmif(7, struct.pack("<Ii", 2, 0x600)))
+    event = p.handles.get(msg.copy_handles[0])
+    assert isinstance(event, ReadableEvent) and event.signaled

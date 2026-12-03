@@ -176,6 +176,36 @@ class AudioDeviceManagerSession(Service):
         call.push("I", len(names))
         return 0
 
+    @command(300)
+    def IsVirtualDeviceStreamFormatSupported(self, call: Call) -> int:
+        """Whether a virtual device (named in a send buffer) takes a stream format. The request holds the
+        stream format (sample format, channel count, sample rate) and the functionality; the answer is
+        the result alone, and siicl takes every format."""
+        sample_format, channels, rate, functionality = call.args("IIII")
+        name = call.in_buffer(0).split(b"\0")[0].decode(errors="replace")
+        call.note(f"{name}, functionality {functionality}: format {sample_format}, {channels} channels, {rate} Hz")
+        return 0
+
+    PROFILE_LATENCY = 0x218  # u64 nanoseconds of audio the device buffers at least
+    PROFILE_ENDPOINT = 0x220  # u32 the SDK passes to the system mixer when it creates a stream; never zero
+
+    @command(401)
+    def GetVirtualDeviceProfile(self, call: Call) -> int:
+        """The profile of a virtual device (named in a send buffer) for a functionality, written to a
+        receive buffer (0x228 bytes). The output stream reads two fields: the latency, which sets the least
+        frame count a stream may open with, and an endpoint word it hands to audsmx:u. siicl answers no
+        latency and endpoint 1, and leaves the rest zero."""
+        (functionality,) = call.args("I")
+        out = call.out_buffer(0)
+        profile = bytearray(out.size)
+        if out.size >= self.PROFILE_ENDPOINT + 4:
+            struct.pack_into("<Q", profile, self.PROFILE_LATENCY, 0)
+            struct.pack_into("<I", profile, self.PROFILE_ENDPOINT, SystemMixerSession.ENDPOINT)
+        call.write(out, bytes(profile))
+        name = call.in_buffer(0).split(b"\0")[0].decode(errors="replace")
+        call.note(f"{name}, functionality {functionality}")
+        return 0
+
 
 @service("auddmg:u")
 class AudioDeviceManager(Service):
@@ -191,4 +221,90 @@ class AudioDeviceManager(Service):
         value, applet_resource_user, extra = call.args("I4xQQ")
         call.note(f"{value}, applet resource user {applet_resource_user:#x}, {extra:#x}")
         call.push_object(AudioDeviceManagerSession(self.process))
+        return 0
+
+
+class SystemMixerStream(Service):
+    """A stream of the system mixer. siicl accepts the stream's format and its samples and plays nothing.
+
+    The SDK waits on the stream's data event for room to write more samples. siicl discards what the game
+    writes, so the stream always has room: the event is signaled when the SDK acquires it, and siicl
+    never clears it (only the game's own ClearEvent does)."""
+
+    name = "audsmx IExternalStreamSession"
+
+    def __init__(self, process) -> None:
+        super().__init__(process)
+        self.data_event = Event("audsmx stream data event")
+        self.gain = 1.0
+
+    @command(0)
+    def OpenStream(self, call: Call) -> int:
+        """Opens the stream with a stream format (sample format, channel count, sample rate), a frame count,
+        a second count (zero in the sample) and open flags. The answer is the result alone."""
+        sample_format, channels, rate, frames, count, flags = call.args("IIIiiI")
+        call.note(f"format {sample_format}, {channels} channels, {rate} Hz, {frames} frames, {count}, flags {flags:#x}")
+        return 0
+
+    @command(4)
+    def SetStreamGain(self, call: Call) -> int:
+        """Sets the stream's gain (a float), reached over a ramp time in nanoseconds."""
+        gain, ramp = call.args("f4xQ")
+        self.gain = gain
+        call.note(f"{gain}, over {ramp} ns")
+        return 0
+
+    @command(7)
+    def AcquireStreamDataEvent(self, call: Call) -> int:
+        """The event that tells the SDK about the stream's data, for a notification mode and a frame count
+        (the room the SDK waits for). The answer copies the event, signaled (see the class)."""
+        mode, frames = call.args("Ii")
+        call.note(f"mode {mode}, {frames} frames")
+        self.data_event.signal(self.process)
+        call.copy(self.data_event.readable)
+        return 0
+
+
+class SystemMixerSession(Service):
+    """The session audsmx:u opens for a client, in which the client creates its streams."""
+
+    name = "audsmx IUserSession"
+
+    ENDPOINT = 1  # the endpoint word auddmg:u's device profile reports
+
+    def __init__(self, process) -> None:
+        super().__init__(process)
+        self.streams = 0
+
+    @command(1)
+    def CreateStream(self, call: Call) -> int:
+        """Creates a stream. The request holds the endpoint word from the device profile, stream flags,
+        the applet resource user and two more u64s, sends the process ID, and names the stream in a send
+        buffer. The reply is a stream number, which the SDK keeps in its stream context, and the stream."""
+        endpoint, flags, applet_resource_user, a, b = call.args("IIQQQ")
+        self.streams += 1
+        name = call.in_buffer(0).split(b"\0")[0].decode(errors="replace")
+        call.note(
+            f"{name}: endpoint {endpoint}, flags {flags:#x}, applet resource user {applet_resource_user:#x}, "
+            f"{a:#x}, {b:#x}: stream {self.streams}"
+        )
+        call.push("I", self.streams)
+        call.push_object(SystemMixerStream(self.process))
+        return 0
+
+
+@service("audsmx:u")
+class SystemMixer(Service):
+    """The user system mixer, new on the Switch 2. The SDK's output streams play through it: it opens a
+    session, creates a stream in it and writes the samples to the stream."""
+
+    name = "audsmx:u"
+
+    @command(0)
+    def OpenUserSession(self, call: Call) -> int:
+        """Opens the client's session. The request holds a word (1 in the sample, probably a revision) and
+        a zero u64, sends the process ID and copies the client's process handle."""
+        value, extra = call.args("I4xQ")
+        call.note(f"{value}, {extra:#x}")
+        call.push_object(SystemMixerSession(self.process))
         return 0
