@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ash::vk;
 
+use crate::window::Window;
+
 /// What went wrong in a Vulkan call, or why no device fits.
 #[derive(Debug, Clone)]
 pub struct VulkanError(pub String);
@@ -213,6 +215,8 @@ pub struct Gpu {
     pub driver_version: u32,
     pub features: Features,
     swapchain: bool,
+    /// Whether presents can signal fences (VK_EXT_swapchain_maintenance1).
+    present_fences: bool,
     /// The instance extensions turned on.
     extensions: Vec<&'static CStr>,
     memory: vk::PhysicalDeviceMemoryProperties,
@@ -231,6 +235,7 @@ struct Opened {
     memory: vk::PhysicalDeviceMemoryProperties,
     features: Features,
     swapchain: bool,
+    present_fences: bool,
 }
 
 /// A physical device that has what siicl needs.
@@ -239,7 +244,11 @@ struct Candidate {
     props: vk::PhysicalDeviceProperties,
     family: u32,
     swapchain: bool,
+    present_fences: bool,
 }
+
+/// The window's surface, made only to ask which devices and queues can present to it.
+type Probe<'a> = (&'a ash::khr::surface::Instance, vk::SurfaceKHR);
 
 impl Candidate {
     /// Better is greater: a device that can present when a window is wanted, then a discrete GPU.
@@ -258,6 +267,22 @@ impl Gpu {
     /// Open the best device that has what siicl needs: the first that can present when
     /// `options.window` asks for that, and among those the first discrete GPU, or else the first.
     pub fn new(options: GpuOptions) -> Result<Arc<Gpu>> {
+        Self::create(options, None)
+    }
+
+    /// Open the best device as `new` does with `GpuOptions::window`, where "can present" is asked
+    /// of `window`'s surface: the device, and the queue family it uses, are ones that can show it.
+    pub fn for_window(options: GpuOptions, window: &Window) -> Result<Arc<Gpu>> {
+        Self::create(
+            GpuOptions {
+                window: true,
+                ..options
+            },
+            Some(window),
+        )
+    }
+
+    fn create(options: GpuOptions, window: Option<&Window>) -> Result<Arc<Gpu>> {
         // SAFETY: loading the system's Vulkan loader runs its initialisation, which is sound.
         let entry = unsafe { ash::Entry::load() }
             .map_err(|err| VulkanError(format!("{} not found: {err}", loader_name())))?;
@@ -293,6 +318,14 @@ impl Gpu {
                 if has(name) {
                     enabled.push(name);
                 }
+            }
+            // what the swapchain extension that gives presents fences needs of the instance
+            let (caps2, maintenance) = (
+                ash::khr::get_surface_capabilities2::NAME,
+                ash::ext::surface_maintenance1::NAME,
+            );
+            if has(ash::khr::surface::NAME) && has(caps2) && has(maintenance) {
+                enabled.extend([caps2, maintenance]);
             }
         }
         let extensions: Vec<*const c_char> = enabled.iter().map(|name| name.as_ptr()).collect();
@@ -332,10 +365,35 @@ impl Gpu {
             None
         };
         // A window needs the surface extension, besides one for its window system.
-        let window = options.window && enabled.contains(&ash::khr::surface::NAME);
+        let wanted = options.window && enabled.contains(&ash::khr::surface::NAME);
+        let maintenance = enabled.contains(&ash::ext::surface_maintenance1::NAME);
+        let surface_loader = wanted.then(|| ash::khr::surface::Instance::new(&entry, &instance));
+        let probe = match (&surface_loader, window) {
+            (Some(loader), Some(window)) => {
+                match crate::window::create_surface(&entry, &instance, &enabled, window) {
+                    Ok(surface) => Some((loader, surface)),
+                    Err(err) => {
+                        // SAFETY: nothing made from the instance is alive but the messenger.
+                        unsafe {
+                            if let Some((utils, m)) = messenger {
+                                utils.destroy_debug_utils_messenger(m, None);
+                            }
+                            instance.destroy_instance(None);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            _ => None,
+        };
+        let opened = Self::open(&instance, wanted, probe, maintenance);
+        if let Some((loader, surface)) = probe {
+            // SAFETY: nothing else uses the probe's surface.
+            unsafe { loader.destroy_surface(surface, None) };
+        }
         // The entry stays alive until the instance is destroyed: on success the Gpu holds both, and
         // on failure the instance goes below, before the entry.
-        match Self::open(&instance, window) {
+        match opened {
             Ok(o) => {
                 let name = o
                     .props
@@ -354,6 +412,7 @@ impl Gpu {
                     driver_version: o.props.driver_version,
                     features: o.features,
                     swapchain: o.swapchain,
+                    present_fences: o.present_fences,
                     extensions: enabled,
                     memory: o.memory,
                     queue: Mutex::new(Queue {
@@ -378,14 +437,18 @@ impl Gpu {
         }
     }
 
-    /// Whether `physical` has what siicl needs, and its queue family for graphics and compute.
+    /// Whether `physical` has what siicl needs, and its queue family for graphics and compute: one
+    /// that can present to the probe's surface where one can. `maintenance` says whether the
+    /// instance has what present fences need.
     ///
     /// # Safety
-    /// `physical` must be a device of `instance`.
+    /// `physical` must be a device of `instance`, and the probe's surface one of `instance`.
     unsafe fn candidate(
         instance: &ash::Instance,
         physical: vk::PhysicalDevice,
         window: bool,
+        probe: Option<Probe<'_>>,
+        maintenance: bool,
     ) -> Option<Candidate> {
         // SAFETY: plain queries of a live device; features2 is core in the Vulkan 1.3 checked
         // before it is called.
@@ -396,7 +459,10 @@ impl Gpu {
             }
             let families = instance.get_physical_device_queue_family_properties(physical);
             let both = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
-            let family = families.iter().position(|f| f.queue_flags.contains(both))? as u32;
+            let usable: Vec<u32> = (0..families.len() as u32)
+                .filter(|&i| families[i as usize].queue_flags.contains(both))
+                .collect();
+            let &first = usable.first()?;
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
             let mut all = vk::PhysicalDeviceFeatures2::default()
@@ -413,22 +479,48 @@ impl Gpu {
             if needed.contains(&vk::FALSE) {
                 return None;
             }
-            let swapchain = window
-                && instance
-                    .enumerate_device_extension_properties(physical)
-                    .unwrap_or_default()
+            let offered = instance
+                .enumerate_device_extension_properties(physical)
+                .unwrap_or_default();
+            let offers = |name: &CStr| {
+                offered
                     .iter()
-                    .any(|e| e.extension_name_as_c_str() == Ok(ash::khr::swapchain::NAME));
+                    .any(|e| e.extension_name_as_c_str() == Ok(name))
+            };
+            let mut swapchain = window && offers(ash::khr::swapchain::NAME);
+            let mut family = first;
+            if let (true, Some((loader, surface))) = (swapchain, probe) {
+                let presents = |&i: &u32| {
+                    loader.get_physical_device_surface_support(physical, i, surface) == Ok(true)
+                };
+                match usable.iter().find(|i| presents(i)) {
+                    Some(&i) => family = i,
+                    None => swapchain = false,
+                }
+            }
+            let present_fences =
+                swapchain && maintenance && offers(ash::ext::swapchain_maintenance1::NAME) && {
+                    let mut m1 = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
+                    let mut all = vk::PhysicalDeviceFeatures2::default().push_next(&mut m1);
+                    instance.get_physical_device_features2(physical, &mut all);
+                    m1.swapchain_maintenance1 == vk::TRUE
+                };
             Some(Candidate {
                 physical,
                 props,
                 family,
                 swapchain,
+                present_fences,
             })
         }
     }
 
-    fn open(instance: &ash::Instance, window: bool) -> Result<Opened> {
+    fn open(
+        instance: &ash::Instance,
+        window: bool,
+        probe: Option<Probe<'_>>,
+        maintenance: bool,
+    ) -> Result<Opened> {
         // SAFETY: plain queries of a live instance.
         let devices =
             unsafe { instance.enumerate_physical_devices() }.check("vkEnumeratePhysicalDevices")?;
@@ -437,8 +529,9 @@ impl Gpu {
         }
         let mut best: Option<Candidate> = None;
         for &dev in &devices {
-            // SAFETY: the device came from this instance.
-            let Some(c) = (unsafe { Self::candidate(instance, dev, window) }) else {
+            // SAFETY: the device and the probe's surface came from this instance.
+            let Some(c) = (unsafe { Self::candidate(instance, dev, window, probe, maintenance) })
+            else {
                 continue;
             };
             if best.as_ref().is_none_or(|b| c.rank() > b.rank()) {
@@ -450,6 +543,7 @@ impl Gpu {
             props,
             family,
             swapchain,
+            present_fences,
         }) = best
         else {
             return Err(VulkanError(format!("no Vulkan device has {NEEDS}")));
@@ -486,17 +580,24 @@ impl Gpu {
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&priority)];
-        let device_extensions: Vec<*const c_char> = if swapchain {
-            vec![ash::khr::swapchain::NAME.as_ptr()]
-        } else {
-            vec![]
-        };
-        let info = vk::DeviceCreateInfo::default()
+        let mut device_extensions: Vec<*const c_char> = Vec::new();
+        if swapchain {
+            device_extensions.push(ash::khr::swapchain::NAME.as_ptr());
+        }
+        if present_fences {
+            device_extensions.push(ash::ext::swapchain_maintenance1::NAME.as_ptr());
+        }
+        let mut m1 = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default()
+            .swapchain_maintenance1(true);
+        let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&device_extensions)
             .enabled_features(&enabled)
             .push_next(&mut v12)
             .push_next(&mut v13);
+        if present_fences {
+            info = info.push_next(&mut m1);
+        }
         // SAFETY: the create info and its chain outlive the call.
         let device =
             unsafe { instance.create_device(physical, &info, None) }.check("vkCreateDevice")?;
@@ -526,6 +627,7 @@ impl Gpu {
             memory,
             features,
             swapchain,
+            present_fences,
         })
     }
 
@@ -556,9 +658,14 @@ impl Gpu {
         self.swapchain
     }
 
-    /// Whether the instance was made with the extension `name`.
-    pub fn has_instance_extension(&self, name: &CStr) -> bool {
-        self.extensions.contains(&name)
+    /// Whether presents can signal fences (VK_EXT_swapchain_maintenance1 is on).
+    pub fn present_fences(&self) -> bool {
+        self.present_fences
+    }
+
+    /// The instance extensions turned on.
+    pub fn instance_extensions(&self) -> &[&'static CStr] {
+        &self.extensions
     }
 
     /// Run `f` with the device's queue, which no other thread uses meanwhile: Vulkan needs submits
@@ -671,6 +778,11 @@ impl Gpu {
                     return Err(err);
                 }
             };
+            // Fresh memory holds no defined bytes, and bytes() lends them out as u8s: zeros, as
+            // siicl.vk's host buffers start.
+            if !mapped.is_null() {
+                std::ptr::write_bytes(mapped, 0, size as usize);
+            }
             let address =
                 d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(handle));
             Ok(Buffer {
@@ -845,6 +957,11 @@ pub fn loader_name() -> &'static str {
 
 /// A device's description for logs, as `siicl.vk.Gpu.description` writes it.
 pub fn describe(name: &str, vendor: u32, api: u32, driver: u32) -> String {
+    describe_on(name, vendor, api, driver, cfg!(windows))
+}
+
+/// `describe` on Windows (`windows`) or elsewhere, where Intel packs its driver version otherwise.
+fn describe_on(name: &str, vendor: u32, api: u32, driver: u32, windows: bool) -> String {
     let api_text = format!(
         "Vulkan {}.{}.{}",
         api >> 22 & 0x7F,
@@ -854,6 +971,9 @@ pub fn describe(name: &str, vendor: u32, api: u32, driver: u32) -> String {
     let driver_text = if vendor == 0x10DE {
         // NVIDIA: 10 bits major, 8 minor, 8 secondary, 6 tertiary
         format!("{}.{:02}", driver >> 22, driver >> 14 & 0xFF)
+    } else if vendor == 0x8086 && windows {
+        // Intel on Windows: 18 bits major, 14 minor
+        format!("{}.{}", driver >> 14, driver & 0x3FFF)
     } else {
         format!(
             "{}.{}.{}",
@@ -904,6 +1024,16 @@ mod tests {
         assert_eq!(
             describe("GPU", 0x10005, api, (25 << 22) | (3 << 12) | 1),
             "GPU, Vulkan 1.4.303, driver 25.3.1"
+        );
+        // as tests/test_vk.py's test_the_driver_version_is_read_as_its_vendor_packs_it
+        let (api, intel) = ((1 << 22) | (3 << 12) | 280, (101 << 14) | 5333);
+        assert_eq!(
+            describe_on("GPU", 0x8086, api, intel, true),
+            "GPU, Vulkan 1.3.280, driver 101.5333"
+        );
+        assert_eq!(
+            describe_on("GPU", 0x8086, api, intel, false),
+            "GPU, Vulkan 1.3.280, driver 0.405.1237"
         );
     }
 
