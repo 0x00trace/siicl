@@ -59,6 +59,8 @@ class Operand:
                 inner = self.index.core() + (f"+{v:#x}" if v else "")
             return f"c[{self.bank:#x}][{inner}]"
         if k == "attr":
+            if self.index is not None and not _is_zero_reg(self.index):
+                return f"a[{self.index.core()}+{v:#x}]"
             return f"a[{v:#x}]"
         if k == "addr":
             return _addr_text(self)
@@ -438,12 +440,15 @@ _ATTR_SIZE = {0: "", 1: "64", 2: "96", 3: "128"}
 
 @_op(0x321)
 def _ald(b: Bits) -> Instruction:
-    return _ins("ALD", [_ATTR_SIZE[b.f(74, 2)]], [_dst(b), Operand("attr", b.f(40, 11))])
+    # Bits 24-31 are an index register and 32-39 a vertex register, RZ when unused.
+    attr = Operand("attr", b.f(40, 11), index=b.reg(24) if b.f(24, 8) != 255 else None)
+    return _ins("ALD", [_ATTR_SIZE[b.f(74, 2)]], [_dst(b), attr, _hidden_if(b.reg(32), b.f(32, 8) == 255)])
 
 
 @_op(0x322)
 def _ast(b: Bits) -> Instruction:
-    ops = [Operand("attr", b.f(40, 11)), b.reg(32), _hidden_if(b.reg(64), b.f(64, 8) == 255)]
+    attr = Operand("attr", b.f(40, 11), index=b.reg(24) if b.f(24, 8) != 255 else None)
+    ops = [attr, b.reg(32), _hidden_if(b.reg(64), b.f(64, 8) == 255)]
     return _ins("AST", [_ATTR_SIZE[b.f(74, 2)]], ops)
 
 

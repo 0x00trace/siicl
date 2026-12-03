@@ -133,11 +133,14 @@ OPS = {
 # Enumerants, by operand kind.
 CAPABILITY = {"Shader": 1, "Int64": 11, "ImageQuery": 50, "Image1D": 44, "ImageBuffer": 47}
 CAPABILITY |= {"GroupNonUniform": 61, "GroupNonUniformBallot": 64, "SignedZeroInfNanPreserve": 4466}
-STORAGE = {"UniformConstant": 0, "Input": 1, "Workgroup": 4, "Function": 7, "Image": 11, "StorageBuffer": 12}
+STORAGE = {"UniformConstant": 0, "Input": 1, "Output": 3, "Workgroup": 4, "Function": 7, "Private": 6}
+STORAGE |= {"Image": 11, "StorageBuffer": 12}
 DECORATION = {"Block": 2, "ArrayStride": 6, "BuiltIn": 11, "NonWritable": 24, "Binding": 33, "DescriptorSet": 34}
-DECORATION |= {"Offset": 35, "NoContraction": 42}
+DECORATION |= {"Offset": 35, "NoContraction": 42, "Location": 30, "Flat": 14, "NoPerspective": 13}
 BUILTIN = {"NumWorkgroups": 24, "WorkgroupId": 26, "LocalInvocationId": 27, "SubgroupLocalInvocationId": 41}
-EXECUTION_MODE = {"LocalSize": 17, "SignedZeroInfNanPreserve": 4461}
+BUILTIN |= {"Position": 0, "PointSize": 1, "FragCoord": 15, "VertexIndex": 42, "InstanceIndex": 43}
+EXECUTION_MODE = {"LocalSize": 17, "SignedZeroInfNanPreserve": 4461, "OriginUpperLeft": 7}
+EXECUTION_MODEL = {"Vertex": 0, "Fragment": 4, "GLCompute": 5}
 DIM = {"1D": 0, "2D": 1, "3D": 2, "Buffer": 5}
 IMAGE_FORMAT = {"Rgba32ui": 30, "R32ui": 33}
 SCOPE = {"Device": 1, "Workgroup": 2, "Subgroup": 3}
@@ -145,7 +148,6 @@ SEMANTICS = {"Relaxed": 0, "AcquireRelease": 0x8, "WorkgroupMemory": 0x100, "Ima
 GLSL = {"RoundEven": 2, "Trunc": 3, "Floor": 8, "Ceil": 9, "Sin": 13, "Cos": 14, "Exp2": 29, "Log2": 30}
 GLSL |= {"Sqrt": 31, "InverseSqrt": 32, "UMin": 38, "SMin": 39, "UMax": 41, "SMax": 42, "SAbs": 5, "Fma": 50}
 GLSL |= {"FindSMsb": 74, "FindUMsb": 75}
-EXECUTION_MODEL_GLCOMPUTE = 5
 ADDRESSING_LOGICAL = 0
 MEMORY_MODEL_GLSL450 = 1
 
@@ -351,10 +353,9 @@ class Module:
         w = self.words()
         return struct.pack(f"<{len(w)}I", *w)
 
-    def entry_point(self, function: int, name: str, interface: list[int]) -> None:
-        self.entry += _encode(
-            OPS["OpEntryPoint"], [EXECUTION_MODEL_GLCOMPUTE, function, *string_words(name), *interface]
-        )
+    def entry_point(self, function: int, name: str, interface: list[int], model: str = "GLCompute") -> None:
+        """Declare `function` as the entry point `name` of the execution model `model`."""
+        self.entry += _encode(OPS["OpEntryPoint"], [EXECUTION_MODEL[model], function, *string_words(name), *interface])
 
     def execution_mode(self, function: int, mode: str, *literals: int) -> None:
         self.modes += _encode(OPS["OpExecutionMode"], [function, EXECUTION_MODE[mode], *literals])
