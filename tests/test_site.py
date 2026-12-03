@@ -3,11 +3,15 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 
 import pytest
 
 from siicl import cli, paths, roadmap, site
+
+# The site is built from the git history, so its tests build repositories with git.
+pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 
 REPO = "https://example.com/owner/siicl"
 DATA = re.compile(r'<script type="application/json" id="siicl-data">(.*?)</script>', re.DOTALL)
