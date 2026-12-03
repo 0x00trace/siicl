@@ -1,4 +1,4 @@
-"""Tests for the audio services (aud:u and the hardware audio codec), with requests the tests build."""
+"""Tests for the audio services (aud:u, auddmg:u and the hardware audio codec), with requests the tests build."""
 
 import struct
 
@@ -50,6 +50,22 @@ def test_aud_u_reaches_a_stereo_device_with_events_that_never_fire():
         assert isinstance(event, ReadableEvent) and not event.signaled
         events.append(event)
     assert len(set(map(id, events))) == 3
+
+
+def test_auddmg_u_lists_one_virtual_output_device():
+    p = process()
+    out = p.main_thread.stack_top - 0x1000  # a buffer on the stack, below what the test uses
+    request = cmif(0, struct.pack("<I4xQQ", 2, 0x51, 0))
+    text, msg = send(p, services.Session(audio.AudioDeviceManager(p)), request)
+    assert text == "auddmg:u OpenAudioDeviceManager(2, applet resource user 0x51, 0x0) -> auddmg IAudioDeviceManager"
+    manager = opened(p, msg)
+    p.cpu.write(out, b"\xff" * 0x200)
+    text, msg = send(p, manager, cmif(0, struct.pack("<B3xI", 0, 1), receive_list=[ipc.Buffer(out, 0x200)]))
+    assert word(msg) == 1
+    assert text.endswith("ListVirtualDeviceNames(functionality 1, flag 0: AudioBuiltInSpeakerOutput)")
+    assert p.cpu.read(out, 0x200) == audio.AudioDevice.OUTPUT.ljust(0x100, b"\0") + b"\xff" * 0x100
+    _, msg = send(p, manager, cmif(0, struct.pack("<B3xI", 0, 2), receive_list=[ipc.Buffer(out, 0x100)]))
+    assert word(msg) == 0  # no input devices
 
 
 def test_decoder_parameters_are_described():

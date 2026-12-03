@@ -153,3 +153,42 @@ class HardwareAudioCodec(Service):
         """New on the Switch 2: the hardware audio codec library's shim opens its client session here."""
         call.push_object(HardwareAudioCodecClient(self.process))
         return 0
+
+
+class AudioDeviceManagerSession(Service):
+    """The session auddmg:u opens for a client."""
+
+    name = "auddmg IAudioDeviceManager"
+
+    NAME_SIZE = 0x100  # bytes per device name, a zero-terminated string
+    DEVICES = (AudioDevice.OUTPUT,)  # one virtual output device, the speakers aud:u's device reports
+
+    @command(0)
+    def ListVirtualDeviceNames(self, call: Call) -> int:
+        """Lists the virtual devices that have a functionality (1 is output). The request holds a flag
+        byte and the functionality; the names fill a receive buffer, 0x100 bytes each, and the reply is
+        their count."""
+        flag, functionality = call.args("B3xI")
+        out = call.out_buffer(0)
+        names = self.DEVICES[: out.size // self.NAME_SIZE] if functionality == 1 else ()
+        call.write(out, b"".join(name.ljust(self.NAME_SIZE, b"\0") for name in names))
+        call.note(f"functionality {functionality}, flag {flag}: {', '.join(n.decode() for n in names)}")
+        call.push("I", len(names))
+        return 0
+
+
+@service("auddmg:u")
+class AudioDeviceManager(Service):
+    """The user audio device manager, new on the Switch 2. The SDK's audio device manager library opens
+    it to learn the audio output devices."""
+
+    name = "auddmg:u"
+
+    @command(0)
+    def OpenAudioDeviceManager(self, call: Call) -> int:
+        """Opens the device manager session. The request holds a word (2 in the sample, probably a
+        revision), the applet resource user and a zero u64, and sends the process ID."""
+        value, applet_resource_user, extra = call.args("I4xQQ")
+        call.note(f"{value}, applet resource user {applet_resource_user:#x}, {extra:#x}")
+        call.push_object(AudioDeviceManagerSession(self.process))
+        return 0
