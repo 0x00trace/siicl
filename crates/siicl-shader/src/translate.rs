@@ -65,7 +65,9 @@ use std::fmt::Write as _;
 
 use crate::nvshader::{ComputeInfo, GraphicsHeader};
 use crate::sass::{self, Instruction, Kind, Operand};
-use crate::spirv::{self, Module, Op, capability, decoration, dim, glsl, storage};
+use crate::spirv::{
+    self, Module, Op, builtin, capability, decoration, dim, glsl, image_format, storage,
+};
 use crate::{Error, Result};
 
 #[allow(dead_code)] // until `emit` dispatches to the rules (M3)
@@ -1360,5 +1362,307 @@ impl Translator<'_> {
             out[0] = self.v(Op::BitwiseAnd, self.u32, &[out[0], mask]);
         }
         Ok(out)
+    }
+}
+
+// -- resources (translate.py lines 388-481)
+
+#[allow(dead_code)] // until `run` uses it (M3)
+impl Translator<'_> {
+    /// A storage buffer of 32-bit words at a binding of set 0.
+    fn ssbo(&mut self, binding: Binding) -> u32 {
+        let words = self.m.runtime_array(self.u32, 4);
+        let block = self.m.struct_(&[words], "words");
+        if !self.blocks.contains(&block) {
+            self.m.decorate(block, decoration::Block, &[]);
+            self.m.member_decorate(block, 0, decoration::Offset, &[0]);
+            self.blocks.push(block);
+        }
+        let ptr = self.m.pointer(storage::StorageBuffer, block);
+        let var = self.m.variable(ptr, storage::StorageBuffer, None, false);
+        self.m.decorate(var, decoration::DescriptorSet, &[0]);
+        self.m.decorate(var, decoration::Binding, &[binding.binding]);
+        self.interface.push(var);
+        self.bindings.push(binding);
+        var
+    }
+
+    /// The descriptors (status, constant banks, surfaces, textures), the attribute variables of
+    /// a graphics stage and the shared memory.
+    fn setup_resources(&mut self) -> Result<()> {
+        self.status = self.ssbo(Binding::new(0, "status"));
+        self.m.name(self.status, "status");
+        let mut banks = [false; 256];
+        for ins in self.ins {
+            // An index register is never a constant operand, so the operands are enough.
+            for op in ins.operands().iter().filter(|op| op.kind == Kind::Cbuf) {
+                banks[usize::from(op.bank)] = true;
+            }
+        }
+        for bank in (0..256).filter(|&b| banks[b]) {
+            let binding = Binding {
+                bank: bank as i64,
+                ..Binding::new(self.bindings.len() as u32, "cbuf")
+            };
+            let var = self.ssbo(binding);
+            self.cbuf_vars[bank] = var;
+            self.m.name(var, &format!("cbuf{bank}"));
+        }
+        let mut used = surfaces(self.ins)?;
+        used.sort_by_key(|&(handle, _)| handle);
+        for (handle, (dim, channels)) in used {
+            let (image_dim, arrayed) =
+                lookup(&SU_IMAGE, dim).ok_or_else(|| Error::new("KeyError", format!("'{dim}'")))?;
+            if image_dim == dim::Dim1D {
+                self.m.capability(capability::Image1D);
+            }
+            let fmt = if channels == 1 {
+                image_format::R32ui
+            } else {
+                image_format::Rgba32ui
+            };
+            let ty = self.m.image(self.u32, image_dim, arrayed, fmt, false, false);
+            let ptr = self.m.pointer(storage::UniformConstant, ty);
+            let var = self.m.variable(ptr, storage::UniformConstant, None, false);
+            let b = Binding {
+                handle,
+                dim,
+                channels,
+                ..Binding::new(self.bindings.len() as u32, "surface")
+            };
+            self.m.decorate(var, decoration::DescriptorSet, &[0]);
+            self.m.decorate(var, decoration::Binding, &[b.binding]);
+            let name = format!("surface_{}_{}", py_x(handle.0), py_x(handle.1));
+            self.m.name(var, &name);
+            self.interface.push(var);
+            self.bindings.push(b);
+            self.images.push((handle, (var, ty, dim)));
+        }
+        self.textures.clear();
+        for key in textures(self.ins)? {
+            let (bank, offset, offset2, dim, shadow) = key;
+            let (image_dim, arrayed) =
+                lookup(&TEX_IMAGE, dim).ok_or_else(|| Error::new("KeyError", format!("'{dim}'")))?;
+            if image_dim == dim::Dim1D {
+                self.m.capability(capability::Sampled1D);
+            }
+            let image = self
+                .m
+                .image(self.f32, image_dim, arrayed, image_format::Unknown, shadow, true);
+            let ty = self.m.sampled_image(image);
+            let ptr = self.m.pointer(storage::UniformConstant, ty);
+            let var = self.m.variable(ptr, storage::UniformConstant, None, false);
+            let b = Binding {
+                bank,
+                dim,
+                offset,
+                offset2,
+                arrayed,
+                shadow,
+                ..Binding::new(self.bindings.len() as u32, "texture")
+            };
+            self.m.decorate(var, decoration::DescriptorSet, &[0]);
+            self.m.decorate(var, decoration::Binding, &[b.binding]);
+            let second = if offset2 >= 0 {
+                format!("_{}", py_x(offset2))
+            } else {
+                String::new()
+            };
+            let shadow_name = if shadow { "_shadow" } else { "" };
+            let name = format!("texture_{bank}_{}{second}_{dim}{shadow_name}", py_x(offset));
+            self.m.name(var, &name);
+            self.interface.push(var);
+            self.bindings.push(b);
+            match self.textures.iter_mut().find(|(k, _)| *k == key) {
+                Some(entry) => entry.1 = (var, ty, image),
+                None => self.textures.push((key, (var, ty, image))),
+            }
+        }
+        self.shared_words = self.info.map_or(0, |i| i.shared_size / 4);
+        if let (Some(h), "vertex") = (self.header, self.stage) {
+            if h.output_position() != 0 {
+                self.attr_var(storage::Output, Attr::Named("position"))?;
+            }
+            for (i, &mask) in h.outputs.iter().enumerate() {
+                if mask != 0 {
+                    self.attr_var(storage::Output, Attr::Generic(i as u32))?;
+                }
+            }
+            if self.clips != 0 {
+                self.clip_var();
+            }
+        } else if let (Some(h), "fragment") = (self.header, self.stage) {
+            for (i, &mask) in h.inputs.iter().enumerate() {
+                if mask != 0 {
+                    self.attr_var(storage::Input, Attr::Generic(i as u32))?;
+                }
+            }
+            for (t, &mask) in h.targets().iter().enumerate() {
+                if mask != 0 {
+                    self.attr_var(storage::Output, Attr::Generic(t as u32))?;
+                }
+            }
+            if h.depth {
+                self.attr_var(storage::Output, Attr::Named("frag_depth"))?;
+            }
+        }
+        if self.shared_words != 0 {
+            let arr = self.m.array(self.u32, self.shared_words);
+            let ptr = self.m.pointer(storage::Workgroup, arr);
+            self.shared = self.m.variable(ptr, storage::Workgroup, None, false);
+            self.m.name(self.shared, "shared");
+            self.interface.push(self.shared);
+        }
+        Ok(())
+    }
+}
+
+/// Python's `f"{v:x}"`: a sign, then the magnitude in hex.
+fn py_x(v: i64) -> String {
+    if v < 0 {
+        format!("-{:x}", v.unsigned_abs())
+    } else {
+        format!("{v:x}")
+    }
+}
+
+// -- interface variables (translate.py lines 482-592)
+
+#[allow(dead_code)] // until the rules use them
+impl Translator<'_> {
+    /// The value of a built-in's name, or Python's `KeyError`.
+    fn builtin_value(name: &str) -> Result<u32> {
+        lookup(builtin::ALL, name).ok_or_else(|| Error::new("KeyError", format!("'{name}'")))
+    }
+
+    /// The Input variable of a compute built-in (a uvec3, such as `LocalInvocationId`).
+    fn builtin(&mut self, name: &'static str) -> Result<u32> {
+        if self.stage != "compute" {
+            return Err(Error::unsupported(format!(
+                "{name} in a {} program",
+                self.stage
+            )));
+        }
+        if let Some(&(_, var)) = self.builtins.iter().find(|(n, _)| *n == name) {
+            return Ok(var);
+        }
+        let ptr = self.m.pointer(storage::Input, self.uvec3);
+        let var = self.m.variable(ptr, storage::Input, None, false);
+        let value = Self::builtin_value(name)?;
+        self.m.decorate(var, decoration::BuiltIn, &[value]);
+        self.interface.push(var);
+        self.builtins.push((name, var));
+        Ok(var)
+    }
+
+    /// The variable of an attrs key, if it was created.
+    fn attr_get(&self, storage: u32, attr: Attr) -> Option<u32> {
+        self.attrs
+            .iter()
+            .find(|&&(s, a, _)| s == storage && a == attr)
+            .map(|&(_, _, var)| var)
+    }
+
+    /// The Input or Output variable of an attribute: a generic index, or a built-in's name.
+    fn attr_var(&mut self, storage: u32, attr: Attr) -> Result<u32> {
+        if let Some(var) = self.attr_get(storage, attr) {
+            return Ok(var);
+        }
+        let ty = match attr {
+            Attr::Named("vertex_id" | "instance_id") => self.i32,
+            Attr::Named("point_size" | "frag_depth") => self.f32,
+            _ => self.vec4f,
+        };
+        let ptr = self.m.pointer(storage, ty);
+        let var = self.m.variable(ptr, storage, None, false);
+        match attr {
+            Attr::Generic(n) => {
+                self.m.decorate(var, decoration::Location, &[n]);
+                let dir = if storage == storage::Input { "in" } else { "out" };
+                self.m.name(var, &format!("{dir}{n}"));
+                if storage == storage::Input && self.stage == "fragment" {
+                    if let Some(dec) = self.interpolation(n)? {
+                        self.m.decorate(var, dec, &[]);
+                    }
+                }
+            }
+            Attr::Named(name) => {
+                let builtin = match name {
+                    "position" => "Position",
+                    "point_size" => "PointSize",
+                    "vertex_id" => "VertexIndex",
+                    "instance_id" => "InstanceIndex",
+                    "frag_coord" => "FragCoord",
+                    "frag_depth" => "FragDepth",
+                    _ => return Err(Error::new("KeyError", format!("'{name}'"))),
+                };
+                let value = Self::builtin_value(builtin)?;
+                self.m.decorate(var, decoration::BuiltIn, &[value]);
+            }
+        }
+        self.interface.push(var);
+        self.attrs.push((storage, attr, var));
+        Ok(var)
+    }
+
+    /// The ClipDistance output array, sized to the highest distance enabled.
+    fn clip_var(&mut self) -> u32 {
+        let attr = Attr::Named("clip_distance");
+        if let Some(var) = self.attr_get(storage::Output, attr) {
+            return var;
+        }
+        let n = u32::from(u8::BITS as u8 - self.clips.leading_zeros() as u8);
+        self.m.capability(capability::ClipDistance);
+        let arr = self.m.array(self.f32, n);
+        let ptr = self.m.pointer(storage::Output, arr);
+        let var = self.m.variable(ptr, storage::Output, None, false);
+        self.m
+            .decorate(var, decoration::BuiltIn, &[builtin::ClipDistance]);
+        self.interface.push(var);
+        self.attrs.push((storage::Output, attr, var));
+        var
+    }
+
+    /// A scalar Input built-in of a graphics program (FrontFacing, SubgroupLocalInvocationId).
+    fn input_builtin(&mut self, name: &'static str, ty: u32) -> Result<u32> {
+        let attr = Attr::Named(name);
+        if let Some(var) = self.attr_get(storage::Input, attr) {
+            return Ok(var);
+        }
+        let ptr = self.m.pointer(storage::Input, ty);
+        let var = self.m.variable(ptr, storage::Input, None, false);
+        let value = Self::builtin_value(name)?;
+        self.m.decorate(var, decoration::BuiltIn, &[value]);
+        if self.stage == "fragment" && ty != self.m.bool() {
+            self.m.decorate(var, decoration::Flat, &[]);
+        }
+        self.interface.push(var);
+        self.attrs.push((storage::Input, attr, var));
+        Ok(var)
+    }
+
+    /// The decoration of pixel input i from the header's interpolation kinds of its components
+    /// (None for perspective, which needs none).
+    fn interpolation(&self, i: u32) -> Result<Option<u32>> {
+        let table = self.header.map_or(&[][..], GraphicsHeader::interpolation);
+        let Some(components) = table.get(i as usize) else {
+            return Err(Error::new("IndexError", "tuple index out of range"));
+        };
+        let mut kinds: Vec<&str> = components.iter().copied().filter(|k| !k.is_empty()).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        if kinds.len() != 1 {
+            let list: Vec<String> = kinds.iter().map(|k| format!("'{k}'")).collect();
+            return Err(Error::unsupported(format!(
+                "pixel input {i} has the interpolation kinds [{}]",
+                list.join(", ")
+            )));
+        }
+        match kinds[0] {
+            "constant" => Ok(Some(decoration::Flat)),
+            "linear" => Ok(Some(decoration::NoPerspective)),
+            "perspective" => Ok(None),
+            kind => Err(Error::new("KeyError", format!("'{kind}'"))),
+        }
     }
 }
