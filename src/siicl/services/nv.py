@@ -191,9 +191,11 @@ CHARACTERISTICS = dict(
     spa_version=0x808,
     warp_count=0x30,
     va_bit_count=0x28,
-    # Bit 8 (SUPPORT_TSG) enables timeslice groups; bits 40..43 enable the 2D, 3D, Compute and I2M
-    # engine classes in NvRmGpu's class list.
-    flags=0x55 | (1 << 8) | (0xF << 40),
+    # Bit 8 (SUPPORT_TSG) enables timeslice groups; bit 26 (SUPPORT_SYNCPOINT_ADDRESS) makes NvRmGpu
+    # ask the address space for the syncpoint shim ('A' 11), without which it can't find a syncpoint's
+    # GPU address and aborts; bits 40..43 enable the 2D, 3D, Compute and I2M engine classes in NvRmGpu's
+    # class list.
+    flags=0x55 | (1 << 8) | (1 << 26) | (0xF << 40),
     twod_class=0x902D,
     threed_class=0xC797,  # AMPERE_B
     compute_class=0xC7C0,  # AMPERE_COMPUTE_B
@@ -281,6 +283,15 @@ class NvHostCtrlGpu(Device):
         struct.pack_into("<I", data, 0, len(out2))
         return NV_OK, data, out2[:buf_size]
 
+    # As in Linux nvgpu (GetGpuTime): the GPU's timestamp in nanoseconds, then a reserved u64. siicl
+    # gives the guest time, the clock that the semaphore releases stamp too.
+    @ioctl("G", 28)
+    def GetGpuTime(self, call: Call, request: int, data: bytearray):
+        stamp = self.process.ticks * 625 // 12
+        struct.pack_into("<QQ", data, 0, stamp, 0)
+        call.note(f"{stamp} ns")
+        return NV_OK, data, None
+
     # The argument is the mask buffer's size and address, then the mask (as on the Switch 1); Ioctl3
     # also returns the mask in its second output. One GPC with six TPCs.
     @ioctl("G", 6)
@@ -299,6 +310,7 @@ class NvHostAsGpu(Device):
     path = "/dev/nvhost-as-gpu"
     SMALL_PAGE, BIG_PAGE, SPLIT = 0x1000, 0x20000, 0x4_0000_0000
     ALLOC_UNIFIED_VA = 1 << 2
+    SYNC_SIZE, NUM_SYNCPOINTS = 0x1000, 192  # one page per syncpoint, as many as the Switch 1's host1x
 
     def __init__(self, process) -> None:
         super().__init__(process)
@@ -343,6 +355,18 @@ class NvHostAsGpu(Device):
             struct.pack_into("<QI4xQ", data, 0x10 + 0x18 * i, offset, page, pages)
         call.note(", ".join(f"{o:#x}+{p * n:#x} in {p:#x} pages" for o, p, n in regions))
         return NV_OK, data, bytes(data[0x10:0x40])  # Ioctl3 also returns the regions in its second output
+
+    # As in Linux nvgpu (GET_SYNC_RO_MAP, number 11 here): the GPU address of the read-only syncpoint
+    # shim, the size of each syncpoint's part and the number of syncpoints. siicl puts the shim at the
+    # top of the range, where nothing else is mapped yet.
+    @ioctl("A", 11)
+    def GetSyncRoMap(self, call: Call, request: int, data: bytearray):
+        size = self.SYNC_SIZE * self.NUM_SYNCPOINTS
+        base = self.end - size
+        self.mappings[base] = (size, "syncpoint shim")
+        struct.pack_into("<QII", data, 0, base, self.SYNC_SIZE, self.NUM_SYNCPOINTS)
+        call.note(f"shim {base:#x}, {self.NUM_SYNCPOINTS} syncpoints of {self.SYNC_SIZE:#x}")
+        return NV_OK, data, None
 
     # As in Linux nvgpu (BIND_CHANNEL): the fd of a channel that is to use this address space.
     @ioctl("A", 1)

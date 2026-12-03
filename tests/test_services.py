@@ -370,7 +370,7 @@ def test_the_display_session_accepts_watches_of_display_properties():
 
     p = process()
     session = services.Session(gfx.DisplaySession(p))
-    for command in (269, 265):
+    for command in (269, 265, 267):
         text, _ = send(p, session, tipc(command, b"default\0" + struct.pack("<I", 4)))
         assert text == f"vi2 session command {command} (watch display)('default', id 4)"
         assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)

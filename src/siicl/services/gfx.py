@@ -456,7 +456,7 @@ class DisplaySession(Service):
 
     # A display name and a u32, an id the client allocates from a bitmap and frees again when the result
     # is an error; the client has fetched the event of command 31 with the same id just before. The SDK
-    # sends 269 and then 265 when the game first asks for the display's largest buffer resolution, and
+    # sends 269, 265 and then 267 when the game first asks for the display's largest buffer resolution, and
     # reads only the result, so they look like subscriptions to display properties.
     def _watch(self, call: Call) -> int:
         name = call.payload[:8].split(b"\0", 1)[0].decode("ascii", "replace")
@@ -465,6 +465,10 @@ class DisplaySession(Service):
 
     @command(265, "command 265 (watch display)")
     def WatchDisplay265(self, call: Call) -> int:
+        return self._watch(call)
+
+    @command(267, "command 267 (watch display)")
+    def WatchDisplay267(self, call: Call) -> int:
         return self._watch(call)
 
     @command(269, "command 269 (watch display)")

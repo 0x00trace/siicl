@@ -68,8 +68,18 @@ def test_characteristics_describe_the_switch_2_gpu(driver):
     assert levels[0] >= 0x13 and levels[4] >= 6  # SM mapping enabled, at least NVN's minimum
     flags = struct.unpack_from("<Q", out2, 0x50)[0]
     assert flags & (1 << 8)  # SUPPORT_TSG enables timeslice groups
+    assert flags & (1 << 26)  # SUPPORT_SYNCPOINT_ADDRESS makes NvRmGpu ask for the syncpoint shim
     assert (flags >> 40) & 0xF == 0xF  # 2D, 3D, Compute and I2M engine classes enabled
     assert struct.unpack_from("<IIII", out2, 0x58)[1:] == (0xC797, 0xC7C0, 0xC76F)
+
+
+def test_gpu_time_is_the_guest_time_in_nanoseconds(driver):
+    p, session = driver
+    fd = open_device(p, session, "/dev/nvhost-ctrl-gpu")[1][0]
+    p.ticks = 19_200_000  # one second
+    text, error, arg, _ = call_ioctl(p, session, fd, 0xC010471C, bytes(range(16)))
+    assert (error, struct.unpack_from("<QQ", arg)) == (0, (1_000_000_000, 0))
+    assert text.endswith("1000000000 ns)")
 
 
 def test_unknown_ioctls_end_the_run_with_their_request(driver):
@@ -105,6 +115,16 @@ def test_split_va_address_space_reports_disjoint_regions(driver):
     assert error == 0 and arg[0x10:0x40] == out2[:0x30]
     assert small == (start, 0x1000, (split - start) // 0x1000)
     assert big == (split, big_page, (end - split) // big_page)
+
+
+def test_the_syncpoint_shim_lies_at_the_top_of_the_address_space(driver):
+    p, session = driver
+    fd = open_device(p, session, "/dev/nvhost-as-gpu")[1][0]
+    start, end = 0x800_0000, 0xA0_0000_0000
+    call_ioctl(p, session, fd, 0x40284109, struct.pack("<IiIIQQQ", 0x4, 1, 0, 0, start, end, 0))
+    _, error, arg, _ = call_ioctl(p, session, fd, 0x8010410B, bytes(0x10))
+    base, size, count = struct.unpack_from("<QII", arg)
+    assert error == 0 and size == 0x1000 and count > 0 and base == end - size * count
 
 
 def test_the_supervisor_reports_partitions_that_hold_the_cpu_mirror():

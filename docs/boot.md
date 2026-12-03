@@ -195,7 +195,7 @@ The display session from 305:
 - Command 31 takes a u32 and returns an event, which the game resets.
 - Command 101 takes a display name ("default") and a u32.
 - Command 263 takes a display name ("default") and returns a result.
-- Commands 269 and 265 take a display name and a u32, an id the client allocates from a bitmap and frees again when the result is an error. The client has just fetched command 31's event for the same id. The SDK sends them when the game first asks for the display's largest buffer resolution and reads only the result, so they look like subscriptions to changes of the display's properties. siicl accepts them.
+- Commands 269, 265 and 267 take a display name and a u32, an id the client allocates from a bitmap and frees again when the result is an error. The client has just fetched command 31's event for the same id. The SDK sends them when the game first asks for the display's largest buffer resolution and reads only the result, so they look like subscriptions to changes of the display's properties. siicl accepts them.
 - Command 201 creates a layer: the client's layer handle (a u64) and two ids that the client allocates. It later drains the layer's events by the second id.
 - Command 212 takes the layer handle and returns a u64, the bitmask of the layer's free frame slots. Before the client draws a frame it takes the lowest set bit that it doesn't hold already. While the mask has none, it waits up to a second on the event of command 11 and asks again, so an answer of 0 keeps the game from drawing. siicl queues no frames and answers four free slots; how many the console has is unknown. The command that presents a frame gives the slot back and returns the new mask; siicl doesn't have it yet.
 - Command 251 attaches the layer to an endpoint, named in 8 bytes.
@@ -209,11 +209,12 @@ After command 204, the SDK's syncpoint library checks a header that the supervis
 
 `/dev/nvhost-ctrl-gpu`:
 
-- 'G' 5, GetCharacteristics, with a 0xE0-byte argument: the buffer size and address, then a 0xD0-byte characteristics structure (0xA0 bytes on the Switch 1). Up to 0x70, the structure has the Switch 1 fields (Linux `nvgpu`'s `nvgpu_gpu_characteristics`). NVN combines the architecture and implementation into a chip ID and looks it up in its table of supported chips: 0x17E is "GA10F", the Switch 2's GPU (the table also has the Switch 1's 0x12B and 0x12E). siicl describes architecture 0x170, implementation 0xE, and the Ampere engine classes (3D 0xC797, compute 0xC7C0, channel 0xC76F, copy 0xC7B5). At 0x70 come nine signed 16-bit values that NVN compares like `nvgpu`'s interface levels (the last ioctl number of each driver interface). It refuses a value at 0x78 below 6, and turns features on above 7, 0xA, 0x12, 0x1F, 0x24, 0x26 and 0x2A. siicl gives 0x40 to all nine. From 0x13 on, NVN maps its SMs with the VsmsMapping ioctl. The flags turn on timeslice groups (bit 8) and the 2D, 3D, compute and inline-to-memory classes (bits 40 to 43), and the SM version is 8.8.
+- 'G' 5, GetCharacteristics, with a 0xE0-byte argument: the buffer size and address, then a 0xD0-byte characteristics structure (0xA0 bytes on the Switch 1). Up to 0x70, the structure has the Switch 1 fields (Linux `nvgpu`'s `nvgpu_gpu_characteristics`). NVN combines the architecture and implementation into a chip ID and looks it up in its table of supported chips: 0x17E is "GA10F", the Switch 2's GPU (the table also has the Switch 1's 0x12B and 0x12E). siicl describes architecture 0x170, implementation 0xE, and the Ampere engine classes (3D 0xC797, compute 0xC7C0, channel 0xC76F, copy 0xC7B5). At 0x70 come nine signed 16-bit values that NVN compares like `nvgpu`'s interface levels (the last ioctl number of each driver interface). It refuses a value at 0x78 below 6, and turns features on above 7, 0xA, 0x12, 0x1F, 0x24, 0x26 and 0x2A. siicl gives 0x40 to all nine. From 0x13 on, NVN maps its SMs with the VsmsMapping ioctl. The flags turn on timeslice groups (bit 8), syncpoint addresses (bit 26, see 'A' 11) and the 2D, 3D, compute and inline-to-memory classes (bits 40 to 43), and the SM version is 8.8.
 - 'G' 6, GetTpcMasks: one GPC with six TPCs.
 - 'G' 1 and 2, the zcull context size and zcull information: what emulators of the Switch 1 answer for its GPU.
 - 'G' 19, VsmsMapping: a (GPC, TPC) byte pair for each SM in the second output. siicl spreads the SMs over the six TPCs.
 - 'G' 31, GetEngineInfo as in Linux `nvgpu`: 16-byte entries for the graphics engine, its copy engine and an asynchronous copy engine.
+- 'G' 28, GetGpuTime as in Linux `nvgpu`: the GPU's timestamp in nanoseconds and a reserved u64. siicl answers the guest time, which the semaphore releases also stamp.
 - QueryEvent hands out an event for each fd and event number.
 
 `/dev/nvhost-as-gpu`, a GPU address space:
@@ -221,6 +222,7 @@ After command 204, the SDK's syncpoint library checks a header that the supervis
 - 'A' 9, InitializeEx: flags (bit 2 asks for one range shared by small and big pages), the big page size (0 for the default, 128 KiB), and the range of GPU addresses.
 - 'A' 8, GetVaRegions: with a shared range, siicl reports small (4 KiB) and big pages over all of it. Otherwise it reports small pages below the split the game asked for, or below 16 GiB, and big pages above. Ioctl3 also returns the regions in its second output.
 - 'A' 1, BindChannel as in Linux `nvgpu`: the fd of a channel that uses the address space.
+- 'A' 11, GetSyncRoMap as in Linux `nvgpu`: the GPU address of the read-only syncpoint shim, the size of each syncpoint's part (4 KiB) and the number of syncpoints (192). siicl puts the shim at the top of the range. NvRmGpu asks for it only when characteristics flag bit 26 (SUPPORT_SYNCPOINT_ADDRESS) is set; without it, NvRmGpu can't find a syncpoint's GPU address and aborts.
 
 The SDK keeps its own model of each GPU address space (`nn::gpu::sdk::util`'s "virtual machine"). It answers AllocSpace and the other address-space ioctls itself, within the partitions the supervisor reported, and sends only some of them to `nvsrv`.
 
