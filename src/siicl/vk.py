@@ -6,6 +6,9 @@ dispatches the grid and copies the results back into the launch's surfaces,
 the same way siicl.interp.run changes them. It calls the system's libvulkan
 through ctypes (pacman packages vulkan-icd-loader and a GPU driver), so it
 needs no Python packages.
+
+`Gpu` also creates objects that outlive a call (`create_image`, `host_buffer`)
+and runs one-off command buffers (`submit`, `barrier`) for siicl.vkdraw.
 """
 
 from __future__ import annotations
@@ -43,7 +46,15 @@ ACCESS_SHADER_READ, ACCESS_SHADER_WRITE, ACCESS_TRANSFER_READ, ACCESS_TRANSFER_W
 ACCESS_HOST_READ, ACCESS_HOST_WRITE = 0x2000, 0x4000
 QUEUE_COMPUTE = 0x2
 QUEUE_FAMILY_IGNORED = 0xFFFFFFFF
-ASPECT_COLOR = 0x1
+ASPECT_COLOR, ASPECT_DEPTH, ASPECT_STENCIL = 0x1, 0x2, 0x4
+IMAGE_TYPE_2D, IMAGE_TYPE_3D = 1, 2
+VIEW_TYPE_2D, VIEW_TYPE_3D, VIEW_TYPE_2D_ARRAY = 1, 2, 5
+TILING_OPTIMAL = 0
+USAGE_TRANSFER_SRC, USAGE_TRANSFER_DST, USAGE_SAMPLED, USAGE_STORAGE = 0x1, 0x2, 0x4, 0x8
+USAGE_COLOR_ATTACHMENT, USAGE_DEPTH_STENCIL_ATTACHMENT = 0x10, 0x20
+PIPE_ALL_COMMANDS = 0x10000
+ACCESS_MEMORY_READ, ACCESS_MEMORY_WRITE = 0x8000, 0x10000
+FEATURE_COLOR_ATTACHMENT, FEATURE_DEPTH_STENCIL_ATTACHMENT = 0x80, 0x200  # VkFormatFeatureFlagBits
 TIMEOUT = 2
 
 IMAGE_KIND = {  # surface dimension -> (image type, view type)
@@ -362,6 +373,20 @@ SubmitInfo = _struct(
         ("pSignalSemaphores", c_void_p),
     ],
 )
+ImageCopy = _struct(
+    "ImageCopy",
+    [
+        ("srcSubresource", SubresourceLayers),
+        ("srcOffset", Offset3D),
+        ("dstSubresource", SubresourceLayers),
+        ("dstOffset", Offset3D),
+        ("extent", Extent3D),
+    ],
+)
+FormatProperties = _struct(
+    "FormatProperties",
+    [("linearTilingFeatures", c_uint32), ("optimalTilingFeatures", c_uint32), ("bufferFeatures", c_uint32)],
+)
 FenceCreateInfo = _struct("FenceCreateInfo", [("sType", c_int32), ("pNext", c_void_p), ("flags", c_uint32)])
 
 P = c_void_p  # pointer to a struct, passed with byref()
@@ -417,6 +442,12 @@ _SIGNATURES = {
     "vkDestroyFence": (c_void_p, Handle, P),
     "vkWaitForFences": (c_void_p, c_uint32, P, c_uint32, c_uint64),
     "vkQueueSubmit": (c_void_p, c_uint32, P, Handle),
+    "vkResetFences": (c_void_p, c_uint32, P),
+    "vkFreeCommandBuffers": (c_void_p, Handle, c_uint32, P),
+    "vkGetPhysicalDeviceFormatProperties": (c_void_p, c_int32, P),
+    "vkCmdClearColorImage": (c_void_p, Handle, c_int32, P, c_uint32, P),
+    "vkCmdClearDepthStencilImage": (c_void_p, Handle, c_int32, P, c_uint32, P),
+    "vkCmdCopyImage": (c_void_p, Handle, c_int32, Handle, c_int32, c_uint32, P),
 }
 _VOID = {
     "vkDestroyInstance",
@@ -446,6 +477,11 @@ _VOID = {
     "vkCmdBindDescriptorSets",
     "vkCmdDispatch",
     "vkDestroyFence",
+    "vkFreeCommandBuffers",
+    "vkGetPhysicalDeviceFormatProperties",
+    "vkCmdClearColorImage",
+    "vkCmdClearDepthStencilImage",
+    "vkCmdCopyImage",
 }
 
 
@@ -476,6 +512,52 @@ class RunResult:
     status: int  # bits of siicl.translate.STATUS_*
     mufu: list[tuple[int, int, int]] = field(default_factory=list)  # (address, input, result) when logged
     mufu_dropped: int = 0  # logged MUFU results that didn't fit the log
+
+
+@dataclass(eq=False)
+class Image:
+    """A device-local image that outlives a call, and the layout its last command left it in."""
+
+    gpu: Gpu
+    format: int
+    extent: tuple[int, int, int]
+    levels: int
+    layers: int
+    handle: Handle | None = None
+    memory: Handle | None = None
+    layout: int = LAYOUT_UNDEFINED
+
+    def destroy(self) -> None:
+        vk, dev = self.gpu.vk, self.gpu.device
+        if self.handle is not None:
+            vk.DestroyImage(dev, self.handle, None)
+            self.handle = None
+        if self.memory is not None:
+            vk.FreeMemory(dev, self.memory, None)
+            self.memory = None
+
+
+@dataclass(eq=False)
+class HostBuffer:
+    """A mapped host-visible buffer that outlives a call."""
+
+    handle: Handle
+    address: int  # of the mapping
+    size: int
+    _cleanup: list
+
+    def write(self, data: bytes, offset: int = 0) -> None:
+        assert offset + len(data) <= self.size
+        C.memmove(self.address + offset, data, len(data))
+
+    def read(self, size: int, offset: int = 0) -> bytes:
+        assert offset + size <= self.size
+        return C.string_at(self.address + offset, size)
+
+    def destroy(self) -> None:
+        for f in reversed(self._cleanup):
+            f()
+        self._cleanup.clear()
 
 
 class Gpu:
@@ -594,6 +676,82 @@ class Gpu:
         _check(vk.CreateImageView(dev, byref(vinfo), None, byref(view)), "vkCreateImageView")
         cleanup.append(lambda: vk.DestroyImageView(dev, view, None))
         return img, view, layers
+
+    # -- objects that outlive a call (siicl.vkdraw)
+
+    def format_features(self, vk_format: int) -> int:
+        """The VkFormatFeatureFlags of a format with optimal tiling."""
+        props = FormatProperties()
+        self.vk.GetPhysicalDeviceFormatProperties(self.physical, vk_format, byref(props))
+        return props.optimalTilingFeatures
+
+    def create_image(
+        self, vk_format: int, extent: tuple[int, int, int], *, levels: int = 1, layers: int = 1, usage: int
+    ) -> Image:
+        """A device-local image in LAYOUT_UNDEFINED; 3D when the extent's depth is above 1."""
+        vk, dev = self.vk, self.device
+        image_type = IMAGE_TYPE_3D if extent[2] > 1 else IMAGE_TYPE_2D
+        info = ImageCreateInfo(
+            ST_IMAGE, None, 0, image_type, vk_format, Extent3D(*extent), levels, layers, 1, TILING_OPTIMAL, usage,
+            0, 0, None, LAYOUT_UNDEFINED,
+        )  # fmt: skip
+        image = Image(self, vk_format, extent, levels, layers)
+        handle = Handle()
+        _check(vk.CreateImage(dev, byref(info), None, byref(handle)), "vkCreateImage")
+        image.handle = handle
+        try:
+            reqs = MemoryRequirements()
+            vk.GetImageMemoryRequirements(dev, handle, byref(reqs))
+            mem = MemoryAllocateInfo(
+                ST_ALLOCATE, None, reqs.size, self._memory_type(reqs.memoryTypeBits, MEMORY_DEVICE_LOCAL)
+            )
+            image.memory = Handle()
+            _check(vk.AllocateMemory(dev, byref(mem), None, byref(image.memory)), "vkAllocateMemory")
+            _check(vk.BindImageMemory(dev, handle, image.memory, 0), "vkBindImageMemory")
+        except VulkanError:
+            image.destroy()
+            raise
+        return image
+
+    def host_buffer(self, size: int) -> HostBuffer:
+        """A host-visible, coherent buffer of `size` bytes, mapped; free it with destroy()."""
+        cleanup: list = []
+        buf, ptr = self._buffer(bytes(size), cleanup)
+        return HostBuffer(buf, ptr, size, cleanup)
+
+    def submit(self, record, *, timeout: float = 120.0) -> None:
+        """Record one command buffer with record(cb), run it and wait for it."""
+        vk, dev = self.vk, self.device
+        info = CommandBufferAllocateInfo(ST_COMMAND_BUFFER, None, self.pool, 0, 1)
+        cb = c_void_p()
+        _check(vk.AllocateCommandBuffers(dev, byref(info), byref(cb)), "vkAllocateCommandBuffers")
+        cbs = (c_void_p * 1)(cb)
+        fence = Handle()
+        try:
+            _check(vk.BeginCommandBuffer(cb, byref(CommandBufferBeginInfo(ST_BEGIN, None, 1, None))), "vkBegin")
+            record(cb)
+            _check(vk.EndCommandBuffer(cb), "vkEndCommandBuffer")
+            _check(vk.CreateFence(dev, byref(FenceCreateInfo(ST_FENCE, None, 0)), None, byref(fence)), "vkCreateFence")
+            submit = SubmitInfo(ST_SUBMIT, None, 0, None, None, 1, cbs, 0, None)
+            _check(vk.QueueSubmit(self.queue, 1, byref(submit), fence), "vkQueueSubmit")
+            result = vk.WaitForFences(dev, 1, byref(fence), 1, int(timeout * 1e9))
+            if result == TIMEOUT:
+                raise VulkanError(f"the GPU did not finish within {timeout:.0f} s")
+            _check(result, "vkWaitForFences")
+        finally:
+            if fence.value:
+                vk.DestroyFence(dev, fence, None)
+            vk.FreeCommandBuffers(dev, self.pool, 1, cbs)
+
+    def barrier(self, cb, image: Image, new_layout: int, aspect: int) -> None:
+        """Move all of image to new_layout, after every earlier command and before every later one."""
+        rng = SubresourceRange(aspect, 0, image.levels, 0, image.layers)
+        bar = ImageMemoryBarrier(
+            ST_IMAGE_BARRIER, None, ACCESS_MEMORY_WRITE, ACCESS_MEMORY_READ | ACCESS_MEMORY_WRITE,
+            image.layout, new_layout, QUEUE_FAMILY_IGNORED, QUEUE_FAMILY_IGNORED, image.handle, rng,
+        )  # fmt: skip
+        self.vk.CmdPipelineBarrier(cb, PIPE_ALL_COMMANDS, PIPE_ALL_COMMANDS, 0, 0, None, 0, None, 1, byref(bar))
+        image.layout = new_layout
 
     # -- running
 
