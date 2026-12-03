@@ -66,7 +66,8 @@ use std::fmt::Write as _;
 use crate::nvshader::{ComputeInfo, GraphicsHeader};
 use crate::sass::{self, Instruction, Kind, Operand};
 use crate::spirv::{
-    self, Module, Op, builtin, capability, decoration, dim, glsl, image_format, storage,
+    self, Module, Op, builtin, capability, decoration, dim, execution_mode, execution_model, glsl,
+    image_format, scope, semantics, storage,
 };
 use crate::{Error, Result};
 
@@ -610,8 +611,16 @@ pub fn translate(
     step_limit: u32,
     mufu_log: bool,
 ) -> Result<Translation> {
-    let _ = (instructions, info, step_limit, mufu_log);
-    Err(Error::unsupported("not ported yet: translate"))
+    Translator::new(
+        instructions,
+        Some(info),
+        step_limit,
+        mufu_log,
+        None,
+        "compute",
+        b"",
+    )
+    .run()
 }
 
 /// Translate a vertex or pixel program to a SPIR-V module of its stage.
@@ -667,8 +676,22 @@ pub fn translate_graphics(
             "a pixel program that writes the sample mask",
         ));
     }
-    let _ = (instructions, step_limit, clip_enable, constants);
-    Err(Error::unsupported("not ported yet: translate_graphics"))
+    let stage = if stage == "vertex" {
+        "vertex"
+    } else {
+        "fragment"
+    };
+    let mut tr = Translator::new(
+        instructions,
+        None,
+        step_limit,
+        false,
+        Some(header),
+        stage,
+        constants,
+    );
+    tr.clips = (u32::from(header.clip_distances()) & clip_enable) as u8;
+    tr.run()
 }
 
 /// Python's IndexError for a list index out of range.
@@ -1381,7 +1404,8 @@ impl Translator<'_> {
         let ptr = self.m.pointer(storage::StorageBuffer, block);
         let var = self.m.variable(ptr, storage::StorageBuffer, None, false);
         self.m.decorate(var, decoration::DescriptorSet, &[0]);
-        self.m.decorate(var, decoration::Binding, &[binding.binding]);
+        self.m
+            .decorate(var, decoration::Binding, &[binding.binding]);
         self.interface.push(var);
         self.bindings.push(binding);
         var
@@ -1421,7 +1445,9 @@ impl Translator<'_> {
             } else {
                 image_format::Rgba32ui
             };
-            let ty = self.m.image(self.u32, image_dim, arrayed, fmt, false, false);
+            let ty = self
+                .m
+                .image(self.u32, image_dim, arrayed, fmt, false, false);
             let ptr = self.m.pointer(storage::UniformConstant, ty);
             let var = self.m.variable(ptr, storage::UniformConstant, None, false);
             let b = Binding {
@@ -1441,14 +1467,19 @@ impl Translator<'_> {
         self.textures.clear();
         for key in textures(self.ins)? {
             let (bank, offset, offset2, dim, shadow) = key;
-            let (image_dim, arrayed) =
-                lookup(&TEX_IMAGE, dim).ok_or_else(|| Error::new("KeyError", format!("'{dim}'")))?;
+            let (image_dim, arrayed) = lookup(&TEX_IMAGE, dim)
+                .ok_or_else(|| Error::new("KeyError", format!("'{dim}'")))?;
             if image_dim == dim::Dim1D {
                 self.m.capability(capability::Sampled1D);
             }
-            let image = self
-                .m
-                .image(self.f32, image_dim, arrayed, image_format::Unknown, shadow, true);
+            let image = self.m.image(
+                self.f32,
+                image_dim,
+                arrayed,
+                image_format::Unknown,
+                shadow,
+                true,
+            );
             let ty = self.m.sampled_image(image);
             let ptr = self.m.pointer(storage::UniformConstant, ty);
             let var = self.m.variable(ptr, storage::UniformConstant, None, false);
@@ -1578,7 +1609,11 @@ impl Translator<'_> {
         match attr {
             Attr::Generic(n) => {
                 self.m.decorate(var, decoration::Location, &[n]);
-                let dir = if storage == storage::Input { "in" } else { "out" };
+                let dir = if storage == storage::Input {
+                    "in"
+                } else {
+                    "out"
+                };
                 self.m.name(var, &format!("{dir}{n}"));
                 if storage == storage::Input && self.stage == "fragment" {
                     if let Some(dec) = self.interpolation(n)? {
@@ -1648,7 +1683,11 @@ impl Translator<'_> {
         let Some(components) = table.get(i as usize) else {
             return Err(Error::new("IndexError", "tuple index out of range"));
         };
-        let mut kinds: Vec<&str> = components.iter().copied().filter(|k| !k.is_empty()).collect();
+        let mut kinds: Vec<&str> = components
+            .iter()
+            .copied()
+            .filter(|k| !k.is_empty())
+            .collect();
         kinds.sort_unstable();
         kinds.dedup();
         if kinds.len() != 1 {
@@ -1665,4 +1704,695 @@ impl Translator<'_> {
             kind => Err(Error::new("KeyError", format!("'{kind}'"))),
         }
     }
+}
+
+// -- attributes, status and the program structure (translate.py lines 554-928)
+
+impl Translator<'_> {
+    /// A pointer to the 32-bit attribute at a byte address, and the type it points to.
+    fn attr_pointer(&mut self, storage: u32, address: i64) -> Result<(u32, u32)> {
+        if address % 4 != 0 {
+            return Err(Error::unsupported(format!(
+                "attribute address {} is not word-aligned",
+                py_hex(address)
+            )));
+        }
+        let generic = i64::from(ATTR_GENERIC);
+        let position = i64::from(ATTR_POSITION);
+        let clip = i64::from(ATTR_CLIP_DISTANCE);
+        let output = storage == storage::Output;
+        let input = storage == storage::Input;
+        let (var, k) = if (generic..generic + 16 * i64::from(ATTR_GENERIC_COUNT)).contains(&address)
+        {
+            let var = self.attr_var(storage, Attr::Generic(((address - generic) / 16) as u32))?;
+            (var, address % 16 / 4)
+        } else if output && (position..generic).contains(&address) {
+            let var = self.attr_var(storage, Attr::Named("position"))?;
+            (var, (address - position) / 4)
+        } else if input && self.stage == "fragment" && (position..generic).contains(&address) {
+            let var = self.attr_var(storage, Attr::Named("frag_coord"))?;
+            (var, (address - position) / 4)
+        } else if output && self.stage == "vertex" && (clip..clip + 32).contains(&address) {
+            let k = (address - clip) / 4;
+            let declared = self.header.map_or(0, GraphicsHeader::clip_distances);
+            if (declared >> k) & 1 == 0 {
+                return Err(Error::unsupported(format!(
+                    "clip distance {k} is not enabled in the header"
+                )));
+            }
+            if (self.clips >> k) & 1 == 0 {
+                return Ok((self.clip_sink(), self.f32));
+            }
+            (self.clip_var(), k)
+        } else if output && address == i64::from(ATTR_POINT_SIZE) {
+            return Ok((self.attr_var(storage, Attr::Named("point_size"))?, self.f32));
+        } else if input
+            && (address == i64::from(ATTR_VERTEX_ID) || address == i64::from(ATTR_INSTANCE_ID))
+        {
+            let name = if address == i64::from(ATTR_VERTEX_ID) {
+                "vertex_id"
+            } else {
+                "instance_id"
+            };
+            return Ok((self.attr_var(storage, Attr::Named(name))?, self.i32));
+        } else {
+            let dir = if input { "input" } else { "output" };
+            return Err(Error::unsupported(format!(
+                "{dir} attribute {}",
+                py_hex(address)
+            )));
+        };
+        let ptr = self.m.pointer(storage, self.f32);
+        let k = self.u(k as u32);
+        Ok((self.v(Op::AccessChain, ptr, &[var, k]), self.f32))
+    }
+
+    /// A Function float variable that the writes to a clip distance that is not enabled go to.
+    fn clip_sink(&mut self) -> u32 {
+        if self.clip_sink != 0 {
+            return self.clip_sink;
+        }
+        let m = &mut self.m;
+        let vid = m.id();
+        let ptr = m.pointer(storage::Function, self.f32);
+        let init = m.f32(0);
+        spirv::encode(
+            &mut self.vars,
+            Op::Variable,
+            &[ptr, vid, storage::Function, init],
+        );
+        m.name(vid, "clip_sink");
+        self.clip_sink = vid;
+        vid
+    }
+
+    /// A pointer to word `index` of the status buffer.
+    fn status_word(&mut self, index: u32) -> u32 {
+        let ptr = self.m.pointer(storage::StorageBuffer, self.u32);
+        let zero = self.u(0);
+        let index = self.u(index);
+        self.v(Op::AccessChain, ptr, &[self.status, zero, index])
+    }
+
+    /// Set `bits` in the status word.
+    fn status_or(&mut self, bits: u32) {
+        let word = self.status_word(0);
+        let scope = self.u(scope::Device);
+        let sem = self.u(0);
+        let bits = self.u(bits);
+        self.v(Op::AtomicOr, self.u32, &[word, scope, sem, bits]);
+    }
+
+    /// The instructions the BRX at `index` can go to.
+    ///
+    /// A BRX goes to its register plus the address after it plus its offset. The compiler loads the
+    /// register from a jump table in the program's constant data, constant buffer 1, which ships
+    /// with the program and holds addresses in the program, so the targets are known at
+    /// translation: each word of the constant data that gives an instruction of the program is one.
+    /// A word that is not a table entry but happens to give an instruction only adds a target the
+    /// BRX never takes.
+    fn brx_targets(&self, index: usize) -> Result<Vec<usize>> {
+        let op = self.ins[index]
+            .operands()
+            .iter()
+            .find(|o| o.kind == Kind::Brx)
+            .ok_or_else(stop_iteration)?;
+        let base = (index as i64 + 1) * 16 + op.value;
+        let mut targets = Vec::new();
+        for chunk in self.constants.chunks_exact(4) {
+            let word = i64::from(u32::from_le_bytes(chunk.try_into().unwrap_or_default()));
+            let at = (word + base) & 0xFFFF_FFFF;
+            let (n, rest) = (at / 16, at % 16);
+            if rest == 0 && (n as usize) < self.ins.len() && !targets.contains(&(n as usize)) {
+                targets.push(n as usize);
+            }
+        }
+        if targets.is_empty() {
+            let why = if self.constants.is_empty() {
+                "is not known"
+            } else {
+                "has no word that gives an instruction"
+            };
+            return Err(Error::unsupported(format!(
+                "BRX at {:#x}: its jump table, constant buffer 1, {why}",
+                index * 16
+            )));
+        }
+        Ok(targets)
+    }
+
+    /// Build the module: the resources, then a loop around a switch on the block number.
+    fn run(mut self) -> Result<Translation> {
+        self.setup_resources()?;
+        let n = self.ins.len();
+        let mut leaders = vec![0usize];
+        for (i, ins) in self.ins.iter().enumerate() {
+            if ins.name == "BRX" {
+                leaders.extend(self.brx_targets(i)?);
+            }
+            if matches!(ins.name, "BRA" | "CALL") {
+                let target = label(ins)?;
+                if !(0..n as i64).contains(&target) {
+                    return Err(Error::unsupported(format!(
+                        "branch target {} is outside the program",
+                        py_hex(target * 16)
+                    )));
+                }
+                leaders.push(target as usize);
+            }
+            if matches!(ins.name, "BRA" | "CALL" | "EXIT" | "BRX" | "RET") && i + 1 < n {
+                leaders.push(i + 1);
+            }
+        }
+        leaders.sort_unstable();
+        leaders.dedup();
+        let blocks: Vec<(usize, usize)> = leaders
+            .iter()
+            .enumerate()
+            .map(|(k, &start)| (start, leaders.get(k + 1).copied().unwrap_or(n)))
+            .collect();
+        drop(std::mem::take(&mut self.m.code));
+        if self.stage == "vertex" {
+            // The hardware gives (0, 0, 0, 1) to the components a vertex program does not write.
+            let zero = self.m.f32(0);
+            let one = self.m.f32(0x3F80_0000);
+            let unwritten = self.m.composite(self.vec4f, &[zero, zero, zero, one]);
+            let outputs: Vec<u32> = self
+                .attrs
+                .iter()
+                .filter(|&&(s, a, _)| {
+                    s == storage::Output && matches!(a, Attr::Named("position") | Attr::Generic(_))
+                })
+                .map(|&(_, _, var)| var)
+                .collect();
+            for var in outputs {
+                self.m.op(Op::Store, &[var, unwritten]);
+            }
+        }
+        if self.stage == "vertex" && self.clips != 0 {
+            let var = self.clip_var();
+            for k in 0..u8::BITS - self.clips.leading_zeros() {
+                let ptr = self.m.pointer(storage::Output, self.f32);
+                let k = self.u(k);
+                let at = self.v(Op::AccessChain, ptr, &[var, k]);
+                let zero = self.m.f32(0);
+                self.m.op(Op::Store, &[at, zero]);
+            }
+        }
+        let [header, dispatch, smerge, cont, merge, default] = std::array::from_fn(|_| self.m.id());
+        let labels: Vec<u32> = blocks.iter().map(|_| self.m.id()).collect();
+        let pc = self.var(RegFile::Pc, 0);
+        let steps = self.var(RegFile::Steps, 0);
+        self.m.op(Op::Branch, &[header]);
+        self.m.label(header);
+        self.m.op(Op::LoopMerge, &[merge, cont, 0]);
+        self.m.op(Op::Branch, &[dispatch]);
+        self.m.label(dispatch);
+        let pcv = self.v(Op::Load, self.u32, &[pc]);
+        self.m.op(Op::SelectionMerge, &[smerge, 0]);
+        let mut switch = vec![pcv, default];
+        for (&(start, _), &label) in blocks.iter().zip(&labels) {
+            switch.extend([start as u32, label]);
+        }
+        self.m.op(Op::Switch, &switch);
+        for (&(start, end), &label) in blocks.iter().zip(&labels) {
+            self.m.label(label);
+            let mut ended = false;
+            for i in start..end {
+                let ins = &self.ins[i];
+                ended = self.emit(ins, i).map_err(|err| {
+                    if err.type_name == "Unsupported" {
+                        Error::unsupported(format!(
+                            "{:#06x} {}: {}",
+                            i * 16,
+                            ins.text(),
+                            err.message
+                        ))
+                    } else {
+                        err
+                    }
+                })?;
+            }
+            if !ended {
+                let next = self.u(if end < n { end as u32 } else { EXIT_BLOCK });
+                self.m.op(Op::Store, &[pc, next]);
+            }
+            self.m.op(Op::Branch, &[smerge]);
+        }
+        self.m.label(default);
+        let exit = self.u(EXIT_BLOCK);
+        self.m.op(Op::Store, &[pc, exit]);
+        self.m.op(Op::Branch, &[smerge]);
+        self.m.label(smerge);
+        let old = self.v(Op::Load, self.u32, &[steps]);
+        let one = self.u(1);
+        let count = self.v(Op::IAdd, self.u32, &[old, one]);
+        self.m.op(Op::Store, &[steps, count]);
+        let limit = self.u(self.step_limit);
+        let stop = self.b(Op::UGreaterThanEqual, &[count, limit]);
+        let after = self.if_(stop);
+        self.status_or(STATUS_STEP_LIMIT);
+        let exit = self.u(EXIT_BLOCK);
+        self.m.op(Op::Store, &[pc, exit]);
+        self.end_if(after);
+        self.m.op(Op::Branch, &[cont]);
+        self.m.label(cont);
+        let pcv = self.v(Op::Load, self.u32, &[pc]);
+        let exit = self.u(EXIT_BLOCK);
+        let done = self.b(Op::IEqual, &[pcv, exit]);
+        self.m.op(Op::BranchConditional, &[done, merge, header]);
+        self.m.label(merge);
+        if self.stage == "fragment" {
+            self.fragment_outputs()?;
+        }
+        self.m.op(Op::Return, &[]);
+        self.m.op(Op::FunctionEnd, &[]);
+        let body = std::mem::take(&mut self.m.code);
+        let function = self.m.id();
+        let entry = self.m.id();
+        let void = self.m.void();
+        let fn_type = self.m.function_type(void, &[]);
+        let mut code = Vec::with_capacity(7 + self.vars.len() + body.len());
+        spirv::encode(&mut code, Op::Function, &[void, function, 0, fn_type]);
+        spirv::encode(&mut code, Op::Label, &[entry]);
+        code.extend_from_slice(&self.vars);
+        code.extend_from_slice(&body);
+        self.m.code = code;
+        self.m.name(function, "main");
+        let local_size = match (self.stage, self.info) {
+            ("compute", Some(info)) => {
+                self.m.entry_point(
+                    function,
+                    "main",
+                    &self.interface,
+                    execution_model::GLCompute,
+                );
+                self.m
+                    .execution_mode(function, execution_mode::LocalSize, &info.local_size);
+                info.local_size
+            }
+            ("compute", None) => {
+                return Err(Error::new(
+                    "AttributeError",
+                    "'NoneType' object has no attribute 'local_size'",
+                ));
+            }
+            (stage, _) => {
+                let model = if stage == "vertex" {
+                    execution_model::Vertex
+                } else {
+                    execution_model::Fragment
+                };
+                self.m.entry_point(function, "main", &self.interface, model);
+                [1, 1, 1]
+            }
+        };
+        if self.stage == "fragment" {
+            self.m
+                .execution_mode(function, execution_mode::OriginUpperLeft, &[]);
+            if self.header.is_some_and(|h| h.depth) {
+                self.m
+                    .execution_mode(function, execution_mode::DepthReplacing, &[]);
+            }
+        }
+        self.m
+            .execution_mode(function, execution_mode::SignedZeroInfNanPreserve, &[32]);
+        Ok(Translation {
+            spirv: self.m.binary(),
+            bindings: self.bindings,
+            local_size,
+            step_limit: self.step_limit,
+            mufu_log: self.log,
+            stage: self.stage,
+        })
+    }
+
+    /// Store the colour targets and depth from the registers that hold them at exit.
+    fn fragment_outputs(&mut self) -> Result<()> {
+        let Some(header) = self.header else {
+            return Ok(());
+        };
+        let mut reg = 0;
+        for (t, &mask) in header.targets().iter().enumerate() {
+            for c in 0..4 {
+                if (mask >> c) & 1 != 0 {
+                    let ptr_ty = self.m.pointer(storage::Output, self.f32);
+                    let var = self.attr_var(storage::Output, Attr::Generic(t as u32))?;
+                    let c = self.u(c);
+                    let ptr = self.v(Op::AccessChain, ptr_ty, &[var, c]);
+                    let word = self.load(RegFile::R, reg);
+                    let value = self.v(Op::Bitcast, self.f32, &[word]);
+                    self.m.op(Op::Store, &[ptr, value]);
+                    reg += 1;
+                }
+            }
+        }
+        if header.depth {
+            // The sample mask, when written, is in the register after the colours; depth is in the
+            // next one.
+            let word = self.load(RegFile::R, reg + 1);
+            let depth = self.v(Op::Bitcast, self.f32, &[word]);
+            let var = self.attr_var(storage::Output, Attr::Named("frag_depth"))?;
+            self.m.op(Op::Store, &[var, depth]);
+        }
+        Ok(())
+    }
+
+    /// Translate one instruction. Returns true if it stored the next block number.
+    fn emit(&mut self, ins: &Instruction, index: usize) -> Result<bool> {
+        if let Some(control) = control_rule(ins.name) {
+            return control(self, ins, index);
+        }
+        let Some(rule) = rule(ins.name) else {
+            return Err(Error::unsupported(format!(
+                "no translation for {}",
+                ins.name
+            )));
+        };
+        let after = match &ins.guard {
+            Some(guard) => {
+                let cond = self.psrc(guard)?;
+                Some(self.if_(cond))
+            }
+            None => None,
+        };
+        self.index = index;
+        rule(self, ins)?;
+        if let Some(after) = after {
+            self.end_if(after);
+        }
+        Ok(false)
+    }
+
+    /// The guard and the predicate operand (bit 87) together.
+    fn cond(&mut self, ins: &Instruction) -> Result<u32> {
+        let mut c = self.m.boolean(true);
+        if let Some(guard) = &ins.guard {
+            c = self.psrc(guard)?;
+        }
+        if let Some(pred) = ins.operands().first().filter(|op| op.kind == Kind::Pred)
+            && !sass::is_pt(pred)
+        {
+            let p = self.psrc(pred)?;
+            c = self.b(Op::LogicalAnd, &[c, p]);
+        }
+        Ok(c)
+    }
+
+    /// The pc variable's next block after instruction `index`.
+    fn next_block(&mut self, index: usize) -> u32 {
+        self.u(if index + 1 < self.ins.len() {
+            index as u32 + 1
+        } else {
+            EXIT_BLOCK
+        })
+    }
+}
+
+/// Python's StopIteration from `next()` on an empty generator.
+pub(crate) fn stop_iteration() -> Error {
+    Error::new("StopIteration", "")
+}
+
+/// The operands and their index registers, in order (`_all_operands`).
+pub(crate) fn all_operands(ins: &Instruction) -> Vec<Operand> {
+    let mut out = Vec::with_capacity(ins.operands().len() * 2);
+    for op in ins.operands() {
+        out.push(*op);
+        if let Some(index) = op.index {
+            out.push(index.operand());
+        }
+    }
+    out
+}
+
+/// The set of an instruction's modifiers (`_mods`), refusing any outside `allowed`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Mods(Vec<&'static str>);
+
+impl Mods {
+    /// Whether the set holds `name`.
+    pub(crate) fn has(&self, name: &str) -> bool {
+        self.0.contains(&name)
+    }
+
+    /// The modifiers, each once.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.0.iter().copied()
+    }
+}
+
+/// The non-empty modifiers of `ins`; `Unsupported` naming those outside `allowed`, sorted.
+pub(crate) fn mods(ins: &Instruction, allowed: &[&str]) -> Result<Mods> {
+    let mut set: Vec<&'static str> = Vec::new();
+    for &m in ins.mods() {
+        if !m.is_empty() && !set.contains(&m) {
+            set.push(m);
+        }
+    }
+    let mut extra: Vec<&str> = set
+        .iter()
+        .copied()
+        .filter(|m| !allowed.contains(m))
+        .collect();
+    if !extra.is_empty() {
+        extra.sort_unstable();
+        return Err(Error::unsupported(format!("modifier {}", extra.join("."))));
+    }
+    Ok(Mods(set))
+}
+
+/// FTZ, then SAT, as the modifiers ask (`_finish`).
+pub(crate) fn finish(t: &mut Translator<'_>, r: u32, mods: &Mods) -> u32 {
+    let r = if mods.has("FTZ") { t.ftz(r) } else { r };
+    if mods.has("SAT") { t.sat(r) } else { r }
+}
+
+/// The boolean operation of a predicate combination, `AND`, `OR` or `XOR` (`_combine`).
+pub(crate) fn combine(t: &mut Translator<'_>, op: &str, c: u32, q: u32) -> Result<u32> {
+    let op = match op {
+        "AND" => Op::LogicalAnd,
+        "OR" => Op::LogicalOr,
+        "XOR" => Op::LogicalNotEqual,
+        _ => return Err(Error::unsupported(format!("boolean operation {op}"))),
+    };
+    Ok(t.b(op, &[c, q]))
+}
+
+/// The bit field of `size` bits at `offset` of `x`, sign- or zero-extended (`_int_field`).
+pub(crate) fn int_field(
+    t: &mut Translator<'_>,
+    x: u32,
+    offset: u32,
+    size: u32,
+    is_signed: bool,
+) -> u32 {
+    if size == 32 {
+        return x;
+    }
+    let op = if is_signed {
+        Op::BitFieldSExtract
+    } else {
+        Op::BitFieldUExtract
+    };
+    let offset = t.u(offset);
+    let size = t.u(size);
+    t.v(op, t.u32, &[x, offset, size])
+}
+
+/// The block of a branch's label operand (`_label`).
+pub(crate) fn label(ins: &Instruction) -> Result<i64> {
+    ins.operands()
+        .iter()
+        .find(|op| op.kind == Kind::Label)
+        .map(|op| op.value.div_euclid(16))
+        .ok_or_else(stop_iteration)
+}
+
+/// A rule of an instruction that runs under its guard.
+type Rule = fn(&mut Translator<'_>, &Instruction) -> Result<()>;
+/// A control flow rule: it handles its guard itself, and returns whether it stored the next block.
+type Control = fn(&mut Translator<'_>, &Instruction, usize) -> Result<bool>;
+
+/// The rule of an instruction (`_RULES`).
+fn rule(name: &str) -> Option<Rule> {
+    Some(match name {
+        "FFMA" => float::ffma,
+        "FADD" => float::fadd,
+        "FMUL" => float::fmul,
+        "FMNMX" => float::fmnmx,
+        "FSEL" | "SEL" => float::sel,
+        "FSETP" => float::fsetp,
+        "FSET" => float::fset,
+        "HADD2" => float::hadd2,
+        "HSETP2" => float::hsetp2,
+        "MUFU" => float::mufu,
+        "FRND" => float::frnd,
+        "F2I" => float::f2i,
+        "I2FP" => float::i2fp,
+        "I2F" => float::i2f,
+        "MOV" | "UMOV" => integer::mov,
+        "ALD" => integer::ald,
+        "AST" => integer::ast,
+        "IPA" => integer::ipa,
+        "LDC" | "ULDC" => integer::ldc,
+        "S2R" => integer::s2r,
+        "CS2R" => integer::cs2r,
+        "P2R" => integer::p2r,
+        "R2P" => integer::r2p,
+        "IADD3" | "UIADD3" => integer::iadd3,
+        "IMAD" | "UIMAD" => integer::imad,
+        "LEA" | "ULEA" => integer::lea,
+        "LOP3" | "ULOP3" => integer::lop3,
+        "PLOP3" => integer::plop3,
+        "SHF" | "USHF" => integer::shf,
+        "SGXT" => integer::sgxt,
+        "IMNMX" => integer::imnmx,
+        "PRMT" => integer::prmt,
+        "ISETP" | "UISETP" => integer::isetp,
+        "IABS" => integer::iabs,
+        "POPC" | "UPOPC" => integer::popc,
+        "BREV" | "UBREV" => integer::brev,
+        "FLO" | "UFLO" => integer::flo,
+        "LDS" => memory::lds,
+        "STS" => memory::sts,
+        "ATOMS" => memory::atoms,
+        "SUST" => memory::sust,
+        "SULD" => memory::suld,
+        "SURED" => memory::sured,
+        "SUATOM" => memory::suatom,
+        "TEX" => memory::tex,
+        "TLD" => memory::tld,
+        "TXD" => memory::txd,
+        "TXQ" => memory::txq,
+        "VOTE" | "VOTEU" => memory::vote,
+        "SHFL" => memory::shfl,
+        "FSWZADD" => memory::fswzadd,
+        _ => return None,
+    })
+}
+
+/// The control flow rule of an instruction (`_CONTROL`).
+fn control_rule(name: &str) -> Option<Control> {
+    Some(match name {
+        "BRX" => brx,
+        "BRA" => bra,
+        "CALL" => call,
+        "EXIT" => exit,
+        "KILL" => kill,
+        "BSSY" | "BSYNC" | "BREAK" | "WARPSYNC" | "NOP" | "DEPBAR" => no_effect,
+        "BAR" => bar,
+        _ => return None,
+    })
+}
+
+// -- control flow (translate.py lines 966-1050)
+
+/// An indirect branch: its address, compared with each target of its jump tables, selects the
+/// next block. One that is none of them ends the thread and sets [`STATUS_BRX`].
+fn brx(t: &mut Translator<'_>, ins: &Instruction, index: usize) -> Result<bool> {
+    mods(ins, &[])?;
+    let op = *ins
+        .operands()
+        .iter()
+        .find(|o| o.kind == Kind::Brx)
+        .ok_or_else(stop_iteration)?;
+    let Some(reg) = op.index else {
+        return Err(Error::new(
+            "AttributeError",
+            "'NoneType' object has no attribute 'kind'",
+        ));
+    };
+    let base = t.src(&reg.operand())?;
+    let offset = t.u((((index as i64 + 1) * 16 + op.value) & 0xFFFF_FFFF) as u32);
+    let at = t.v(Op::IAdd, t.u32, &[base, offset]);
+    let mut pc = t.u(EXIT_BLOCK);
+    for target in t.brx_targets(index)? {
+        let address = t.u(target as u32 * 16);
+        let hit = t.b(Op::IEqual, &[at, address]);
+        let block = t.u(target as u32);
+        pc = t.sel(hit, block, pc);
+    }
+    let cond = t.cond(ins)?;
+    let exit = t.u(EXIT_BLOCK);
+    let missed = t.b(Op::IEqual, &[pc, exit]);
+    let bad = t.b(Op::LogicalAnd, &[cond, missed]);
+    let after = t.if_(bad);
+    t.status_or(STATUS_BRX);
+    t.end_if(after);
+    let next = t.next_block(index);
+    let var = t.var(RegFile::Pc, 0);
+    let value = t.sel(cond, pc, next);
+    t.m.op(Op::Store, &[var, value]);
+    Ok(true)
+}
+
+fn bra(t: &mut Translator<'_>, ins: &Instruction, index: usize) -> Result<bool> {
+    mods(ins, &[])?;
+    let target = t.u(label(ins)? as u32);
+    let next = t.next_block(index);
+    let var = t.var(RegFile::Pc, 0);
+    let cond = t.cond(ins)?;
+    let value = t.sel(cond, target, next);
+    t.m.op(Op::Store, &[var, value]);
+    Ok(true)
+}
+
+fn call(t: &mut Translator<'_>, ins: &Instruction, index: usize) -> Result<bool> {
+    mods(ins, &["REL", "NOINC"])?;
+    if !ins.mods().contains(&"NOINC") {
+        return Err(Error::unsupported("CALL that returns"));
+    }
+    let mut branch = Instruction::new("BRA", &[], ins.operands());
+    branch.address = ins.address;
+    branch.opcode = ins.opcode;
+    branch.guard = ins.guard;
+    bra(t, &branch, index)
+}
+
+fn exit(t: &mut Translator<'_>, ins: &Instruction, index: usize) -> Result<bool> {
+    mods(ins, &[])?;
+    let next = t.next_block(index);
+    let var = t.var(RegFile::Pc, 0);
+    let cond = t.cond(ins)?;
+    let exit = t.u(EXIT_BLOCK);
+    let value = t.sel(cond, exit, next);
+    t.m.op(Op::Store, &[var, value]);
+    Ok(true)
+}
+
+fn kill(t: &mut Translator<'_>, ins: &Instruction, _index: usize) -> Result<bool> {
+    mods(ins, &[])?;
+    if t.stage != "fragment" {
+        return Err(Error::unsupported(format!("KILL in a {} program", t.stage)));
+    }
+    let cond = t.cond(ins)?;
+    let then = t.m.id();
+    let after = t.m.id();
+    t.m.op(Op::SelectionMerge, &[after, 0]);
+    t.m.op(Op::BranchConditional, &[cond, then, after]);
+    t.m.label(then);
+    t.m.op(Op::Kill, &[]);
+    t.m.label(after);
+    Ok(false)
+}
+
+/// Convergence barriers only change which threads run together, which the loop doesn't model.
+fn no_effect(_t: &mut Translator<'_>, _ins: &Instruction, _index: usize) -> Result<bool> {
+    Ok(false)
+}
+
+fn bar(t: &mut Translator<'_>, ins: &Instruction, _index: usize) -> Result<bool> {
+    mods(ins, &["SYNC"])?;
+    let first = at(ins.operands(), 0)?;
+    if ins.guard.is_some() || first.value != 0 {
+        return Err(Error::unsupported(
+            "BAR.SYNC with a guard or another barrier than 0",
+        ));
+    }
+    let sem = semantics::AcquireRelease | semantics::WorkgroupMemory | semantics::ImageMemory;
+    let wg = t.u(scope::Workgroup);
+    let sem = t.u(sem);
+    t.m.op(Op::ControlBarrier, &[wg, wg, sem]);
+    Ok(false)
 }
