@@ -330,7 +330,8 @@ class VulkanBackend:
         rendered = self.cache.find(cpu)
         if rendered is not None:
             target = rendered[1]
-            if (target.width, target.height, target.format) != (desc.width, desc.height, desc.format):
+            # The same format has one name as a render target and another as a texture.
+            if (target.width, target.height, target.format.vk) != (desc.width, desc.height, desc.format.vk):
                 self.note("a rendered surface sampled with another size or format: its image is used as it is")
             self.texture_counts["rendered surfaces sampled"] += 1
             if self.trace is not None:
@@ -732,19 +733,20 @@ class VulkanBackend:
 
 
 def frame_pixels(data: bytes, desc: SurfaceDesc, width: int, height: int) -> bytes | None:
-    """The top-left width x height of a surface's linear texels as RGBA bytes, or None when its
-    format is not one a PNG shows."""
+    """The top-left width x height of a surface's linear texels as opaque RGBA bytes, or None when
+    its format is not one a PNG shows. The display shows a window image without its alpha, and a game
+    may leave that at 0, which would make the PNG transparent."""
     order = _PNG_ORDER.get(desc.format.vk)
     if order is None:
         return None
     width, height = min(width, desc.width), min(height, desc.height)
     row = desc.width * 4
     out = b"".join(data[y * row : y * row + width * 4] for y in range(height))
+    b = bytearray(out)
     if order != (0, 1, 2, 3):
-        b = bytearray(out)
         b[0::4], b[2::4] = out[2::4], out[0::4]
-        out = bytes(b)
-    return out
+    b[3::4] = b"\xff" * (len(out) // 4)
+    return bytes(b)
 
 
 def window_image(address: int, width: int, height: int) -> SurfaceDesc:

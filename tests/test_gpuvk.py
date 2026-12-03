@@ -98,7 +98,23 @@ def test_an_image_the_gpu_has_not_written_is_read_from_memory(renderer, tmp_path
     )
     note = backend.present(1, 64, 16, [desc])
     assert note.startswith("frame-0001.png (from memory")
-    assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 16, linear)
+    assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 16, opaque(linear))
+
+
+def opaque(pixels):
+    out = bytearray(pixels)
+    out[3::4] = b"\xff" * (len(pixels) // 4)
+    return bytes(out)
+
+
+def test_a_frame_is_opaque_whatever_alpha_the_window_image_holds():
+    """The display shows a window image without its alpha: a game that leaves it at 0 is not shown
+    as a transparent PNG."""
+    texels = bytes((10, 20, 30, 0)) * 6 + bytes((40, 50, 60, 77)) * 2  # 4x2
+    for code, first, last in ((A8B8G8R8, (10, 20, 30), (40, 50, 60)), (0xCF, (30, 20, 10), (60, 50, 40))):
+        desc = surfaces.SurfaceDesc(0x8000, 4, 2, surfaces.COLOR_TARGET_FORMATS[code])
+        pixels = gpuvk.frame_pixels(texels, desc, 3, 2)
+        assert pixels == bytes((*first, 255)) * 5 + bytes((*last, 255))
 
 
 class FakeWindow:
@@ -134,7 +150,7 @@ def test_the_window_shows_presents_throttled_by_wall_time(renderer, tmp_path):
         assert backend.present(number, 32, 8, [desc]) == ""  # no frames folder: no PNG
         now[0] += 0.4
     assert window.polls == 7
-    expected = b"".join(linear[y * 256 : y * 256 + 128] for y in range(8))
+    expected = opaque(b"".join(linear[y * 256 : y * 256 + 128] for y in range(8)))
     assert window.shown == [(32, 8, expected)] * 3
     assert "3 shown in the window" in backend.summary()
     window.closed = True  # closed by the user: the backend stops showing
@@ -343,6 +359,32 @@ def test_a_block_linear_texture_is_sampled_through_its_header_and_sampler(render
     executor.present(2, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
     run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
     assert uploads() == 2 and backend.counts["draws"] == 3
+
+
+def test_a_rendered_surface_is_sampled_and_noted_only_when_its_size_or_format_differs(renderer, tmp_path):
+    """The texture header names a colour target that a clear has filled. A target format and the
+    texture format of the same texels have different names, which is no difference."""
+    source = ADDRESS + 0x100_0000
+    memory, read = texture_memory()
+    swizzle = (s.SOURCE_R, s.SOURCE_G, s.SOURCE_B, s.SOURCE_A)
+    green_clear = [
+        write(THREE_D, gpu.SET_COLOR_TARGET_A, source >> 32, source & 0xFFFFFFFF, 64, 32, A8B8G8R8, 0),
+        write(THREE_D, gpu.SET_COLOR_CLEAR_VALUE, *_floats(0.0, 1.0, 0.0, 1.0)),
+        write(THREE_D, gpu.CLEAR_SURFACE, 0x3C),
+    ]
+    note = "a rendered surface sampled with another size or format: its image is used as it is"
+    for width, noted in ((64, False), (32, True)):
+        header = texture_header(source, width, 32, 0, swizzle)
+        memory[TIC + 32 * 3 - MEMORY : TIC + 32 * 4 - MEMORY] = header
+        backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path / str(width), max_frames=1, read=read)
+        executor = run(backend, *green_clear, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
+        assert backend.counts == {"clears": 2, "draws": 1}, backend.summary()
+        assert backend.texture_counts == {"rendered surfaces sampled": 1}
+        assert (note in backend.notes) == noted
+        executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
+        black, green = bytes((0, 0, 0, 255)), bytes((0, 255, 0, 255))
+        rows = [black * 64] * 8 + [black * 16 + green * 32 + black * 16] * 16 + [black * 64] * 8
+        assert (tmp_path / str(width) / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
 
 
 def test_a_draw_whose_texture_pool_is_not_set_is_skipped(renderer):
