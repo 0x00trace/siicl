@@ -50,6 +50,9 @@ DRAW_INDEX_BUFFER = 0x17E0  # count
 DRAW_INDEX_BUFFER_INSTANCE_FIRST = (0x17E4, 0x17E8, 0x17EC)  # 32, 16 and 8 bit indices
 DRAW_INDEX_BUFFER_INSTANCE_SUBSEQUENT = (0x17F0, 0x17F4, 0x17F8)
 CLEAR_SURFACE = 0x19D0
+SET_CONSTANT_BUFFER_SELECTOR_A = 0x2380  # size; B and C hold the address
+LOAD_CONSTANT_BUFFER_OFFSET, LOAD_CONSTANT_BUFFER = 0x238C, 0x2390  # 16 load methods
+BIND_GROUP_CONSTANT_BUFFER, BIND_GROUPS = 0x2410, 5  # 32 bytes apart: VALID 0, SHADER_SLOT 8:4
 
 # Compute methods.
 SEND_PCAS_A = 0x2B4  # QMD address >> 8
@@ -129,6 +132,10 @@ class Draw:
     index_address: int = 0
     index_size: int = 0
     inline: tuple[int, ...] = ()  # indices sent in the pushbuffer
+    # The 3D engine's registers and bound constant buffers (group -> slot -> (address, size)) at
+    # the draw, for siicl.drawstate: live, so only good while the event is handled.
+    regs: dict[int, int] | None = field(default=None, compare=False, repr=False)
+    cbufs: dict[int, dict[int, tuple[int, int]]] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -212,6 +219,7 @@ class Engine3D(MacroEngine):
         self.begin: int | None = None  # the BEGIN word of the draw being built
         self.indexed = False
         self.inline: list[int] = []
+        self.cbufs: dict[int, dict[int, tuple[int, int]]] = {}  # bind group -> slot -> (address, size)
         self.actions.update(
             {
                 BEGIN: self._begin,
@@ -231,6 +239,34 @@ class Engine3D(MacroEngine):
         for methods in (DRAW_INDEX_BUFFER_INSTANCE_FIRST, DRAW_INDEX_BUFFER_INSTANCE_SUBSEQUENT):
             for size, method in zip((4, 2, 1), methods, strict=True):
                 self.actions[method] = lambda v, size=size: self._draw(True, v & 0xFFFF, v >> 16 & 0xFFF, v >> 28, size)
+        for i in range(16):
+            self.actions[LOAD_CONSTANT_BUFFER + 4 * i] = self._load_constant
+        for group in range(BIND_GROUPS):
+            self.actions[BIND_GROUP_CONSTANT_BUFFER + 32 * group] = lambda v, group=group: self._bind_constant(group, v)
+
+    def _selected(self) -> tuple[int, int]:
+        """(address, size) of the constant buffer the selector names."""
+        a = SET_CONSTANT_BUFFER_SELECTOR_A
+        return self._address(a + 4, a + 8), self.state(a) & 0x1FFFF
+
+    def _load_constant(self, value: int) -> None:
+        """A word written into the selected constant buffer at the load offset, which moves on."""
+        address, size = self._selected()
+        offset = self.state(LOAD_CONSTANT_BUFFER_OFFSET)
+        if offset + 4 > size or not self.executor.write(address + offset, struct.pack("<I", value)):
+            self.executor.once(
+                f"constant load {address:#x}",
+                f"constant buffer load at {address:#x}+{offset:#x} not written (size {size:#x})",
+            )
+        self.regs[LOAD_CONSTANT_BUFFER_OFFSET] = offset + 4
+
+    def _bind_constant(self, group: int, value: int) -> None:
+        slots = self.cbufs.setdefault(group, {})
+        slot = value >> 4 & 0x1F
+        if value & 1:
+            slots[slot] = self._selected()
+        else:
+            slots.pop(slot, None)
 
     def _address(self, upper: int, lower: int) -> int:
         return (self.state(upper) & 0xFF) << 32 | self.state(lower)
@@ -271,7 +307,9 @@ class Engine3D(MacroEngine):
             size = 1 << (self.state(SET_INDEX_BUFFER_E) & 3) if indexed else 0
         index = self._address(SET_INDEX_BUFFER_A, SET_INDEX_BUFFER_B) if indexed and not inline else 0
         instances = max(1, self.state(SET_INSTANCE_COUNT))
-        self.executor.event(Draw(topology, first, count, indexed, instances, index, size, inline))
+        self.executor.event(
+            Draw(topology, first, count, indexed, instances, index, size, inline, self.regs, self.cbufs)
+        )
 
     def _clear(self, value: int) -> None:
         target = SET_COLOR_TARGET_A + COLOR_TARGET_STRIDE * (value >> 6 & 0xF)
