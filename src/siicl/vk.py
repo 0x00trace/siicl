@@ -6,6 +6,9 @@ dispatches the grid and copies the results back into the launch's surfaces,
 the same way siicl.interp.run changes them. It calls the system's libvulkan
 through ctypes (pacman packages vulkan-icd-loader and a GPU driver), so it
 needs no Python packages.
+
+`Gpu` also creates objects that outlive a call (`create_image`, `host_buffer`)
+and runs one-off command buffers (`submit`, `barrier`) for siicl.vkdraw.
 """
 
 from __future__ import annotations
@@ -19,9 +22,20 @@ from siicl.interp import Launch, Surface
 from siicl.translate import STATUS_WORDS, Translation
 
 API_VERSION_1_2 = (1 << 22) | (2 << 12)
+API_VERSION_1_3 = (1 << 22) | (3 << 12)
 VALIDATION_LAYER = b"VK_LAYER_KHRONOS_validation"
 FEATURE_SHADER_INT64 = 40  # index in VkPhysicalDeviceFeatures
 FEATURE_COUNT = 55
+# optional VkPhysicalDeviceFeatures that draws use when the device has them
+OPTIONAL_FEATURES = {
+    "independentBlend": 3,
+    "depthClamp": 11,
+    "fillModeNonSolid": 13,
+    "multiViewport": 18,
+    "vertexPipelineStoresAndAtomics": 25,  # the translated shaders write their status buffer
+    "fragmentStoresAndAtomics": 26,
+    "shaderClipDistance": 37,  # vertex programs that write clip distances (draws with them are skipped without)
+}
 DEVICE_TYPE_DISCRETE = 2
 
 # Structure types
@@ -43,7 +57,32 @@ ACCESS_SHADER_READ, ACCESS_SHADER_WRITE, ACCESS_TRANSFER_READ, ACCESS_TRANSFER_W
 ACCESS_HOST_READ, ACCESS_HOST_WRITE = 0x2000, 0x4000
 QUEUE_COMPUTE = 0x2
 QUEUE_FAMILY_IGNORED = 0xFFFFFFFF
-ASPECT_COLOR = 0x1
+ASPECT_COLOR, ASPECT_DEPTH, ASPECT_STENCIL = 0x1, 0x2, 0x4
+IMAGE_TYPE_2D, IMAGE_TYPE_3D = 1, 2
+VIEW_TYPE_1D, VIEW_TYPE_2D, VIEW_TYPE_3D, VIEW_TYPE_CUBE, VIEW_TYPE_2D_ARRAY = 0, 1, 2, 3, 5
+IMAGE_CREATE_CUBE_COMPATIBLE = 0x10
+TILING_OPTIMAL = 0
+USAGE_TRANSFER_SRC, USAGE_TRANSFER_DST, USAGE_SAMPLED, USAGE_STORAGE = 0x1, 0x2, 0x4, 0x8
+USAGE_COLOR_ATTACHMENT, USAGE_DEPTH_STENCIL_ATTACHMENT = 0x10, 0x20
+PIPE_ALL_COMMANDS = 0x10000
+ACCESS_MEMORY_READ, ACCESS_MEMORY_WRITE = 0x8000, 0x10000
+FEATURE_COLOR_ATTACHMENT, FEATURE_DEPTH_STENCIL_ATTACHMENT = 0x80, 0x200  # VkFormatFeatureFlagBits
+FEATURE_BLIT_SRC, FEATURE_BLIT_DST, FEATURE_FILTER_LINEAR = 0x400, 0x800, 0x1000
+
+# Graphics (siicl.vkdraw)
+ST_VERTEX_INPUT, ST_INPUT_ASSEMBLY, ST_VIEWPORT_STATE, ST_RASTERIZATION, ST_MULTISAMPLE = 19, 20, 22, 23, 24
+ST_DEPTH_STENCIL, ST_COLOR_BLEND, ST_DYNAMIC_STATE, ST_GRAPHICS_PIPELINE, ST_SAMPLER = 25, 26, 27, 28, 31
+ST_RENDERING_INFO, ST_RENDERING_ATTACHMENT, ST_PIPELINE_RENDERING = 1000044000, 1000044001, 1000044002
+ST_DYNAMIC_RENDERING_FEATURES = 1000044003
+QUEUE_GRAPHICS = 0x1
+STAGE_VERTEX_BIT, STAGE_FRAGMENT_BIT, STAGE_ALL_GRAPHICS = 0x1, 0x10, 0x1F
+BIND_POINT_GRAPHICS = 0
+DESCRIPTOR_COMBINED_IMAGE_SAMPLER, DESCRIPTOR_UNIFORM_BUFFER = 1, 6
+LAYOUT_COLOR_ATTACHMENT, LAYOUT_DEPTH_STENCIL_ATTACHMENT, LAYOUT_SHADER_READ_ONLY = 2, 3, 5
+BUFFER_UNIFORM, BUFFER_INDEX, BUFFER_VERTEX = 0x10, 0x40, 0x80
+DYNAMIC_VIEWPORT, DYNAMIC_SCISSOR = 0, 1
+LOAD_OP_LOAD, STORE_OP_STORE = 0, 0
+INDEX_TYPE_UINT16, INDEX_TYPE_UINT32 = 0, 1
 TIMEOUT = 2
 
 IMAGE_KIND = {  # surface dimension -> (image type, view type)
@@ -362,7 +401,154 @@ SubmitInfo = _struct(
         ("pSignalSemaphores", c_void_p),
     ],
 )
+ImageCopy = _struct(
+    "ImageCopy",
+    [
+        ("srcSubresource", SubresourceLayers),
+        ("srcOffset", Offset3D),
+        ("dstSubresource", SubresourceLayers),
+        ("dstOffset", Offset3D),
+        ("extent", Extent3D),
+    ],
+)
+ImageBlit = _struct(
+    "ImageBlit",
+    [
+        ("srcSubresource", SubresourceLayers),
+        ("srcOffsets", Offset3D * 2),
+        ("dstSubresource", SubresourceLayers),
+        ("dstOffsets", Offset3D * 2),
+    ],
+)
+FormatProperties = _struct(
+    "FormatProperties",
+    [("linearTilingFeatures", c_uint32), ("optimalTilingFeatures", c_uint32), ("bufferFeatures", c_uint32)],
+)
 FenceCreateInfo = _struct("FenceCreateInfo", [("sType", c_int32), ("pNext", c_void_p), ("flags", c_uint32)])
+
+# -- graphics pipelines and dynamic rendering (siicl.vkdraw)
+
+_HEAD = [("sType", c_int32), ("pNext", c_void_p)]
+_FLAGS = _HEAD + [("flags", c_uint32)]
+DynamicRenderingFeatures = _struct("DynamicRenderingFeatures", _HEAD + [("dynamicRendering", c_uint32)])
+Offset2D = _struct("Offset2D", [("x", c_int32), ("y", c_int32)])
+Extent2D = _struct("Extent2D", [("width", c_uint32), ("height", c_uint32)])
+Rect2D = _struct("Rect2D", [("offset", Offset2D), ("extent", Extent2D)])
+Viewport = _struct("Viewport", [(n, c_float) for n in ("x", "y", "width", "height", "minDepth", "maxDepth")])
+VertexBindingDescription = _struct(
+    "VertexBindingDescription", [("binding", c_uint32), ("stride", c_uint32), ("inputRate", c_int32)]
+)
+VertexAttributeDescription = _struct(
+    "VertexAttributeDescription",
+    [("location", c_uint32), ("binding", c_uint32), ("format", c_int32), ("offset", c_uint32)],
+)
+VertexInputStateCreateInfo = _struct(
+    "VertexInputStateCreateInfo",
+    _FLAGS + [
+        ("vertexBindingDescriptionCount", c_uint32),
+        ("pVertexBindingDescriptions", POINTER(VertexBindingDescription)),
+        ("vertexAttributeDescriptionCount", c_uint32),
+        ("pVertexAttributeDescriptions", POINTER(VertexAttributeDescription)),
+    ],
+)  # fmt: skip
+InputAssemblyStateCreateInfo = _struct(
+    "InputAssemblyStateCreateInfo", _FLAGS + [("topology", c_int32), ("primitiveRestartEnable", c_uint32)]
+)
+ViewportStateCreateInfo = _struct(
+    "ViewportStateCreateInfo",
+    _FLAGS
+    + [("viewportCount", c_uint32), ("pViewports", c_void_p), ("scissorCount", c_uint32), ("pScissors", c_void_p)],
+)
+RasterizationStateCreateInfo = _struct(
+    "RasterizationStateCreateInfo",
+    _FLAGS + [
+        ("depthClampEnable", c_uint32), ("rasterizerDiscardEnable", c_uint32), ("polygonMode", c_int32),
+        ("cullMode", c_uint32), ("frontFace", c_int32), ("depthBiasEnable", c_uint32),
+        ("depthBiasConstantFactor", c_float), ("depthBiasClamp", c_float), ("depthBiasSlopeFactor", c_float),
+        ("lineWidth", c_float),
+    ],
+)  # fmt: skip
+MultisampleStateCreateInfo = _struct(
+    "MultisampleStateCreateInfo",
+    _FLAGS + [
+        ("rasterizationSamples", c_uint32), ("sampleShadingEnable", c_uint32), ("minSampleShading", c_float),
+        ("pSampleMask", c_void_p), ("alphaToCoverageEnable", c_uint32), ("alphaToOneEnable", c_uint32),
+    ],
+)  # fmt: skip
+StencilOpState = _struct(
+    "StencilOpState",
+    [
+        ("failOp", c_int32), ("passOp", c_int32), ("depthFailOp", c_int32), ("compareOp", c_int32),
+        ("compareMask", c_uint32), ("writeMask", c_uint32), ("reference", c_uint32),
+    ],
+)  # fmt: skip
+DepthStencilStateCreateInfo = _struct(
+    "DepthStencilStateCreateInfo",
+    _FLAGS + [
+        ("depthTestEnable", c_uint32), ("depthWriteEnable", c_uint32), ("depthCompareOp", c_int32),
+        ("depthBoundsTestEnable", c_uint32), ("stencilTestEnable", c_uint32), ("front", StencilOpState),
+        ("back", StencilOpState), ("minDepthBounds", c_float), ("maxDepthBounds", c_float),
+    ],
+)  # fmt: skip
+ColorBlendAttachmentState = _struct(
+    "ColorBlendAttachmentState",
+    [
+        ("blendEnable", c_uint32), ("srcColorBlendFactor", c_int32), ("dstColorBlendFactor", c_int32),
+        ("colorBlendOp", c_int32), ("srcAlphaBlendFactor", c_int32), ("dstAlphaBlendFactor", c_int32),
+        ("alphaBlendOp", c_int32), ("colorWriteMask", c_uint32),
+    ],
+)  # fmt: skip
+ColorBlendStateCreateInfo = _struct(
+    "ColorBlendStateCreateInfo",
+    _FLAGS + [
+        ("logicOpEnable", c_uint32), ("logicOp", c_int32), ("attachmentCount", c_uint32),
+        ("pAttachments", POINTER(ColorBlendAttachmentState)), ("blendConstants", c_float * 4),
+    ],
+)  # fmt: skip
+DynamicStateCreateInfo = _struct(
+    "DynamicStateCreateInfo", _FLAGS + [("dynamicStateCount", c_uint32), ("pDynamicStates", POINTER(c_int32))]
+)
+PipelineRenderingCreateInfo = _struct(
+    "PipelineRenderingCreateInfo",
+    _HEAD + [
+        ("viewMask", c_uint32), ("colorAttachmentCount", c_uint32), ("pColorAttachmentFormats", POINTER(c_int32)),
+        ("depthAttachmentFormat", c_int32), ("stencilAttachmentFormat", c_int32),
+    ],
+)  # fmt: skip
+GraphicsPipelineCreateInfo = _struct(
+    "GraphicsPipelineCreateInfo",
+    _FLAGS + [
+        ("stageCount", c_uint32), ("pStages", POINTER(ShaderStageCreateInfo)), ("pVertexInputState", c_void_p),
+        ("pInputAssemblyState", c_void_p), ("pTessellationState", c_void_p), ("pViewportState", c_void_p),
+        ("pRasterizationState", c_void_p), ("pMultisampleState", c_void_p), ("pDepthStencilState", c_void_p),
+        ("pColorBlendState", c_void_p), ("pDynamicState", c_void_p), ("layout", Handle), ("renderPass", Handle),
+        ("subpass", c_uint32), ("basePipelineHandle", Handle), ("basePipelineIndex", c_int32),
+    ],
+)  # fmt: skip
+RenderingAttachmentInfo = _struct(
+    "RenderingAttachmentInfo",
+    _HEAD + [
+        ("imageView", Handle), ("imageLayout", c_int32), ("resolveMode", c_uint32), ("resolveImageView", Handle),
+        ("resolveImageLayout", c_int32), ("loadOp", c_int32), ("storeOp", c_int32), ("clearValue", c_uint32 * 4),
+    ],
+)  # fmt: skip
+RenderingInfo = _struct(
+    "RenderingInfo",
+    _FLAGS + [
+        ("renderArea", Rect2D), ("layerCount", c_uint32), ("viewMask", c_uint32), ("colorAttachmentCount", c_uint32),
+        ("pColorAttachments", POINTER(RenderingAttachmentInfo)), ("pDepthAttachment", c_void_p),
+        ("pStencilAttachment", c_void_p),
+    ],
+)  # fmt: skip
+SamplerCreateInfo = _struct(
+    "SamplerCreateInfo",
+    _FLAGS + [
+        ("magFilter", c_int32), ("minFilter", c_int32), ("mipmapMode", c_int32), ("addressModeU", c_int32),
+        ("addressModeV", c_int32), ("addressModeW", c_int32), ("mipLodBias", c_float), ("anisotropyEnable", c_uint32),
+        ("maxAnisotropy", c_float), ("compareEnable", c_uint32), ("compareOp", c_int32), ("minLod", c_float),
+        ("maxLod", c_float), ("borderColor", c_int32), ("unnormalizedCoordinates", c_uint32),
+    ],
+)  # fmt: skip
 
 P = c_void_p  # pointer to a struct, passed with byref()
 _SIGNATURES = {
@@ -417,8 +603,37 @@ _SIGNATURES = {
     "vkDestroyFence": (c_void_p, Handle, P),
     "vkWaitForFences": (c_void_p, c_uint32, P, c_uint32, c_uint64),
     "vkQueueSubmit": (c_void_p, c_uint32, P, Handle),
+    "vkResetFences": (c_void_p, c_uint32, P),
+    "vkFreeCommandBuffers": (c_void_p, Handle, c_uint32, P),
+    "vkGetPhysicalDeviceFormatProperties": (c_void_p, c_int32, P),
+    "vkCmdClearColorImage": (c_void_p, Handle, c_int32, P, c_uint32, P),
+    "vkCmdClearDepthStencilImage": (c_void_p, Handle, c_int32, P, c_uint32, P),
+    "vkCmdCopyImage": (c_void_p, Handle, c_int32, Handle, c_int32, c_uint32, P),
+    "vkCmdBlitImage": (c_void_p, Handle, c_int32, Handle, c_int32, c_uint32, P, c_int32),
+    "vkGetPhysicalDeviceFeatures": (c_void_p, P),
+    "vkCreateGraphicsPipelines": (c_void_p, Handle, c_uint32, P, P, P),
+    "vkCreateSampler": (c_void_p, P, P, P),
+    "vkDestroySampler": (c_void_p, Handle, P),
+    "vkCmdBeginRendering": (c_void_p, P),
+    "vkCmdEndRendering": (c_void_p,),
+    "vkCmdSetViewport": (c_void_p, c_uint32, c_uint32, P),
+    "vkCmdSetScissor": (c_void_p, c_uint32, c_uint32, P),
+    "vkCmdBindVertexBuffers": (c_void_p, c_uint32, c_uint32, P, P),
+    "vkCmdBindIndexBuffer": (c_void_p, Handle, c_uint64, c_int32),
+    "vkCmdDraw": (c_void_p, c_uint32, c_uint32, c_uint32, c_uint32),
+    "vkCmdDrawIndexed": (c_void_p, c_uint32, c_uint32, c_uint32, c_int32, c_uint32),
 }
 _VOID = {
+    "vkGetPhysicalDeviceFeatures",
+    "vkDestroySampler",
+    "vkCmdBeginRendering",
+    "vkCmdEndRendering",
+    "vkCmdSetViewport",
+    "vkCmdSetScissor",
+    "vkCmdBindVertexBuffers",
+    "vkCmdBindIndexBuffer",
+    "vkCmdDraw",
+    "vkCmdDrawIndexed",
     "vkDestroyInstance",
     "vkGetPhysicalDeviceProperties",
     "vkGetPhysicalDeviceQueueFamilyProperties",
@@ -446,7 +661,18 @@ _VOID = {
     "vkCmdBindDescriptorSets",
     "vkCmdDispatch",
     "vkDestroyFence",
+    "vkFreeCommandBuffers",
+    "vkGetPhysicalDeviceFormatProperties",
+    "vkCmdClearColorImage",
+    "vkCmdClearDepthStencilImage",
+    "vkCmdCopyImage",
+    "vkCmdBlitImage",
 }
+
+
+# Entry points a Vulkan 1.2 loader does not export (Vulkan 1.3's dynamic rendering, used by draws). They
+# are looked up when first used, so that the compute runner works with such a loader.
+_LATE = {"vkCmdBeginRendering", "vkCmdEndRendering"}
 
 
 class _Vk:
@@ -454,14 +680,38 @@ class _Vk:
 
     def __init__(self) -> None:
         try:
-            lib = C.CDLL("libvulkan.so.1")
+            self._lib = C.CDLL("libvulkan.so.1")
         except OSError as err:
             raise VulkanError(f"libvulkan.so.1 not found ({err}); install vulkan-icd-loader") from err
-        for name, args in _SIGNATURES.items():
-            fn = getattr(lib, name)
-            fn.argtypes = list(args)
-            fn.restype = None if name in _VOID else c_int32
-            setattr(self, name[2:], fn)
+        for name in _SIGNATURES:
+            if name not in _LATE:
+                setattr(self, name[2:], self._function(name))
+
+    def _function(self, name: str):
+        fn = getattr(self._lib, name)
+        fn.argtypes = list(_SIGNATURES[name])
+        fn.restype = None if name in _VOID else c_int32
+        return fn
+
+    def __getattr__(self, attr: str):
+        """A function of _LATE, looked up at its first use; VulkanError when the loader lacks it."""
+        name = "vk" + attr
+        if name not in _LATE:
+            raise AttributeError(attr)
+        try:
+            fn = self._function(name)
+        except AttributeError:
+            raise VulkanError(f"libvulkan.so.1 has no {name}; it needs a Vulkan 1.3 loader") from None
+        setattr(self, attr, fn)
+        return fn
+
+    def has(self, name: str) -> bool:
+        """Whether the loader exports the function `name` ("vkCmdBeginRendering")."""
+        try:
+            getattr(self, name[2:])
+        except AttributeError, VulkanError:
+            return False
+        return True
 
 
 def _check(result: int, what: str) -> None:
@@ -478,13 +728,59 @@ class RunResult:
     mufu_dropped: int = 0  # logged MUFU results that didn't fit the log
 
 
+@dataclass(eq=False)
+class Image:
+    """A device-local image that outlives a call, and the layout its last command left it in."""
+
+    gpu: Gpu
+    format: int
+    extent: tuple[int, int, int]
+    levels: int
+    layers: int
+    handle: Handle | None = None
+    memory: Handle | None = None
+    layout: int = LAYOUT_UNDEFINED
+
+    def destroy(self) -> None:
+        vk, dev = self.gpu.vk, self.gpu.device
+        if self.handle is not None:
+            vk.DestroyImage(dev, self.handle, None)
+            self.handle = None
+        if self.memory is not None:
+            vk.FreeMemory(dev, self.memory, None)
+            self.memory = None
+
+
+@dataclass(eq=False)
+class HostBuffer:
+    """A mapped host-visible buffer that outlives a call."""
+
+    handle: Handle
+    address: int  # of the mapping
+    size: int
+    _cleanup: list
+
+    def write(self, data: bytes, offset: int = 0) -> None:
+        assert offset + len(data) <= self.size
+        C.memmove(self.address + offset, data, len(data))
+
+    def read(self, size: int, offset: int = 0) -> bytes:
+        assert offset + size <= self.size
+        return C.string_at(self.address + offset, size)
+
+    def destroy(self) -> None:
+        for f in reversed(self._cleanup):
+            f()
+        self._cleanup.clear()
+
+
 class Gpu:
     """A Vulkan device with a compute queue. Use as a context manager, or call close()."""
 
     def __init__(self, *, validation: bool = False) -> None:
         self.vk = vk = _Vk()
         self._alive: list = []  # objects that must outlive a call
-        app = ApplicationInfo(ST_APPLICATION_INFO, None, b"siicl", 1, b"siicl", 1, API_VERSION_1_2)
+        app = ApplicationInfo(ST_APPLICATION_INFO, None, b"siicl", 1, b"siicl", 1, API_VERSION_1_3)
         layers = (c_char_p * 1)(VALIDATION_LAYER)
         info = InstanceCreateInfo(ST_INSTANCE, None, 0, C.pointer(app), int(validation), layers, 0, None)
         self.instance = c_void_p()
@@ -499,23 +795,40 @@ class Gpu:
         for dev in devices:
             props = C.create_string_buffer(4096)
             vk.GetPhysicalDeviceProperties(dev, props)
-            dtype = struct.unpack_from("<I", props.raw, 16)[0]
+            vendor, _, dtype = struct.unpack_from("<III", props.raw, 8)
             name = props.raw[20:276].split(b"\0")[0].decode()
             if best is None or dtype == DEVICE_TYPE_DISCRETE:
-                best = (dev, name)
-        self.physical, self.name = best
+                best = (dev, name, vendor, struct.unpack_from("<I", props.raw, 0)[0])
+        self.physical, self.name, self.vendor, self.api_version = best  # vendor: the PCI vendor ID
         nfam = c_uint32()
         vk.GetPhysicalDeviceQueueFamilyProperties(self.physical, byref(nfam), None)
         families = (QueueFamilyProperties * nfam.value)()
         vk.GetPhysicalDeviceQueueFamilyProperties(self.physical, byref(nfam), families)
-        self.family = next(i for i, f in enumerate(families) if f.queueFlags & QUEUE_COMPUTE)
+        both = QUEUE_GRAPHICS | QUEUE_COMPUTE
+        self.family = next(
+            (i for i, f in enumerate(families) if f.queueFlags & both == both),
+            next(i for i, f in enumerate(families) if f.queueFlags & QUEUE_COMPUTE),
+        )
+        self.graphics = bool(families[self.family].queueFlags & QUEUE_GRAPHICS)
         self.memory = MemoryProperties()
         vk.GetPhysicalDeviceMemoryProperties(self.physical, byref(self.memory))
         priority = c_float(1.0)
         queue = DeviceQueueCreateInfo(ST_QUEUE, None, 0, self.family, 1, C.pointer(priority))
+        supported = (c_uint32 * FEATURE_COUNT)()
+        vk.GetPhysicalDeviceFeatures(self.physical, supported)
         features = (c_uint32 * FEATURE_COUNT)()
         features[FEATURE_SHADER_INT64] = 1
+        self.features = {name: bool(supported[i]) for name, i in OPTIONAL_FEATURES.items()}
+        for i in OPTIONAL_FEATURES.values():
+            features[i] = supported[i]
+        # dynamic rendering (core in 1.3) lets vkdraw draw without render passes and framebuffers
+        self.dynamic_rendering = (
+            self.graphics and self.api_version >= API_VERSION_1_3 and all(vk.has(name) for name in _LATE)
+        )
+        rendering = DynamicRenderingFeatures(ST_DYNAMIC_RENDERING_FEATURES, None, 1)
         dinfo = DeviceCreateInfo(ST_DEVICE, None, 0, 1, C.pointer(queue), 0, None, 0, None, C.pointer(features))
+        if self.dynamic_rendering:
+            dinfo.pNext = C.addressof(rendering)
         self.device = c_void_p()
         _check(vk.CreateDevice(self.physical, byref(dinfo), None, byref(self.device)), "vkCreateDevice")
         self.queue = c_void_p()
@@ -555,10 +868,10 @@ class Gpu:
         cleanup.append(lambda: self.vk.FreeMemory(self.device, mem, None))
         return mem
 
-    def _buffer(self, data: bytes, cleanup: list) -> tuple[Handle, int]:
+    def _buffer(self, data: bytes, cleanup: list, usage: int = BUFFER_USAGE) -> tuple[Handle, int]:
         """A host-visible buffer holding data; returns it and the address of its mapping."""
         vk, dev = self.vk, self.device
-        info = BufferCreateInfo(ST_BUFFER, None, 0, len(data), BUFFER_USAGE, 0, 0, None)
+        info = BufferCreateInfo(ST_BUFFER, None, 0, len(data), usage, 0, 0, None)
         buf = Handle()
         _check(vk.CreateBuffer(dev, byref(info), None, byref(buf)), "vkCreateBuffer")
         cleanup.append(lambda: vk.DestroyBuffer(dev, buf, None))
@@ -594,6 +907,97 @@ class Gpu:
         _check(vk.CreateImageView(dev, byref(vinfo), None, byref(view)), "vkCreateImageView")
         cleanup.append(lambda: vk.DestroyImageView(dev, view, None))
         return img, view, layers
+
+    # -- objects that outlive a call (siicl.vkdraw)
+
+    def format_features(self, vk_format: int) -> int:
+        """The VkFormatFeatureFlags of a format with optimal tiling."""
+        props = FormatProperties()
+        self.vk.GetPhysicalDeviceFormatProperties(self.physical, vk_format, byref(props))
+        return props.optimalTilingFeatures
+
+    def create_image(
+        self,
+        vk_format: int,
+        extent: tuple[int, int, int],
+        *,
+        levels: int = 1,
+        layers: int = 1,
+        usage: int,
+        flags: int = 0,
+        volume: bool = False,
+    ) -> Image:
+        """A device-local image in LAYOUT_UNDEFINED; 3D when the extent's depth is above 1 or
+        `volume` is set."""
+        vk, dev = self.vk, self.device
+        image_type = IMAGE_TYPE_3D if extent[2] > 1 or volume else IMAGE_TYPE_2D
+        info = ImageCreateInfo(
+            ST_IMAGE, None, flags, image_type, vk_format, Extent3D(*extent), levels, layers, 1, TILING_OPTIMAL, usage,
+            0, 0, None, LAYOUT_UNDEFINED,
+        )  # fmt: skip
+        image = Image(self, vk_format, extent, levels, layers)
+        handle = Handle()
+        _check(vk.CreateImage(dev, byref(info), None, byref(handle)), "vkCreateImage")
+        image.handle = handle
+        try:
+            reqs = MemoryRequirements()
+            vk.GetImageMemoryRequirements(dev, handle, byref(reqs))
+            mem = MemoryAllocateInfo(
+                ST_ALLOCATE, None, reqs.size, self._memory_type(reqs.memoryTypeBits, MEMORY_DEVICE_LOCAL)
+            )
+            image.memory = Handle()
+            _check(vk.AllocateMemory(dev, byref(mem), None, byref(image.memory)), "vkAllocateMemory")
+            _check(vk.BindImageMemory(dev, handle, image.memory, 0), "vkBindImageMemory")
+        except VulkanError:
+            image.destroy()
+            raise
+        return image
+
+    def host_buffer(self, size: int, *, usage: int = BUFFER_USAGE) -> HostBuffer:
+        """A host-visible, coherent buffer of `size` bytes, mapped; free it with destroy()."""
+        cleanup: list = []
+        buf, ptr = self._buffer(bytes(size), cleanup, usage)
+        return HostBuffer(buf, ptr, size, cleanup)
+
+    def submit(self, record, *, timeout: float = 120.0) -> None:
+        """Record one command buffer with record(cb), run it and wait for it."""
+        vk, dev = self.vk, self.device
+        info = CommandBufferAllocateInfo(ST_COMMAND_BUFFER, None, self.pool, 0, 1)
+        cb = c_void_p()
+        _check(vk.AllocateCommandBuffers(dev, byref(info), byref(cb)), "vkAllocateCommandBuffers")
+        cbs = (c_void_p * 1)(cb)
+        fence = Handle()
+        running = False  # submitted, and not seen to finish
+        try:
+            _check(vk.BeginCommandBuffer(cb, byref(CommandBufferBeginInfo(ST_BEGIN, None, 1, None))), "vkBegin")
+            record(cb)
+            _check(vk.EndCommandBuffer(cb), "vkEndCommandBuffer")
+            _check(vk.CreateFence(dev, byref(FenceCreateInfo(ST_FENCE, None, 0)), None, byref(fence)), "vkCreateFence")
+            submit = SubmitInfo(ST_SUBMIT, None, 0, None, None, 1, cbs, 0, None)
+            _check(vk.QueueSubmit(self.queue, 1, byref(submit), fence), "vkQueueSubmit")
+            running = True
+            result = vk.WaitForFences(dev, 1, byref(fence), 1, int(timeout * 1e9))
+            if result == TIMEOUT:
+                raise VulkanError(f"the GPU did not finish within {timeout:.0f} s")
+            _check(result, "vkWaitForFences")
+            running = False
+        finally:
+            if running:
+                # The work may still run: the fence and the command buffer are freed only once it is done.
+                vk.DeviceWaitIdle(dev)
+            if fence.value:
+                vk.DestroyFence(dev, fence, None)
+            vk.FreeCommandBuffers(dev, self.pool, 1, cbs)
+
+    def barrier(self, cb, image: Image, new_layout: int, aspect: int) -> None:
+        """Move all of image to new_layout, after every earlier command and before every later one."""
+        rng = SubresourceRange(aspect, 0, image.levels, 0, image.layers)
+        bar = ImageMemoryBarrier(
+            ST_IMAGE_BARRIER, None, ACCESS_MEMORY_WRITE, ACCESS_MEMORY_READ | ACCESS_MEMORY_WRITE,
+            image.layout, new_layout, QUEUE_FAMILY_IGNORED, QUEUE_FAMILY_IGNORED, image.handle, rng,
+        )  # fmt: skip
+        self.vk.CmdPipelineBarrier(cb, PIPE_ALL_COMMANDS, PIPE_ALL_COMMANDS, 0, 0, None, 0, None, 1, byref(bar))
+        image.layout = new_layout
 
     # -- running
 
@@ -680,61 +1084,53 @@ class Gpu:
             w.dstSet = dset
         vk.UpdateDescriptorSets(dev, len(writes), warr, 0, None)
 
-        cb_info = CommandBufferAllocateInfo(ST_COMMAND_BUFFER, None, self.pool, 0, 1)
-        cb = c_void_p()
-        _check(vk.AllocateCommandBuffers(dev, byref(cb_info), byref(cb)), "vkAllocateCommandBuffers")
-        begin = CommandBufferBeginInfo(ST_BEGIN, None, 1, None)
-        _check(vk.BeginCommandBuffer(cb, byref(begin)), "vkBeginCommandBuffer")
+        def record(cb) -> None:
+            def image_barrier(img, layers, src, dst, old, new, src_stage, dst_stage):
+                bar = ImageMemoryBarrier(
+                    ST_IMAGE_BARRIER, None, src, dst, old, new, QUEUE_FAMILY_IGNORED, QUEUE_FAMILY_IGNORED, img,
+                    SubresourceRange(ASPECT_COLOR, 0, 1, 0, layers),
+                )  # fmt: skip
+                vk.CmdPipelineBarrier(cb, src_stage, dst_stage, 0, 0, None, 0, None, 1, byref(bar))
 
-        def image_barrier(img, layers, src, dst, old, new, src_stage, dst_stage):
-            bar = ImageMemoryBarrier(
-                ST_IMAGE_BARRIER, None, src, dst, old, new, QUEUE_FAMILY_IGNORED, QUEUE_FAMILY_IGNORED, img,
-                SubresourceRange(ASPECT_COLOR, 0, 1, 0, layers),
-            )  # fmt: skip
-            vk.CmdPipelineBarrier(cb, src_stage, dst_stage, 0, 0, None, 0, None, 1, byref(bar))
+            def region(surface, dim, layers):
+                depth = 1 if dim.endswith("ARRAY") else surface.depth
+                sub = SubresourceLayers(ASPECT_COLOR, 0, 0, layers)
+                return BufferImageCopy(0, 0, 0, sub, Offset3D(0, 0, 0), Extent3D(surface.width, surface.height, depth))
 
-        def region(surface, dim, layers):
-            depth = 1 if dim.endswith("ARRAY") else surface.depth
-            sub = SubresourceLayers(ASPECT_COLOR, 0, 0, layers)
-            return BufferImageCopy(0, 0, 0, sub, Offset3D(0, 0, 0), Extent3D(surface.width, surface.height, depth))
+            host = MemoryBarrier(ST_MEMORY_BARRIER, None, ACCESS_HOST_WRITE, ACCESS_TRANSFER_READ | ACCESS_SHADER_READ)
+            vk.CmdPipelineBarrier(cb, PIPE_HOST, PIPE_TRANSFER | PIPE_COMPUTE, 0, 1, byref(host), 0, None, 0, None)
+            for img, layers, surface, dim, staging, _, _ in images:
+                image_barrier(
+                    img,
+                    layers,
+                    0,
+                    ACCESS_TRANSFER_WRITE,
+                    LAYOUT_UNDEFINED,
+                    LAYOUT_TRANSFER_DST,
+                    PIPE_TOP,
+                    PIPE_TRANSFER,
+                )
+                r = region(surface, dim, layers)
+                vk.CmdCopyBufferToImage(cb, staging, img, LAYOUT_TRANSFER_DST, 1, byref(r))
+                image_barrier(
+                    img, layers, ACCESS_TRANSFER_WRITE, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE,
+                    LAYOUT_TRANSFER_DST, LAYOUT_GENERAL, PIPE_TRANSFER, PIPE_COMPUTE,
+                )  # fmt: skip
+            vk.CmdBindPipeline(cb, BIND_POINT_COMPUTE, pipeline)
+            vk.CmdBindDescriptorSets(cb, BIND_POINT_COMPUTE, pipeline_layout, 0, 1, byref(dset), 0, None)
+            vk.CmdDispatch(cb, *launch.grid)
+            for img, layers, surface, dim, staging, _, _ in images:
+                image_barrier(
+                    img, layers, ACCESS_SHADER_WRITE, ACCESS_TRANSFER_READ,
+                    LAYOUT_GENERAL, LAYOUT_TRANSFER_SRC, PIPE_COMPUTE, PIPE_TRANSFER,
+                )  # fmt: skip
+                r = region(surface, dim, layers)
+                vk.CmdCopyImageToBuffer(cb, img, LAYOUT_TRANSFER_SRC, staging, 1, byref(r))
+            done = MemoryBarrier(ST_MEMORY_BARRIER, None, ACCESS_SHADER_WRITE | ACCESS_TRANSFER_WRITE, ACCESS_HOST_READ)
+            vk.CmdPipelineBarrier(cb, PIPE_COMPUTE | PIPE_TRANSFER, PIPE_HOST, 0, 1, byref(done), 0, None, 0, None)
 
-        host = MemoryBarrier(ST_MEMORY_BARRIER, None, ACCESS_HOST_WRITE, ACCESS_TRANSFER_READ | ACCESS_SHADER_READ)
-        vk.CmdPipelineBarrier(cb, PIPE_HOST, PIPE_TRANSFER | PIPE_COMPUTE, 0, 1, byref(host), 0, None, 0, None)
-        for img, layers, surface, dim, staging, _, _ in images:
-            image_barrier(
-                img, layers, 0, ACCESS_TRANSFER_WRITE, LAYOUT_UNDEFINED, LAYOUT_TRANSFER_DST, PIPE_TOP, PIPE_TRANSFER
-            )
-            r = region(surface, dim, layers)
-            vk.CmdCopyBufferToImage(cb, staging, img, LAYOUT_TRANSFER_DST, 1, byref(r))
-            image_barrier(
-                img, layers, ACCESS_TRANSFER_WRITE, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE,
-                LAYOUT_TRANSFER_DST, LAYOUT_GENERAL, PIPE_TRANSFER, PIPE_COMPUTE,
-            )  # fmt: skip
-        vk.CmdBindPipeline(cb, BIND_POINT_COMPUTE, pipeline)
-        vk.CmdBindDescriptorSets(cb, BIND_POINT_COMPUTE, pipeline_layout, 0, 1, byref(dset), 0, None)
-        vk.CmdDispatch(cb, *launch.grid)
-        for img, layers, surface, dim, staging, _, _ in images:
-            image_barrier(
-                img, layers, ACCESS_SHADER_WRITE, ACCESS_TRANSFER_READ,
-                LAYOUT_GENERAL, LAYOUT_TRANSFER_SRC, PIPE_COMPUTE, PIPE_TRANSFER,
-            )  # fmt: skip
-            r = region(surface, dim, layers)
-            vk.CmdCopyImageToBuffer(cb, img, LAYOUT_TRANSFER_SRC, staging, 1, byref(r))
-        done = MemoryBarrier(ST_MEMORY_BARRIER, None, ACCESS_SHADER_WRITE | ACCESS_TRANSFER_WRITE, ACCESS_HOST_READ)
-        vk.CmdPipelineBarrier(cb, PIPE_COMPUTE | PIPE_TRANSFER, PIPE_HOST, 0, 1, byref(done), 0, None, 0, None)
-        _check(vk.EndCommandBuffer(cb), "vkEndCommandBuffer")
-
-        fence_info = FenceCreateInfo(ST_FENCE, None, 0)
-        fence = Handle()
-        _check(vk.CreateFence(dev, byref(fence_info), None, byref(fence)), "vkCreateFence")
-        cleanup.append(lambda: vk.DestroyFence(dev, fence, None))
-        cbs = (c_void_p * 1)(cb)
-        submit = SubmitInfo(ST_SUBMIT, None, 0, None, None, 1, cbs, 0, None)
-        _check(vk.QueueSubmit(self.queue, 1, byref(submit), fence), "vkQueueSubmit")
-        result = vk.WaitForFences(dev, 1, byref(fence), 1, int(timeout * 1e9))
-        if result == TIMEOUT:
-            raise VulkanError(f"the GPU did not finish within {timeout:.0f} s")
-        _check(result, "vkWaitForFences")
+        # submit() frees the command buffer and the fence once the work is done, as each run makes new ones.
+        self.submit(record, timeout=timeout)
 
         for _, _, surface, _, _, ptr, size in images:
             surface.data = list(struct.unpack(f"<{size // 4}I", C.string_at(ptr, size)))

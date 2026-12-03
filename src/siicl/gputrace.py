@@ -1,0 +1,173 @@
+"""A debugging trace of the Vulkan backend, off unless SIICL_GPU_TRACE names a folder.
+
+trace.log gets a line for each clear, draw and present. For the presents SIICL_GPU_TRACE_PRESENTS
+names ("first-last", from 1; the first one when not set), each render target is also written as a
+PNG when a pass stops writing it, and each uploaded texture when it is uploaded, with the minimum,
+mean and maximum of each channel in the log. The folder holds images of a game, so a folder inside
+the repository is refused (siicl.paths.OutputPathError), and so is a trace.log that is a link, which
+the trace would write through as it goes. A PNG replaces a link of its name rather than following it.
+"""
+
+from __future__ import annotations
+
+import os
+import struct
+from pathlib import Path
+
+from siicl import paths, png, surfaces
+from siicl.surfaces import SurfaceDesc
+
+MAX_SIDE = 960  # larger images are written with every nth pixel
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)  # POSIX: opening a link fails; Windows has no such flag
+
+# Vulkan format -> (struct code of a channel, channels, value of 1.0, order of the channels as RGBA)
+_CHANNELS = {
+    surfaces.VK_R8_UNORM: ("B", 1, 255, (0,)),
+    surfaces.VK_R8G8_UNORM: ("B", 2, 255, (0, 1)),
+    surfaces.VK_R8G8B8A8_UNORM: ("B", 4, 255, (0, 1, 2, 3)),
+    surfaces.VK_R8G8B8A8_SRGB: ("B", 4, 255, (0, 1, 2, 3)),
+    surfaces.VK_B8G8R8A8_UNORM: ("B", 4, 255, (2, 1, 0, 3)),
+    surfaces.VK_B8G8R8A8_SRGB: ("B", 4, 255, (2, 1, 0, 3)),
+    surfaces.VK_R16_UNORM: ("H", 1, 65535, (0,)),
+    surfaces.VK_R16_SFLOAT: ("e", 1, 1, (0,)),
+    surfaces.VK_R16G16_SFLOAT: ("e", 2, 1, (0, 1)),
+    surfaces.VK_R16G16B16A16_UNORM: ("H", 4, 65535, (0, 1, 2, 3)),
+    surfaces.VK_R16G16B16A16_SFLOAT: ("e", 4, 1, (0, 1, 2, 3)),
+    surfaces.VK_R32_SFLOAT: ("f", 1, 1, (0,)),
+    surfaces.VK_R32G32_SFLOAT: ("f", 2, 1, (0, 1)),
+    surfaces.VK_R32G32B32A32_SFLOAT: ("f", 4, 1, (0, 1, 2, 3)),
+    surfaces.VK_D32_SFLOAT: ("f", 1, 1, (0,)),
+    surfaces.VK_D16_UNORM: ("H", 1, 65535, (0,)),
+}
+_PACKED = {  # Vulkan format -> bits of each channel of a 32-bit texel, from the low bit, as RGBA
+    surfaces.VK_A2B10G10R10_UNORM_PACK32: (10, 10, 10, 2),
+    surfaces.VK_X8_D24_UNORM_PACK32: (24,),
+    surfaces.VK_D24_UNORM_S8_UINT: (24, 8),
+}
+
+
+def _ufloat(bits: int, mantissa: int) -> float:
+    """The value of an unsigned float of a 5-bit exponent and `mantissa` mantissa bits."""
+    exponent, fraction = bits >> mantissa, bits & (1 << mantissa) - 1
+    if exponent == 0:
+        return fraction / (1 << mantissa) * 2.0**-14
+    return (1 + fraction / (1 << mantissa)) * 2.0 ** (exponent - 15) if exponent < 31 else 65504.0
+
+
+def texels(data: bytes, desc: SurfaceDesc, width: int, height: int, step: int) -> list[tuple[float, ...]] | None:
+    """Every `step`th texel of every `step`th row of linear texels, as channel values in RGBA order
+    where 1.0 is full, or None for a format that is not decoded."""
+    vk_format, size, out = desc.format.vk, desc.format.bytes, []
+    if desc.format.compressed or size * width * height > len(data):
+        return None
+    for y in range(0, height, step):
+        row = data[y * width * size : (y + 1) * width * size]
+        if vk_format in _CHANNELS:
+            code, channels, one, order = _CHANNELS[vk_format]
+            values = struct.unpack(f"<{width * channels}{code}", row)
+            out += [tuple(values[x * channels + c] / one for c in order) for x in range(0, width, step)]
+        elif vk_format in _PACKED:
+            for x in range(0, width, step):
+                (word,) = struct.unpack_from("<I", row, x * 4)
+                texel = []
+                for bits in _PACKED[vk_format]:
+                    texel.append((word & (1 << bits) - 1) / ((1 << bits) - 1))
+                    word >>= bits
+                out.append(tuple(texel))
+        elif vk_format == surfaces.VK_B10G11R11_UFLOAT_PACK32:
+            for x in range(0, width, step):
+                (word,) = struct.unpack_from("<I", row, x * 4)
+                out.append((_ufloat(word & 0x7FF, 6), _ufloat(word >> 11 & 0x7FF, 6), _ufloat(word >> 22, 5)))
+        else:
+            return None
+    return out
+
+
+def _byte(value: float) -> int:
+    return 0 if value != value or value <= 0 else 255 if value >= 1 else int(value * 255 + 0.5)
+
+
+class Trace:
+    def __init__(self, folder: Path, renderer, presents: tuple[int, int] = (1, 1)) -> None:
+        self.folder, self.renderer, self.presents = paths.ensure_outside_repo(Path(folder)), renderer, presents
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.log = open(
+            self.log_path(self.folder), "w", opener=lambda path, flags: os.open(path, flags | _NOFOLLOW, 0o666)
+        )
+        self.index, self.present = 0, 1
+        self.pending: dict[tuple, SurfaceDesc] = {}  # the targets of the pass being drawn
+
+    @staticmethod
+    def log_path(folder: Path) -> Path:
+        """The trace.log of folder; refused when it is a link. The trace writes it line by line, so it
+        can't write a new file and replace the link with it, as it does the PNGs."""
+        log = folder / "trace.log"
+        if paths.is_link(log):
+            raise paths.OutputPathError(f"{log} is a link; siicl writes only to a file of its own")
+        return log
+
+    @staticmethod
+    def folder_from_environment() -> Path | None:
+        """The folder SIICL_GPU_TRACE names, or None; refused inside the repository, or when its
+        trace.log is a link."""
+        folder = os.environ.get("SIICL_GPU_TRACE")
+        if not folder:
+            return None
+        folder = paths.ensure_outside_repo(Path(folder))
+        Trace.log_path(folder)
+        return folder
+
+    @classmethod
+    def from_environment(cls, renderer) -> Trace | None:
+        folder = cls.folder_from_environment()
+        if folder is None:
+            return None
+        first, _, last = os.environ.get("SIICL_GPU_TRACE_PRESENTS", "1").partition("-")
+        return cls(folder, renderer, (int(first), int(last or first)))
+
+    @property
+    def images(self) -> bool:
+        return self.presents[0] <= self.present <= self.presents[1]
+
+    def line(self, text: str) -> None:
+        self.index += 1
+        self.log.write(f"{self.index:06d} f{self.present} {text}\n")
+
+    def targets(self, descs: list[SurfaceDesc]) -> None:
+        """Say which surfaces the next clear or draw writes: the ones a pass has stopped writing are dumped."""
+        now = {self.renderer.key(d): d for d in descs}
+        if set(now) != set(self.pending):
+            self.flush()
+        self.pending = now
+
+    def flush(self) -> None:
+        for desc in self.pending.values():
+            self.dump(desc, "target")
+        self.pending = {}
+
+    def dump(self, desc: SurfaceDesc, what: str) -> None:
+        """Write a surface's first level and layer as a PNG, and its channel statistics in the log."""
+        if not self.images:
+            return
+        name = f"{self.index:06d}-f{self.present}-{what}-{desc.address:x}-{desc.format.name}-{desc.width}x{desc.height}"
+        step = -(-max(desc.width, desc.height) // MAX_SIDE)
+        values = texels(self.renderer.read_back(desc), desc, desc.width, desc.height, step)
+        if not values:
+            self.log.write(f"       {name}: not decoded\n")
+            return
+        n, stats = len(values[0]), []
+        for c in range(n):
+            channel = [v[c] for v in values]
+            stats.append(f"{min(channel):.4g}/{sum(channel) / len(channel):.4g}/{max(channel):.4g}")
+        self.log.write(f"       {name}.png min/mean/max {' '.join(stats)}\n")
+        rgb = b"".join(bytes(_byte(v[c if c < n else 0]) for c in range(3)) for v in values)
+        png.write(self.folder / f"{name}.png", -(-desc.width // step), -(-desc.height // step), rgb, channels=3)
+
+    def presented(self, text: str) -> None:
+        self.flush()
+        self.line(f"present {text}")
+        self.log.flush()
+        self.present += 1
+
+    def close(self) -> None:
+        self.log.close()

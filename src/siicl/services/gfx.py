@@ -12,20 +12,55 @@ number and by what the sample sends:
 - 1501, 1502: no arguments (from `nn::gsv::shim::detail::InitializeInterModuleImageContext`)
 - 1402: no arguments; the response carries one handle, a session for the GPU driver service
   (`nn::nvsrv`)
+- 1201, 1203: no arguments (the chat library, `nn::chat::gsv`, initializing and finalizing)
+- 601, 603: no arguments (the camera library, `nn::camera::sdk`, creating and destroying its context)
+- 602: a u64 (1 in the sample); the response carries one handle, a session for the camera service
+- 1202: no arguments; the response carries one handle, the chat library's session
+- 1510: an image preference (64 bytes) and a u32; the response carries the image's size and alignment
+- 435: the same arguments; the response carries the image's size
+- 111, 423: create a native memory object and bind it to a range of memory (for each window image)
+- 429: create an image in a native memory object; the response carries the image's number
+- 315: the image's number and a u32, after 429
 """
 
 from __future__ import annotations
 
 import struct
 
+from siicl import gpuvk
 from siicl.kernel import Event
 from siicl.services.base import Call, Service, Session, command
 from siicl.services.nv import NvService
+from siicl.services.nv import state as nv_state
 
-# The header the supervisor writes at the start of the read-only transfer memory of command 204:
-# 1, a value, a size below 0x1000, then offsets into the read-only memory (3rd, 5th and 7th words
-# after the size) and into the read-write memory (4th and 6th). The values are guesses for now.
-QUEUE_HEADER = (1, 0, 0x800, 0x40, 0x0, 0x80, 0x40, 0x1000)
+# The header the supervisor writes at the start of the read-only transfer memory of command 204, which
+# the SDK's syncpoint library reads: 1 (checked), a word the library keeps, the number of syncpoints,
+# then where its arrays are. The 3rd, 5th and 7th words after the count are offsets into the read-only
+# memory: the syncpoint values (a u64 each), the summary bits the supervisor acknowledged and the
+# request bits it acknowledged. The 4th and 6th are offsets into the read-write memory: the summary
+# bits the client sets (a bit per group of 64 syncpoints) and its request bits (a bit per syncpoint).
+# The library supports fewer than 64 * 63 syncpoints; siicl lays out 256 so the arrays don't overlap.
+SYNCPOINT_COUNT = 0x100
+SYNCPOINT_VALUES, ACK_SUMMARY, ACK_BITS = 0x40, 0x1000, 0x1100  # in the read-only memory
+REQUEST_SUMMARY, REQUEST_BITS = 0x0, 0x40  # in the read-write memory
+QUEUE_HEADER = (1, 0, SYNCPOINT_COUNT, SYNCPOINT_VALUES, REQUEST_SUMMARY, ACK_SUMMARY, REQUEST_BITS, ACK_BITS)
+
+# What command 1510 assumes of every window image until siicl knows the formats (see there).
+IMAGE_BYTES_PER_PIXEL = 4
+IMAGE_ALIGNMENT = 0x1000
+
+
+def image_size(call: Call) -> int:
+    """Reads the image preference and the u32 of commands 1510 and 435, and returns the size siicl
+    gives such an image: 4 bytes a pixel in the GPU's block-linear layout, rows of 64-byte multiples
+    and the height rounded up to 128 rows, times the u32 (see command 1510)."""
+    words = call.args("16II")
+    extent, image_format, usage, count = words[2], words[4], words[5], words[16]
+    width, height = (extent & 0xFFFF) + 1, (extent >> 16) + 1
+    size = -(-width * IMAGE_BYTES_PER_PIXEL // 64) * 64 * -(-height // 128) * 128 * max(count, 1)
+    call.note(f"{width}x{height}, format {image_format}, usage {usage:#x}, {count} -> {size:#x}")
+    return size
+
 
 # The partitions of the GPU address space the supervisor reports. NVN reserves the GPU addresses that
 # mirror the CPU's (the 39-bit address space from 128 MiB) in the user partition, and then allocates
@@ -41,6 +76,49 @@ class SupervisorObject(Service):
     def __init__(self, process, number: int) -> None:
         super().__init__(process)
         self.name = f"gsv object from command {number}"
+
+
+class SyncpointDoorbell(Event):
+    """The event a syncpoint client signals to ask the supervisor about the syncpoints it waits on."""
+
+    def __init__(self, queue: SyncpointQueue) -> None:
+        super().__init__("syncpoint doorbell")
+        self.queue = queue
+
+    def signal(self, process) -> None:
+        self.queue.answer()
+
+
+class SyncpointQueue:
+    """The syncpoint state the supervisor shares with the SDK's syncpoint library (command 204).
+
+    The library reads a syncpoint's value from the read-only memory. When the value hasn't reached
+    what it waits for, it flips the syncpoint's request bit and its group's summary bit in the
+    read-write memory, signals the doorbell and waits on the reply event until the supervisor's
+    acknowledged bit equals its request bit, then reads the value again. siicl keeps the values
+    current from the GPU channels' syncpoints and acknowledges every request at once."""
+
+    def __init__(self, process, shared, server) -> None:
+        self.process, self.shared, self.server = process, shared, server
+        self.groups = (SYNCPOINT_COUNT + 0x40) // 64 - 1
+        self.reply = Event("syncpoint reply")
+        self.doorbell = SyncpointDoorbell(self)
+        self.answers = 0
+        self.process.cpu.write(server.address, struct.pack("<8I", *QUEUE_HEADER))
+        self.publish()
+
+    def publish(self) -> None:
+        values = nv_state(self.process)["syncpoints"][:SYNCPOINT_COUNT]
+        self.process.cpu.write(self.server.address + SYNCPOINT_VALUES, struct.pack(f"<{len(values)}Q", *values))
+
+    def answer(self) -> None:
+        cpu = self.process.cpu
+        self.publish()
+        requests = cpu.read(self.shared.address + REQUEST_BITS, 8 * self.groups)
+        cpu.write(self.server.address + ACK_BITS, requests)
+        cpu.write(self.server.address + ACK_SUMMARY, cpu.read(self.shared.address + REQUEST_SUMMARY, 8))
+        self.answers += 1
+        self.reply.signal(self.process)
 
 
 class Session202(Service):
@@ -60,6 +138,92 @@ class Session202(Service):
         return 0
 
 
+class ChatSession(Service):
+    """The session supervisor command 1202 hands out for the chat library (`nn::chat::gsv`). It speaks
+    TIPC. Its client reads a number from command 1 (it must be below 0x400) and sends it with command
+    11, which returns an event's readable side. siicl answers 0 and never signals the event. Command
+    103 sends a name of up to 8 bytes and the index of a slot the client has taken from a bitmap; the
+    client reads only the result."""
+
+    name = "gsv chat session"
+
+    def __init__(self, process) -> None:
+        super().__init__(process)
+        self.events: dict[int, Event] = {}
+
+    @command(1, "command 1")
+    def Command1(self, call: Call) -> int:
+        call.push("I", 0)
+        return 0
+
+    @command(11, "command 11 (event)")
+    def Command11(self, call: Call) -> int:
+        index = call.arg("I")
+        call.note(f"{index}")
+        self.events.setdefault(index, Event(f"gsv chat event {index}"))
+        call.move(self.events[index].readable)
+        return 0
+
+    @command(103, "command 103")
+    def Command103(self, call: Call) -> int:
+        name, index = call.args("8sI")
+        call.note(f"{name.rstrip(b'\0').decode('ascii', 'replace')!r}, slot {index}")
+        return 0
+
+
+RESULT_NO_CAMERA_DEVICE = 0x7C4  # camera module (452), description 3: no camera is connected
+
+
+class CameraUserInterface(Service):
+    """The session supervisor command 602 hands out, the camera library's context. Its client is a CMIF
+    proxy of `nn::camera::UserInterface`. siicl learns its commands as the sample sends them."""
+
+    name = "camera UserInterface"
+
+    def __init__(self, process) -> None:
+        super().__init__(process)
+        self.connection_event: Event | None = None
+
+    @command(3, "command 3 (open by name)")
+    def OpenByName(self, call: Call) -> int:
+        """`nn::camera::Initialize` sends a 16-byte name ("Default", zero-padded) and keeps the u64 of the
+        response in a global, the camera library's number for the client. The client also accepts one
+        error code here and goes on uninitialized, but siicl answers as a console whose camera service
+        is there, with no camera in use: success and the number 1."""
+        name = call.args("16s")[0].rstrip(b"\0").decode("ascii", "replace")
+        call.note(f"{name!r}")
+        call.push("Q", 1)
+        return 0
+
+    @command(4, "command 4 (close)")
+    def Close(self, call: Call) -> int:
+        """`nn::camera::Finalize` sends the client's number from command 3 and reads only the result."""
+        (client,) = call.args("Q")
+        call.note(f"client {client}")
+        return 0
+
+    @command(21, "command 21 (device connection event)")
+    def GetDeviceConnectionChangedEvent(self, call: Call) -> int:
+        """`nn::camera::GetDeviceConnectionChangedEvent` sends the client's number from command 3 and attaches
+        the handle of the response to a system event. No camera is ever connected, so siicl never signals it."""
+        (client,) = call.args("Q")
+        call.note(f"client {client}")
+        if self.connection_event is None:
+            self.connection_event = Event("camera connection event")
+        call.copy(self.connection_event.readable)
+        return 0
+
+    @command(29, "command 29 (query device connection)")
+    def QueryDeviceConnection(self, call: Call) -> int:
+        """`nn::camera::QueryDeviceConnection` sends a 40-byte device request and the client's number, and
+        reads only the result. The library passes three error codes back to its caller instead of aborting;
+        siicl answers the one a console gives when no camera is connected (camera module 452, description 3),
+        which makes the game go on without a camera."""
+        request, client = call.args("40sQ")
+        call.note(f"client {client}, request {request.hex()}")
+        return RESULT_NO_CAMERA_DEVICE
+
+
 class GpuMemory:
     """What the game has made GPU-accessible, and where it is mapped in each GPU address space."""
 
@@ -74,8 +238,25 @@ class GpuMemory:
         self.handles[handle] = (address, size)
         return handle
 
+    def destroy(self, handle: int) -> None:
+        self.handles.pop(handle, None)
+
     def map(self, space: int, gpu_address: int, size: int, handle: int, offset: int) -> None:
         self.mappings.setdefault(space, {})[gpu_address] = (size, handle, offset)
+
+    def unmap(self, space: int, gpu_address: int, size: int) -> None:
+        """Unmaps a range of GPU addresses, keeping the parts of mappings outside it."""
+        mappings = self.mappings.get(space, {})
+        end = gpu_address + size
+        for start, (msize, handle, offset) in list(mappings.items()):
+            mend = start + msize
+            if mend <= gpu_address or start >= end:
+                continue
+            del mappings[start]
+            if start < gpu_address:
+                mappings[start] = (gpu_address - start, handle, offset)
+            if mend > end:
+                mappings[end] = (mend - end, handle, offset + end - start)
 
     def cpu_address(self, space: int, gpu_address: int) -> int | None:
         """The CPU address a GPU address maps to, or None."""
@@ -83,6 +264,49 @@ class GpuMemory:
             if start <= gpu_address < start + size and handle in self.handles:
                 return self.handles[handle][0] + offset + gpu_address - start
         return None
+
+    def extent(self, space: int, gpu_address: int) -> tuple[int, int] | None:
+        """The CPU address of a GPU address and the bytes its mapping covers from there, or None."""
+        for start, (size, handle, offset) in self.mappings.get(space, {}).items():
+            if start <= gpu_address < start + size and handle in self.handles:
+                return self.handles[handle][0] + offset + gpu_address - start, start + size - gpu_address
+        return None
+
+    def read(self, cpu, gpu_address: int, size: int, space: int | None = None) -> bytes | None:
+        """The bytes at a GPU address, read through the CPU's memory, or None if any of them is not
+        mapped. Without a space, siicl uses the first space that maps the start: it does not yet know
+        which space an nvhost-as-gpu address space is."""
+        if space is None:
+            space = next((s for s in sorted(self.mappings) if self.extent(s, gpu_address)), None)
+            if space is None:
+                return None
+        out = bytearray()
+        while len(out) < size:
+            extent = self.extent(space, gpu_address + len(out))
+            if extent is None:
+                return None
+            address, available = extent
+            out += cpu.read(address, min(available, size - len(out)))
+        return bytes(out)
+
+    def write(self, cpu, gpu_address: int, data: bytes, space: int | None = None) -> bool:
+        """Writes bytes at a GPU address through the CPU's memory, as read() reads them. Returns False,
+        and writes nothing, if any of them is not mapped."""
+        if space is None:
+            space = next((s for s in sorted(self.mappings) if self.extent(s, gpu_address)), None)
+            if space is None:
+                return False
+        pieces, done = [], 0
+        while done < len(data):
+            extent = self.extent(space, gpu_address + done)
+            if extent is None:
+                return False
+            address, available = extent
+            pieces.append((address, data[done : done + available]))
+            done += len(pieces[-1][1])
+        for address, piece in pieces:
+            cpu.write(address, piece)
+        return True
 
 
 def gpu_memory(process) -> GpuMemory:
@@ -108,6 +332,16 @@ class GpuMemoryManager(Service):
         call.push("I", handle)
         return 0
 
+    # From nn::gpu::sdk::DestroyGpuAccessibleMemory: the memory handle and the index of the sync event
+    # to signal.
+    @command(102, "command 102 (destroy GPU-accessible memory)")
+    def DestroyGpuAccessibleMemory(self, call: Call) -> int:
+        handle, event = call.args("II")
+        gpu_memory(self.process).destroy(handle)
+        call.note(f"handle {handle}, event {event}")
+        self._signal(event)
+        return 0
+
     # From nn::gpu::sdk::NormalMapGpuMemory4K: the GPU address space's index, the first and last GPU
     # address, the memory handle, the offset into it, then permissions, cacheability and flags. The
     # client then waits on that address space's sync event (the 497 session's event of the same index),
@@ -117,10 +351,41 @@ class GpuMemoryManager(Service):
         space, first, last, handle, offset = call.args("IQQQQ")
         gpu_memory(self.process).map(space, first, last + 1 - first, handle, offset)
         call.note(f"space {space}, {first:#x}-{last:#x} to handle {handle} + {offset:#x}")
-        event = self.spaces.events.get(space)
+        self._signal(space)
+        return 0
+
+    # From nn::gpu::sdk::NormalUnmapGpuMemory4K: the GPU address space's index, the first and last GPU
+    # address, a flag byte, and the index of the sync event to signal. The client reads a u64 after the
+    # result; siicl answers the size of the range.
+    @command(212, "command 212 (modify memory kind)")
+    def ModifyMemoryKind4K(self, call: Call) -> int:
+        # From nn::gpu::sdk::NormalModifyMemoryKind4K, which stands in for nvgpu's mapping-modify ioctl:
+        # a range of mapped GPU addresses, and the memory kinds to give it when the GPU can compress it
+        # and when it can't. The answer is the kind that was applied. siicl compresses nothing.
+        space, first, last, compressible, incompressible, flag, event = call.args("IQQB3xB3xB3xI")
+        call.note(
+            f"space {space}, {first:#x}-{last:#x}, kinds {compressible} and {incompressible}, "
+            f"flag {flag}, event {event}"
+        )
+        call.push("B", incompressible)
+        self._signal(event)
+        return 0
+
+    @command(213, "command 213 (unmap GPU memory)")
+    def UnmapGpuMemory4K(self, call: Call) -> int:
+        space, first, last, flag, event = call.args("IQQB3xI")
+        size = last + 1 - first
+        gpu_memory(self.process).unmap(space, first, size)
+        call.note(f"space {space}, {first:#x}-{last:#x}, flag {flag}, event {event}")
+        call.push("Q", size)
+        self._signal(event)
+        return 0
+
+    def _signal(self, index: int) -> None:
+        """Signals the 497 session's event of this index, which the client waits on after the command."""
+        event = self.spaces.events.get(index)
         if event is not None:
             event.signal(self.process)
-        return 0
 
 
 class Session497(Service):
@@ -207,9 +472,14 @@ class DisplaySession(Service):
 
     name = "vi2 session"
 
+    # The frame slots of a layer, as the bitmask command 212 answers. The client takes one at a time, so
+    # a few are enough; how many the console has is unknown.
+    FRAME_SLOTS = 0b1111
+
     def __init__(self, process) -> None:
         super().__init__(process)
         self.events: dict[int, Event] = {}
+        self.presents = 0  # the frames presented
 
     # The client stores the u32 after the result and requires it to be below 0x400. siicl answers 1.
     @command(1, "command 1 (count)")
@@ -221,6 +491,13 @@ class DisplaySession(Service):
     @command(3, "command 3 (count)")
     def Count(self, call: Call) -> int:
         call.push("I", 1)
+        return 0
+
+    # The highest timestamp-recorder slot, a u32 below 8. The client passes it to command 51 and uses the
+    # slots up to it. siicl answers 7, all eight slots.
+    @command(5, "command 5 (timestamp recorder count)")
+    def TimestampRecorderCount(self, call: Call) -> int:
+        call.push("I", 7)
         return 0
 
     @command(21, "command 21")
@@ -237,16 +514,132 @@ class DisplaySession(Service):
         call.move(event.readable)
         return 0
 
+    # Reserves the timestamp-recorder slots up to the one command 5 answered.
+    @command(51, "command 51 (reserve timestamp recorders)")
+    def ReserveTimestampRecorders(self, call: Call) -> int:
+        call.note(f"{call.arg('I')}")
+        return 0
+
+    # Reads a timestamp recorder: the slot (a u32, below the count of command 5), a u64 mask of the
+    # timestamps the client wants, one bit each, and the capacity of the B buffer in u64s. The client
+    # expects one u64 per set bit, in bit order, and reads a u64 after the result, the bytes written, and
+    # a u8, which is 1 while the recorder is still waiting for some of them; it asks again later then.
+    # The SDK's frame history sends it for the frames the window has presented. siicl stamps them all
+    # with the current guest time in nanoseconds, so no timestamp is ever pending.
+    @command(53, "command 53 (read timestamp recorder)")
+    def ReadTimestampRecorder(self, call: Call) -> int:
+        slot, mask, capacity = call.args("IQQ")
+        buffer = call.receive_buffer(0)
+        count = min(mask.bit_count(), capacity, buffer.size // 8)
+        call.note(f"slot {slot}, mask {mask:#x}, capacity {capacity}")
+        call.write(buffer, struct.pack(f"<{count}Q", *[self.process.ticks * 625 // 12] * count))
+        call.push("QB", count * 8, 0)
+        return 0
+
     @command(263, "command 263")
     def Command263(self, call: Call) -> int:
         call.note(repr(call.payload[:12].split(b"\0", 1)[0].decode("ascii", "replace")))
         return 0
+
+    # A display name and a u32, an id the client allocates from a bitmap and frees again when the result
+    # is an error; the client has fetched the event of command 31 with the same id just before. The SDK
+    # sends 269, 265 and then 267 when the game first asks for the display's largest buffer resolution, and
+    # reads only the result, so they look like subscriptions to display properties.
+    def _watch(self, call: Call) -> int:
+        name = call.payload[:8].split(b"\0", 1)[0].decode("ascii", "replace")
+        call.note(f"{name!r}, id {call.arg('I', 8)}")
+        return 0
+
+    @command(265, "command 265 (watch display)")
+    def WatchDisplay265(self, call: Call) -> int:
+        return self._watch(call)
+
+    @command(267, "command 267 (watch display)")
+    def WatchDisplay267(self, call: Call) -> int:
+        return self._watch(call)
+
+    @command(269, "command 269 (watch display)")
+    def WatchDisplay269(self, call: Call) -> int:
+        return self._watch(call)
 
     # A display name ("default" in the sample) and a u32 (1); the client reads only the result.
     @command(101, "command 101 (open display)")
     def OpenDisplay(self, call: Call) -> int:
         name = call.payload[:8].split(b"\0", 1)[0].decode("ascii", "replace")
         call.note(f"{name!r}, {call.arg('I', 8)}")
+        return 0
+
+    # Two names of 8 bytes, a display and an endpoint, and the client's layer handle (a u64). It shows the
+    # layer on the display. The client reads only the result.
+    @command(111, "command 111 (set display layer)")
+    def SetDisplayLayer(self, call: Call) -> int:
+        display = call.payload[:8].split(b"\0", 1)[0].decode("ascii", "replace")
+        endpoint = call.payload[8:16].split(b"\0", 1)[0].decode("ascii", "replace")
+        layer = call.arg("Q", 16)
+        call.note(f"{display!r}, {endpoint!r}, layer {layer:#x}")
+        return 0
+
+    # The client's layer handle (a u64) and two ids the client allocates, each the lowest free bit of a
+    # bitmap; it later drains the layer's events by the second. The client reads only the result.
+    @command(201, "command 201 (create layer)")
+    def CreateLayer(self, call: Call) -> int:
+        layer, id_a, id_b = call.args("QII")
+        call.note(f"layer {layer:#x}, ids {id_a}, {id_b}")
+        return 0
+
+    # The client's layer handle. The u64 after the result is a bitmask of the layer's free frame slots.
+    # Before the client draws a frame it takes the lowest set bit that it doesn't hold already, and while
+    # the mask has none it waits on the event of command 11 and asks again. siicl queues no frames, so
+    # every slot is free.
+    @command(212, "command 212 (free frame slots)")
+    def FreeFrameSlots(self, call: Call) -> int:
+        layer = call.arg("Q")
+        call.note(f"layer {layer:#x}")
+        call.push("Q", self.FRAME_SLOTS)
+        return 0
+
+    # The client's layer handle (a u64) and an endpoint name of 8 bytes. The client reads only the result.
+    @command(251, "command 251 (attach layer)")
+    def AttachLayer(self, call: Call) -> int:
+        layer = call.arg("Q")
+        endpoint = call.payload[8:16].split(b"\0", 1)[0].decode("ascii", "replace")
+        call.note(f"layer {layer:#x}, {endpoint!r}")
+        return 0
+
+    # The client's layer handle (a u64) and two u32s. The SDK's `SetLayerNextExtendedSwapInterval`
+    # sends it, so they are the swap interval of the layer's next frame; the window sends it just before
+    # it presents a frame, when the game has changed the interval. The client reads only the result.
+    @command(351, "command 351 (next swap interval)")
+    def NextSwapInterval(self, call: Call) -> int:
+        layer, first, second = call.args("QII")
+        call.note(f"layer {layer:#x}, {first}, {second}")
+        return 0
+
+    # Presents a frame; the SDK's `NativeWindow::Present` sends it. The request holds the layer handle
+    # (a u64), the frame slot (a u8 at 8), the timestamp-recorder slot of the frame (a u32 at 12, which
+    # command 53 reads later), 64 bytes of present parameters at 16 (the size of
+    # the image as width - 1 and height - 1, two u16s at 4 in them) and the 16-byte sync handle of the
+    # rendering at 80. The reply holds a u64, which the client stores as the layer's free frame slots, and
+    # 16 bytes, which it keeps with the frame as the fence that releases the slot. siicl doesn't pace the
+    # frames: every slot stays free, and the slot is released when the rendering is done, so the fence is the
+    # rendering's own.
+    @command(229, "command 229 (present)")
+    def Present(self, call: Call) -> int:
+        layer, slot, value = call.args("QB3xI")
+        width, height = call.args("HH", 16 + 4)
+        sync = bytes(call.payload[80:96]).ljust(16, b"\0")
+        self.presents += 1
+        frame = ""
+        backend = gpuvk.process_backend(self.process)
+        if backend is not None:
+            images = self.process.services.get("window images", [])
+            frame = backend.present(self.presents, width + 1, height + 1, images, value)
+        call.note(
+            f"layer {layer:#x}, slot {slot}, recorder {value}, {width + 1}x{height + 1}, sync {sync.hex()}, "
+            f"frame {self.presents}" + (f", {frame}" if frame else "")
+        )
+        call.push("Q", self.FRAME_SLOTS)
+        call.push("16s", sync)
         return 0
 
     # A u32 (1 in the sample); the client reads one handle, then the result, and polls the handle until
@@ -263,6 +656,11 @@ class DisplaySession(Service):
 
 class GraphicsSupervisor(Service):
     name = "gsv IGraphicsSupervisor"
+
+    def __init__(self, process) -> None:
+        super().__init__(process)
+        self.native_memory: dict[int, tuple] = {}  # command 111's numbers -> (kind, size, binding)
+        self.native_images: dict[int, tuple] = {}  # command 429's numbers -> (preference, count, memory)
 
     @command(4, "command 4 (boot)")
     def Boot(self, call: Call) -> int:
@@ -297,17 +695,18 @@ class GraphicsSupervisor(Service):
         call.move(Session(Session202(self.process)))
         return 0
 
-    # 204 takes two transfer memories (copied) with their sizes, and returns two moved handles: its
-    # client reads them at offsets 12 and 16 and the result at 20. What they are is not known yet.
-    @command(204, "command 204")
+    # 204 takes two transfer memories (copied, read-write then read-only for the client) with their sizes,
+    # and returns two moved handles, which its client reads at offsets 12 and 16 and the result at 20:
+    # the doorbell event it signals and the reply event it waits on (see SyncpointQueue).
+    @command(204, "command 204 (syncpoints)")
     def Command204(self, call: Call) -> int:
         call.note(call.payload[:24].hex())
         shared, server = (self.process.handles.get(h) for h in call.message.copy_handles[:2])
         shared.kept = server.kept = True
-        self.queues = (shared, server)
-        self.process.cpu.write(server.address, struct.pack("<8I", *QUEUE_HEADER))
-        call.move(Session(SupervisorObject(self.process, 204)))
-        call.move(Session(SupervisorObject(self.process, 204)))
+        self.queues = SyncpointQueue(self.process, shared, server)
+        nv_state(self.process).setdefault("watchers", []).append(self.queues.publish)
+        call.move(self.queues.doorbell)
+        call.move(self.queues.reply.readable)
         return 0
 
     # From nn::gs::sdk::BootNativeMemoryManagement(MemoryBlockModeBits): the requested mode bits; the
@@ -363,7 +762,121 @@ class GraphicsSupervisor(Service):
         call.note(f"{call.arg('I')}")
         return 0
 
+    # `nn::gs::sdk::CreateNativeMemoryWithGpukMemHandle` creates a native memory object for a range
+    # of the game's memory that the GPU driver knows by a handle, which the window system does for
+    # each window image. It sends 111 first: a byte (3 in the sample) and an unaligned u64 at the
+    # message's fourth byte, the size. The client reads a u32 after the result, the number it then
+    # names the object by. siicl numbers them from 1.
+    @command(111, "command 111 (create native memory)")
+    def CreateNativeMemory(self, call: Call) -> int:
+        kind, size = call.args("B3xQ")
+        number = len(self.native_memory) + 1
+        self.native_memory[number] = (kind, size, None)
+        call.note(f"kind {kind}, size {size:#x} -> {number}")
+        call.push("I", number)
+        return 0
+
+    # Then 423 binds the object to the memory: the number from 111, the memory's address and size
+    # (two unaligned u64s), the driver's handle (a u32), a u64 (the memory's offset in the driver's
+    # memory) and two zero u64s. The response carries only the result.
+    @command(423, "command 423 (bind native memory)")
+    def BindNativeMemory(self, call: Call) -> int:
+        number, address, size, handle, offset = call.args("IQQIQ")
+        kind = self.native_memory.get(number, (None,))[0]
+        self.native_memory[number] = (kind, size, (address, handle, offset))
+        call.note(f"{number}: {address:#x} + {size:#x}, handle {handle}, offset {offset:#x}")
+        return 0
+
+    # `nn::gpu::sdk::CreateNativeImageArray` then makes the window image in that memory with 429: the
+    # image preference of command 1510 (with 1 in the version word), a u32 (1 in the sample, probably
+    # the number of array layers) and the native memory's number from command 111. The client reads
+    # a u32 after the result, the image's number. siicl numbers the images from 1.
+    @command(429, "command 429 (create native image)")
+    def CreateNativeImage(self, call: Call) -> int:
+        words = call.args("16III")
+        preference, count, memory = words[:16], words[16], words[17]
+        number = len(self.native_images) + 1
+        self.native_images[number] = (preference, count, memory)
+        extent = preference[2]
+        width, height = (extent & 0xFFFF) + 1, (extent >> 16) + 1
+        call.note(f"{width}x{height}, format {preference[4]}, {count}, memory {memory} -> {number}")
+        call.push("I", number)
+        return 0
+
+    # The window system sends 315 for each window image it has made: the image's number from command
+    # 429 and a u32 (1 in the sample). The response carries only the result.
+    @command(315, "command 315 (window image)")
+    def Command315(self, call: Call) -> int:
+        image, value = call.args("II")
+        call.note(f"image {image}, {value}")
+        # The window images, in the order they come, for the presents to show.
+        preference, _, memory = self.native_images.get(image, (None, 0, 0))
+        binding = self.native_memory.get(memory, (None, 0, None))[2]
+        if preference is not None and binding is not None:
+            extent = preference[2]
+            desc = gpuvk.window_image(binding[0], (extent & 0xFFFF) + 1, (extent >> 16) + 1)
+            self.process.services.setdefault("window images", []).append(desc)
+        return 0
+
     @command(1402, "command 1402 (GPU driver session)")
     def OpenNvService(self, call: Call) -> int:
         call.move(Session(NvService(self.process)))
+        return 0
+
+    @command(1201, "command 1201 (chat)")
+    def Command1201(self, call: Call) -> int:
+        return 0
+
+    @command(1202, "command 1202 (chat session)")
+    def OpenChatSession(self, call: Call) -> int:
+        call.move(Session(ChatSession(self.process)))
+        return 0
+
+    @command(1203, "command 1203 (chat)")
+    def Command1203(self, call: Call) -> int:
+        return 0
+
+    # The camera library's context (`nn::camera::sdk::CreateCameraContext`, from `nn::camera::Initialize`):
+    # 601 with no arguments, then 602 with a u64 (1 in the sample), whose response carries one handle at
+    # offset 12 and the result at 16. The client keeps the handle as a session to the camera service. When
+    # 602 fails, and in DestroyCameraContext, the client sends 603 with no arguments.
+    @command(601, "command 601 (camera context)")
+    def CreateCameraContext(self, call: Call) -> int:
+        return 0
+
+    @command(602, "command 602 (camera session)")
+    def OpenCameraSession(self, call: Call) -> int:
+        (value,) = call.args("Q")
+        call.note(f"{value}")
+        call.move(Session(CameraUserInterface(self.process)))
+        return 0
+
+    @command(603, "command 603 (camera context)")
+    def DestroyCameraContext(self, call: Call) -> int:
+        return 0
+
+    # The memory a window image needs, for the window system's image setup. The preference is 16 u32s:
+    # 0, a version (2), (width - 1) | (height - 1) << 16, then a format code and a usage mask, flags and
+    # zeros. A u32 follows (1 in the sample), probably the number of images. The client reads the size
+    # and the alignment (u64s after the result), raises the alignment to at least 0x1000 and rounds the
+    # size up to it. siicl does not know the formats yet, so it answers for 4 bytes a pixel in the GPU's
+    # block-linear layout: rows of 64-byte multiples and the height rounded up to 128 rows.
+    #
+    # The alignment is one 4 KiB page. The window system checks each image the game hands it against
+    # this answer, and refuses the window when the image's memory pool is smaller than the size or the
+    # image's offset in the pool is not a multiple of the alignment. The sample puts its window images
+    # one page into their pools, so the console's alignment is a page at most; with the GPU's big page
+    # (128 KiB) the window was refused and the game read a window that did not exist.
+    @command(1510, "command 1510 (image requirement)")
+    def ImageRequirement(self, call: Call) -> int:
+        call.push("QQ", image_size(call), IMAGE_ALIGNMENT)
+        return 0
+
+    # The memory one window image takes, for the window system's insert-texture
+    # (the SDK's "calculate native image size"). The arguments are the same as those of command
+    # 1510, with 1 for the version word. The client reads one u64 after the result, the size, and
+    # makes the image from the game's memory with it. siicl answers the size of command 1510.
+    @command(435, "command 435 (image size)")
+    def ImageSize(self, call: Call) -> int:
+        call.push("Q", image_size(call))
         return 0

@@ -34,6 +34,7 @@ def test_numbers_match_the_grammar():
         ("Decoration", spirv.DECORATION),
         ("BuiltIn", spirv.BUILTIN),
         ("ExecutionMode", spirv.EXECUTION_MODE),
+        ("ExecutionModel", spirv.EXECUTION_MODEL),
         ("Dim", spirv.DIM),
         ("ImageFormat", spirv.IMAGE_FORMAT),
         ("Scope", spirv.SCOPE),

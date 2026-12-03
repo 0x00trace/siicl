@@ -14,6 +14,7 @@ raises Unsupported when it runs, instead of computing something.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import struct
 from collections.abc import Callable
@@ -856,6 +857,74 @@ def _fsetp(ins: sass.Instruction, ctx: _Context) -> ThreadFn:
     return fn
 
 
+# Packed half precision: lane 0 in bits 0-15, lane 1 in bits 16-31 (see translate.py).
+
+
+def half_to_f32(h: int) -> int:
+    """f16 bits -> the f32 bits of the same value."""
+    sign, e, m = (h & 0x8000) << 16, (h >> 10) & 0x1F, h & 0x3FF
+    if e == 31:
+        return sign | 0x7F800000 | m << 13
+    (x,) = struct.unpack("<e", struct.pack("<H", h & 0x7FFF))
+    return sign | bits32(x)
+
+
+def _half_lanes(
+    op: sass.Operand, ctx: _Context, imm: sass.Operand | None = None
+) -> Callable[[Thread], tuple[int, int]]:
+    if op.kind == "himm":
+        if imm is None or imm.value != op.value:
+            raise Unsupported("half immediate pair with different halves")
+        h = half_to_f32(op.value & 0xFFFF)
+        return lambda t: (h, h)
+    if op.suffix not in ("", ".H0_H0", ".H1_H1"):
+        raise Unsupported(f"half operand swizzle {op.suffix}")
+    read = _src(dataclasses.replace(op, suffix="", neg=False, abs=False), ctx)
+    pick = {"": (0, 16), ".H0_H0": (0, 0), ".H1_H1": (16, 16)}[op.suffix]
+    mask, flip = (0x7FFF if op.abs else 0xFFFF), (0x8000 if op.neg else 0)
+
+    def lanes(t: Thread) -> tuple[int, int]:
+        w = read(t)
+        return half_to_f32((w >> pick[0] & mask) ^ flip), half_to_f32((w >> pick[1] & mask) ^ flip)
+
+    return lanes
+
+
+def _half_sources(srcs: list[sass.Operand], ctx: _Context) -> tuple[Callable, Callable]:
+    return _half_lanes(srcs[0], ctx), _half_lanes(srcs[1], ctx, srcs[2] if len(srcs) > 2 else None)
+
+
+@_per_thread("HADD2")
+def _hadd2(ins: sass.Instruction, ctx: _Context) -> ThreadFn:
+    mods = _mods(ins, {"F32", "SAT"})
+    if "F32" not in mods:
+        raise Unsupported("HADD2 with a packed half result")
+    d, *srcs = ins.operands
+    (ra, rb), w, sat = _half_sources(srcs, ctx), _dst(d), "SAT" in mods
+    return lambda t: w(t, add32(ra(t)[0], rb(t)[0], sat=sat))
+
+
+@_per_thread("HSETP2")
+def _hsetp2(ins: sass.Instruction, ctx: _Context) -> ThreadFn:
+    cmp_name, _, bop = ins.mods[:3]
+    mods = _mods(ins, {cmp_name, bop, "H_AND"})
+    cmp, comb = _fcmp(cmp_name), _combine(bop)
+    p0, p1, *srcs, pin = ins.operands
+    (ra, rb), w0, w1, rin = _half_sources(srcs, ctx), _pdst(p0), _pdst(p1), _psrc(pin)
+    h_and = "H_AND" in mods
+
+    def fn(t: Thread) -> None:
+        xs, ys, q = ra(t), rb(t), rin(t)
+        c0, c1 = (cmp(f32(x), f32(y)) for x, y in zip(xs, ys, strict=True))
+        if h_and:
+            c0 = c0 and c1
+            c1 = not c0
+        w0(t, comb(c0, q))
+        w1(t, comb(c1, q))
+
+    return fn
+
+
 @_per_thread("FSET")
 def _fset(ins: sass.Instruction, ctx: _Context) -> ThreadFn:
     _, cmp_name, _, bop = ins.mods
@@ -1670,6 +1739,27 @@ def _call(ins: sass.Instruction, ctx: _Context) -> Step:
     if "NOINC" not in ins.mods:
         raise Unsupported("CALL that returns")
     return _bra(sass.Instruction(ins.address, ins.opcode, "BRA", [], ins.guard, ins.operands), ctx)
+
+
+@_per_group("BRX")
+def _brx(ins: sass.Instruction, ctx: _Context) -> Step:
+    """An indirect branch to its register plus the address after it plus its offset."""
+    _mods(ins)
+    cond = _cond(ins)
+    op = next(o for o in ins.operands if o.kind == "brx")
+    reg, base = op.index.value, ins.address + INSTRUCTION_SIZE + op.value
+
+    def step(group: list[Thread], warp: Warp) -> None:
+        for t in group:
+            if not cond(t):
+                t.pc += 1
+                continue
+            at = ((t.r[reg] if reg != 255 else 0) + base) & M32
+            if at % INSTRUCTION_SIZE:
+                raise ExecutionError(f"BRX at {ins.address:#x} to {at:#x}, which is not an instruction")
+            t.pc = at // INSTRUCTION_SIZE
+
+    return step
 
 
 @_per_group("EXIT")

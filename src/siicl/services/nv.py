@@ -15,6 +15,7 @@ import struct
 from collections.abc import Callable
 from typing import ClassVar
 
+from siicl import gpfifo, gpu, gpuvk
 from siicl.kernel import Event, Unimplemented
 from siicl.services.base import Call, Service, command, stub
 
@@ -76,7 +77,15 @@ def state(process) -> dict:
     if not st:
         st["fds"] = {}
         st["next_fd"] = 1
+        st["syncpoints"] = [0]  # the value of each host1x syncpoint, by ID; ID 0 is reserved
     return st
+
+
+def allocate_syncpoint(process) -> int:
+    """A new syncpoint at value 0: the counter the GPU increments as it finishes work, which fences name."""
+    syncpoints = state(process)["syncpoints"]
+    syncpoints.append(0)
+    return len(syncpoints) - 1
 
 
 class NvService(Service):
@@ -101,7 +110,7 @@ class NvService(Service):
         call.push("II", fd, NV_OK)
         return 0
 
-    def _ioctl(self, call: Call, outputs: int) -> int:
+    def _ioctl(self, call: Call, outputs: int, inputs: int = 1) -> int:
         fd, request = call.args("II")
         dev = state(self.process)["fds"].get(fd)
         call.note(f"fd {fd}, {describe_request(request)}")
@@ -111,11 +120,14 @@ class NvService(Service):
         data = call.in_buffer(0)
         handler = dev.ioctls.get(((request >> 8) & 0xFF, request & 0xFF))
         if handler is None:
+            second = f", second input {call.in_buffer(1).hex() or 'none'}" if inputs == 2 else ""
             raise Unimplemented(
                 f"GPU driver ioctl {describe_request(request)} on {dev.path} is not implemented "
-                f"(input {data.hex() or 'none'})"
+                f"(input {data.hex() or 'none'}{second})"
             )
-        error, out, out2 = handler(dev, call, request, bytearray(data))
+        # A read-only ioctl may come with no input: the handler still gets the argument's full size.
+        size = (request >> 16) & 0x3FFF
+        error, out, out2 = handler(dev, call, request, bytearray(data).ljust(size, b"\0"))
         call.write(call.out_buffer(0), bytes(out))
         if outputs == 2 and out2 is not None:
             call.write(call.out_buffer(1), bytes(out2))
@@ -136,7 +148,7 @@ class NvService(Service):
 
     @command(11)
     def Ioctl2(self, call: Call) -> int:
-        return self._ioctl(call, 1)
+        return self._ioctl(call, 1, inputs=2)
 
     @command(12)
     def Ioctl3(self, call: Call) -> int:
@@ -162,7 +174,7 @@ class NvService(Service):
 # nvgpu_gpu_characteristics). At 0x70 come nine signed 16-bit values that NVN reads and compares
 # like nvgpu's interface levels (the last ioctl number of each driver interface): it refuses a value
 # at 0x78 below 6 and enables features above 7, 0xA, 0x12, 0x1F, 0x24, 0x26 and 0x2A. siicl gives 0x40
-# to all but the first, and puts the Switch 1's remaining fields after them. See docs/boot.md.
+# to all nine, and puts the Switch 1's remaining fields after them. See docs/boot.md.
 CHARACTERISTICS = dict(
     arch=0x170,  # NVN looks up arch | impl in its chip table: 0x17E is GA10F, the Switch 2's GPU
     impl=0xE,
@@ -177,20 +189,24 @@ CHARACTERISTICS = dict(
     pde_coverage_bit_count=0x1B,
     available_big_page_sizes=0x30000,
     gpc_mask=1,
-    sm_version=0x807,
-    spa_version=0x807,
+    sm_version=0x808,  # GA10F (Switch 2) is SM 8.8; NVN's internal shader lookup requires 0x808
+    spa_version=0x808,
     warp_count=0x30,
     va_bit_count=0x28,
-    flags=0x55,
+    # Bit 8 (SUPPORT_TSG) enables timeslice groups; bit 26 (SUPPORT_SYNCPOINT_ADDRESS) makes NvRmGpu
+    # ask the address space for the syncpoint shim ('A' 11), without which it can't find a syncpoint's
+    # GPU address and aborts; bits 40..43 enable the 2D, 3D, Compute and I2M engine classes in NvRmGpu's
+    # class list. Bit 34 (SUPPORT_MAPPING_MODIFY) lets NvRmGpu change the memory kind of a mapping: without
+    # it NVN can't initialize a texture in a compressible pool whose kind isn't the device's default (a
+    # render target), and the texture's GPU address stays 0.
+    flags=0x55 | (1 << 8) | (1 << 26) | (1 << 34) | (0xF << 40),
     twod_class=0x902D,
     threed_class=0xC797,  # AMPERE_B
     compute_class=0xC7C0,  # AMPERE_COMPUTE_B
     gpfifo_class=0xC76F,  # AMPERE_CHANNEL_GPFIFO_B
     inline_to_memory_class=0xA140,
     dma_copy_class=0xC7B5,  # AMPERE_DMA_COPY_B
-    # The first is 0x12: from 0x13 on, NVN maps its SMs with the VsmsMapping ioctl and checks the
-    # result, and siicl does not know that ioctl's format yet.
-    interface_levels=(0x12,) + (0x40,) * 8,
+    interface_levels=(0x40,) * 9,
     max_fbps_count=1,
     max_ltc_per_fbp=2,
     max_lts_per_ltc=2,
@@ -228,6 +244,16 @@ class NvHostCtrlGpu(Device):
 
     path = "/dev/nvhost-ctrl-gpu"
 
+    # The two zcull queries answer what emulators of the Switch 1 answer for its GPU.
+    @ioctl("G", 1)
+    def ZcullGetCtxSize(self, call: Call, request: int, data: bytearray):
+        return NV_OK, struct.pack("<I", 0x1), None
+
+    @ioctl("G", 2)
+    def ZcullGetInfo(self, call: Call, request: int, data: bytearray):
+        info = struct.pack("<10I", 0x20, 0x20, 0x400, 0x800, 0x20, 0x20, 0xC0, 0x20, 0x40, 0x10)
+        return NV_OK, info, None
+
     # The argument is the buffer size and address, then the characteristics (on the Switch 1 the
     # same, with 0xA0 bytes); Ioctl3 also returns the characteristics in its second output.
     @ioctl("G", 5)
@@ -239,10 +265,35 @@ class NvHostCtrlGpu(Device):
         call.note(f"{size:#x} bytes")
         return NV_OK, data, info[:size]
 
-    # On the Switch 1 this is VsmsMapping, with a 4-byte argument; here it is 8 bytes. siicl leaves it
-    # zeroed: every SM on GPC 0, TPC 0.
+    # As on the Switch 1 (VsmsMapping): Ioctl3 returns a (GPC, TPC) byte pair for each SM in its second
+    # output. siicl spreads the SMs over the TPCs of GPC 0.
     @ioctl("G", 19)
     def VsmsMapping(self, call: Call, request: int, data: bytearray):
+        tpcs = CHARACTERISTICS["num_tpc_per_gpc"]
+        return NV_OK, data, b"".join(bytes((0, i % tpcs)) for i in range(call.out_buffer(1).size // 2))
+
+    # As in Linux nvgpu (GetEngineInfo): the buffer size and address. The driver writes the size of
+    # the engine list over the buffer size, and Ioctl3 returns the list in its second output: for each
+    # engine its ID, instance and runlist, and a reserved word.
+    @ioctl("G", 31)
+    def GetEngineInfo(self, call: Call, request: int, data: bytearray):
+        engines = (
+            (0, 0, 0, 0),  # graphics and compute
+            (1, 0, 0, 0),  # the copy engine on the graphics runlist
+            (2, 0, 1, 0),  # an asynchronous copy engine on its own runlist
+        )
+        out2 = b"".join(struct.pack("<IIII", *e) for e in engines)
+        buf_size = struct.unpack_from("<I", data, 0)[0]
+        struct.pack_into("<I", data, 0, len(out2))
+        return NV_OK, data, out2[:buf_size]
+
+    # As in Linux nvgpu (GetGpuTime): the GPU's timestamp in nanoseconds, then a reserved u64. siicl
+    # gives the guest time, the clock that the semaphore releases stamp too.
+    @ioctl("G", 28)
+    def GetGpuTime(self, call: Call, request: int, data: bytearray):
+        stamp = self.process.ticks * 625 // 12
+        struct.pack_into("<QQ", data, 0, stamp, 0)
+        call.note(f"{stamp} ns")
         return NV_OK, data, None
 
     # The argument is the mask buffer's size and address, then the mask (as on the Switch 1); Ioctl3
@@ -261,35 +312,379 @@ class NvHostAsGpu(Device):
     """A GPU virtual address space: the range the game sets up, the parts it reserves, and what is mapped."""
 
     path = "/dev/nvhost-as-gpu"
+    SMALL_PAGE, BIG_PAGE, SPLIT = 0x1000, 0x20000, 0x4_0000_0000
+    ALLOC_UNIFIED_VA = 1 << 2
+    SYNC_SIZE, NUM_SYNCPOINTS = 0x1000, 192  # one page per syncpoint, as many as the Switch 1's host1x
 
     def __init__(self, process) -> None:
         super().__init__(process)
-        self.start = self.end = 0
+        self.flags = 0
+        self.big_page_size = self.BIG_PAGE
+        self.start = self.end = self.split = 0
         self.next = 0
         self.mappings: dict[int, tuple[int, int]] = {}  # GPU address -> (size, what it maps)
 
-    # As on the Switch 1 (InitializeEx): a first u32 (5 in the sample, where the Switch 1 has the big
-    # page size), the ctrl-gpu fd, flags, then the range of GPU addresses: start, end, split.
+    # As on the Switch 1 (InitializeEx): flags (bit 2 asks for one range shared by small and big pages),
+    # the ctrl-gpu fd, the big page size (0 for the default), then the range of GPU addresses: start, end, split.
+    # Linux nvgpu's nvgpu_alloc_as_args puts the big page size first instead.
     @ioctl("A", 9)
     def InitializeEx(self, call: Call, request: int, data: bytearray):
-        first, as_fd, flags, _, start, end, split = struct.unpack_from("<IiIIQQQ", data)
-        self.start, self.end, self.next = start, end, start
-        call.note(f"{first:#x}, range {start:#x}-{end:#x}, split {split:#x}, flags {flags:#x}")
+        flags, _, big_page_size, _, start, end, split = struct.unpack_from("<IiIIQQQ", data)
+        self.flags = flags
+        self.big_page_size = big_page_size or self.BIG_PAGE
+        self.start, self.end, self.split = start, end, split
+        self.next = start
+        call.note(f"flags {flags:#x}, big pages {big_page_size:#x}, range {start:#x}-{end:#x}, split {split:#x}")
         return NV_OK, data, None
 
-    SMALL_PAGE, BIG_PAGE, SPLIT = 0x1000, 0x20000, 0x4_0000_0000
-
     # As on the Switch 1 (GetVaRegions): the buffer size, then two regions, each an offset, a page
-    # size and a page count. siicl splits the range at 16 GiB: small pages below, big pages above.
+    # size and a page count. With a unified range both regions cover all of it; otherwise siicl splits
+    # the range where the game asked, or at 16 GiB: small pages below, big pages above.
     @ioctl("A", 8)
     def GetVaRegions(self, call: Call, request: int, data: bytearray):
-        split = min(max(self.SPLIT, self.start), self.end)
-        regions = (
-            (self.start, self.SMALL_PAGE, (split - self.start) // self.SMALL_PAGE),
-            (split, self.BIG_PAGE, (self.end - split) // self.BIG_PAGE),
-        )
+        if self.flags & self.ALLOC_UNIFIED_VA:
+            size = max(0, self.end - self.start)
+            regions = (
+                (self.start, self.SMALL_PAGE, size // self.SMALL_PAGE),
+                (self.start, self.big_page_size, size // self.big_page_size),
+            )
+        else:
+            split = min(max(self.split or self.SPLIT, self.start), self.end)
+            regions = (
+                (self.start, self.SMALL_PAGE, (split - self.start) // self.SMALL_PAGE),
+                (split, self.big_page_size, (self.end - split) // self.big_page_size),
+            )
         struct.pack_into("<QI4x", data, 0, 0, 0x30)
         for i, (offset, page, pages) in enumerate(regions):
             struct.pack_into("<QI4xQ", data, 0x10 + 0x18 * i, offset, page, pages)
         call.note(", ".join(f"{o:#x}+{p * n:#x} in {p:#x} pages" for o, p, n in regions))
         return NV_OK, data, bytes(data[0x10:0x40])  # Ioctl3 also returns the regions in its second output
+
+    # As in Linux nvgpu (GET_SYNC_RO_MAP, number 11 here): the GPU address of the read-only syncpoint
+    # shim, the size of each syncpoint's part and the number of syncpoints. siicl puts the shim at the
+    # top of the range, where nothing else is mapped yet.
+    @ioctl("A", 11)
+    def GetSyncRoMap(self, call: Call, request: int, data: bytearray):
+        size = self.SYNC_SIZE * self.NUM_SYNCPOINTS
+        base = self.end - size
+        self.mappings[base] = (size, "syncpoint shim")
+        struct.pack_into("<QII", data, 0, base, self.SYNC_SIZE, self.NUM_SYNCPOINTS)
+        call.note(f"shim {base:#x}, {self.NUM_SYNCPOINTS} syncpoints of {self.SYNC_SIZE:#x}")
+        return NV_OK, data, None
+
+    # As in Linux nvgpu (BIND_CHANNEL): the fd of a channel that is to use this address space.
+    @ioctl("A", 1)
+    def BindChannel(self, call: Call, request: int, data: bytearray):
+        fd = struct.unpack_from("<i", data)[0]
+        channel = device_at(self.process, fd)
+        if not isinstance(channel, NvHostGpu):
+            call.note(f"fd {fd} is not a channel")
+            return NV_BAD_PARAMETER, data, None
+        channel.address_space = self
+        call.note(f"channel fd {fd}")
+        return NV_OK, data, None
+
+
+@device
+class NvHostCtrl(Device):
+    """The host1x control device. The game opens it; siicl answers none of its ioctls yet."""
+
+    path = "/dev/nvhost-ctrl"
+
+
+def device_at(process, fd: int) -> Device | None:
+    return state(process)["fds"].get(fd)
+
+
+@device
+class NvHostTsgGpu(Device):
+    """A task scheduling group (TSG): channels the GPU schedules together, sharing one timeslice.
+    Opening the device makes a new group. Its ioctls have Linux nvgpu's TSG numbers (type 'T')."""
+
+    path = "/dev/nvhost-tsg-gpu"
+    TIMESLICE_US = 1024  # what siicl answers before the game sets one; the console's default is unknown
+
+    def __init__(self, process) -> None:
+        super().__init__(process)
+        self.channels: list[int] = []  # the fds of the bound channels
+        self.timeslice_us = self.TIMESLICE_US
+        self.interleave = 0
+        self.l2_max_ways = 0
+
+    def _bind(self, call: Call, fd: int, subcontext: int | None = None) -> int:
+        channel = device_at(self.process, fd)
+        if not isinstance(channel, NvHostGpu):
+            call.note(f"fd {fd} is not a channel")
+            return NV_BAD_PARAMETER
+        if fd not in self.channels:
+            self.channels.append(fd)
+        channel.tsg = self
+        if subcontext is not None:
+            channel.subcontext = subcontext
+        call.note(f"channel fd {fd}" + ("" if subcontext is None else f", subcontext {subcontext}"))
+        return NV_OK
+
+    # BIND_CHANNEL: the channel's fd.
+    @ioctl("T", 1)
+    def BindChannel(self, call: Call, request: int, data: bytearray):
+        return self._bind(call, struct.unpack_from("<i", data)[0]), data, None
+
+    # UNBIND_CHANNEL: the channel's fd.
+    @ioctl("T", 2)
+    def UnbindChannel(self, call: Call, request: int, data: bytearray):
+        fd = struct.unpack_from("<i", data)[0]
+        if fd not in self.channels:
+            return NV_BAD_PARAMETER, data, None
+        self.channels.remove(fd)
+        channel = device_at(self.process, fd)
+        if isinstance(channel, NvHostGpu):
+            channel.tsg = None
+        call.note(f"channel fd {fd}")
+        return NV_OK, data, None
+
+    # EVENT_ID_CTRL: a command and an event ID. The game gets the events themselves from QueryEvent.
+    @ioctl("T", 7)
+    def EventIdControl(self, call: Call, request: int, data: bytearray):
+        cmd, event_id = struct.unpack_from("<II", data)
+        call.note(f"command {cmd}, event {event_id}")
+        return NV_OK, data, None
+
+    # SET_RUNLIST_INTERLEAVE: the interleave level.
+    @ioctl("T", 8)
+    def SetInterleave(self, call: Call, request: int, data: bytearray):
+        self.interleave = struct.unpack_from("<I", data)[0]
+        call.note(f"level {self.interleave}")
+        return NV_OK, data, None
+
+    # SET_TIMESLICE: the timeslice in microseconds.
+    @ioctl("T", 9)
+    def SetTimeslice(self, call: Call, request: int, data: bytearray):
+        self.timeslice_us = struct.unpack_from("<I", data)[0]
+        call.note(f"{self.timeslice_us} us")
+        return NV_OK, data, None
+
+    # GET_TIMESLICE: the timeslice in microseconds.
+    @ioctl("T", 10)
+    def GetTimeslice(self, call: Call, request: int, data: bytearray):
+        out = bytearray(max(len(data), 4))
+        struct.pack_into("<I", out, 0, self.timeslice_us)
+        return NV_OK, out, None
+
+    # BIND_CHANNEL_EX: the channel's fd, the subcontext (address space slot) it runs in, 16 reserved bytes.
+    @ioctl("T", 11)
+    def BindChannelEx(self, call: Call, request: int, data: bytearray):
+        fd, subcontext = struct.unpack_from("<iI", data)
+        return self._bind(call, fd, subcontext), data, None
+
+    # SET_L2_MAX_WAYS_EVICT_LAST: how many L2 ways the group's evict-last data may use.
+    @ioctl("T", 13)
+    def SetL2MaxWaysEvictLast(self, call: Call, request: int, data: bytearray):
+        self.l2_max_ways = struct.unpack_from("<I", data)[0]
+        call.note(f"{self.l2_max_ways} ways")
+        return NV_OK, data, None
+
+
+@device
+class NvHostGpu(Device):
+    """A GPU channel: a GPFIFO the game fills with pushbuffer entries, and the engine objects bound to it.
+    Its ioctls have the Switch 1's numbers (type 'H'), which differ from Linux nvgpu's."""
+
+    path = "/dev/nvhost-gpu"
+
+    def __init__(self, process) -> None:
+        super().__init__(process)
+        self.tsg: NvHostTsgGpu | None = None
+        self.address_space: NvHostAsGpu | None = None
+        self.subcontext = 0
+        self.runlist = 0
+        self.gpfifo_entries = 0
+        self.inflight_jobs = 0
+        self.gpfifo_flags = 0
+        self.syncpoint: int | None = None
+        self.user_data = 0
+        self.timeout_ms = 0
+        self.priority = 0
+        self.preemption_modes = (0, 0)  # (graphics, compute)
+        self.zcull: tuple[int, int] | None = None  # (GPU address, mode)
+        self.error_notifier: tuple[int, int, int] | None = None  # (nvmap handle, offset, size)
+        self.objects: list[tuple[int, int]] = []  # the (class, flags) of each engine object, by ID - 1
+        self.decoder = gpfifo.Decoder()  # the channel's pushbuffer state: subchannel bindings
+        # The releases the work makes, at the guest's time (its counter runs at 19.2 MHz).
+        self.semaphores = gpfifo.Semaphores(self.decoder, lambda: self.process.ticks * 625 // 12)
+        self.executor: gpu.Executor | None = None  # the engines, made at the first submit unless --gpu off
+        self.submits = 0
+
+    # The runlist the channel runs on, a runlist ID of GetEngineInfo's list. NVN sends it only when the
+    # interface levels are at least 0x20, which suggests a newer ioctl than the Switch 1's.
+    @ioctl("H", 32)
+    def SetRunlist(self, call: Call, request: int, data: bytearray):
+        self.runlist = struct.unpack_from("<I", data)[0]
+        call.note(f"runlist {self.runlist}")
+        return NV_OK, data, None
+
+    # ALLOC_GPFIFO_EX2: the number of GPFIFO entries, the number of jobs in flight and flags as in Linux
+    # nvgpu's alloc_gpfifo_ex, then a fence (syncpoint ID, value) written back, which the channel's work
+    # will increment. siicl allocates the channel's syncpoint here and keeps no GPFIFO of its own: the
+    # entries the game submits will name its memory.
+    @ioctl("H", 26)
+    def AllocGpfifoEx2(self, call: Call, request: int, data: bytearray):
+        self.gpfifo_entries, self.inflight_jobs, self.gpfifo_flags = struct.unpack_from("<III", data)
+        if self.gpfifo_entries == 0:
+            call.note("no entries")
+            return NV_BAD_PARAMETER, data, None
+        if self.syncpoint is None:
+            self.syncpoint = allocate_syncpoint(self.process)
+        value = state(self.process)["syncpoints"][self.syncpoint]
+        struct.pack_into("<II", data, 12, self.syncpoint, value)
+        call.note(
+            f"{self.gpfifo_entries} entries, {self.inflight_jobs} jobs, flags {self.gpfifo_flags:#x}, "
+            f"syncpoint {self.syncpoint}"
+        )
+        return NV_OK, data, None
+
+    # ALLOC_OBJ_CTX, as in Linux nvgpu: an engine class number and flags, then a u64 object ID written
+    # back. siicl numbers the objects of each channel from 1.
+    @ioctl("H", 9)
+    def AllocObjCtx(self, call: Call, request: int, data: bytearray):
+        class_number, flags = struct.unpack_from("<II", data)
+        self.objects.append((class_number, flags))
+        struct.pack_into("<Q", data, 8, len(self.objects))
+        call.note(f"class {class_number:#x}, flags {flags:#x}, object {len(self.objects)}")
+        return NV_OK, data, None
+
+    # SET_ERROR_NOTIFIER: a u64 offset and a u64 size in an nvmap buffer, then the buffer's handle. The
+    # driver writes there when the channel faults; siicl's channels don't fault, so it only records it.
+    @ioctl("H", 12)
+    def SetErrorNotifier(self, call: Call, request: int, data: bytearray):
+        offset, size, handle = struct.unpack_from("<QQI", data)
+        self.error_notifier = (handle, offset, size)
+        call.note(f"handle {handle:#x}, offset {offset:#x}, size {size:#x}")
+        return NV_OK, data, None
+
+    # SET_USER_DATA, a 'G' number on the channel as on the Switch 1: a u64 the driver keeps for the game.
+    @ioctl("G", 20)
+    def SetUserData(self, call: Call, request: int, data: bytearray):
+        self.user_data = struct.unpack_from("<Q", data)[0]
+        call.note(f"{self.user_data:#x}")
+        return NV_OK, data, None
+
+    # GET_USER_DATA: the u64 of SET_USER_DATA.
+    @ioctl("G", 21)
+    def GetUserData(self, call: Call, request: int, data: bytearray):
+        struct.pack_into("<Q", data, 0, self.user_data)
+        return NV_OK, data, None
+
+    # SET_TIMEOUT: the milliseconds the channel may run one job before the driver counts it as hung.
+    @ioctl("H", 3)
+    def SetTimeout(self, call: Call, request: int, data: bytearray):
+        self.timeout_ms = struct.unpack_from("<I", data)[0]
+        call.note(f"{self.timeout_ms} ms")
+        return NV_OK, data, None
+
+    # SET_PRIORITY: a u32 priority level, as on the Switch 1.
+    @ioctl("H", 13)
+    def SetPriority(self, call: Call, request: int, data: bytearray):
+        self.priority = struct.unpack_from("<I", data)[0]
+        call.note(f"priority {self.priority}")
+        return NV_OK, data, None
+
+    # Two u32 whose shape and values fit Linux nvgpu's SET_PREEMPTION_MODE: a graphics and a compute
+    # preemption mode, each one bit of a mode mask (compute: wait for idle, CTA, CILP) or 0 to keep the
+    # current one. The meaning is inferred from how NVN builds it; it needs interface level 0x1f.
+    @ioctl("H", 31)
+    def SetPreemptionMode(self, call: Call, request: int, data: bytearray):
+        self.preemption_modes = struct.unpack_from("<II", data)
+        call.note(f"graphics {self.preemption_modes[0]:#x}, compute {self.preemption_modes[1]:#x}")
+        return NV_OK, data, None
+
+    # ZCULL_BIND, as in Linux nvgpu: the u64 GPU address of the buffer the zcull unit saves its state
+    # to, then a mode.
+    @ioctl("H", 11)
+    def ZcullBind(self, call: Call, request: int, data: bytearray):
+        address, mode = struct.unpack_from("<QI", data)
+        self.zcull = (address, mode)
+        call.note(f"address {address:#x}, mode {mode}")
+        return NV_OK, data, None
+
+    # SUBMIT_GPFIFO, as on the Switch 1: a u64 GPFIFO address (unused), the number of entries, flags and
+    # a fence (syncpoint ID, value), which comes back as the fence the work signals. Through Ioctl2 the
+    # entries are inline in the second input; otherwise they follow the 0x18 bytes of the argument.
+    # Flags: bit 0 waits for the fence first, bit 1 has the driver add a syncpoint increment of 2 after
+    # the work, bit 2 says the entries have the current format, bit 8 adds the fence's value to the
+    # increment (the work increments the syncpoint itself that many times). siicl runs no GPU work yet:
+    # it counts the work as finished at once, so the syncpoint reaches the returned value immediately.
+    FENCE_WAIT, FENCE_GET, HW_FORMAT, INCREMENT_VALUE = 1 << 0, 1 << 1, 1 << 2, 1 << 8
+
+    @ioctl("H", 27)
+    def SubmitGpfifo(self, call: Call, request: int, data: bytearray):
+        _, count, flags, fence_id, fence_value = struct.unpack_from("<QIIII", data)
+        inline = call.in_buffer(1)
+        raw = inline if len(inline) >= 8 * count else bytes(data[0x18:])
+        entries = gpfifo.parse_entries(raw[: 8 * count])
+        if len(entries) < count or self.syncpoint is None:
+            call.note(
+                f"{count} entries, flags {flags:#x}: " + ("too few" if self.syncpoint is not None else "no GPFIFO")
+            )
+            return NV_BAD_PARAMETER, data, None
+        if flags & self.FENCE_WAIT and flags & self.INCREMENT_VALUE:
+            return NV_BAD_PARAMETER, data, None
+        syncpoints = state(self.process)["syncpoints"]
+        if flags & self.FENCE_WAIT and fence_id < len(syncpoints) and syncpoints[fence_id] < fence_value:
+            # The work would wait for a fence nothing will signal; siicl's earlier work has all finished.
+            call.note(f"waits for syncpoint {fence_id} at {fence_value}, which is at {syncpoints[fence_id]}")
+        increment = (2 if flags & self.FENCE_GET else 0) + (fence_value if flags & self.INCREMENT_VALUE else 0)
+        syncpoints[self.syncpoint] = (syncpoints[self.syncpoint] + increment) & 0xFFFFFFFF
+        struct.pack_into("<II", data, 0x10, self.syncpoint, syncpoints[self.syncpoint])
+        for watch in state(self.process).get("watchers", ()):  # such as the supervisor's syncpoint queue
+            watch()
+        self.submits += 1
+        call.note(
+            f"submit {self.submits}, flags {flags:#x}, fence syncpoint {self.syncpoint} at {syncpoints[self.syncpoint]}"
+        )
+        call.note(self.read_pushbuffer(entries))
+        return NV_OK, data, None
+
+    def read_pushbuffer(self, entries: list[gpfifo.Entry]) -> str:
+        """Decodes the entries' pushbuffer segments and describes them: their size and the methods they write."""
+        from siicl.services.gfx import gpu_memory  # gfx imports this module
+
+        memory = gpu_memory(self.process)
+        self.decoder.counts.clear()
+        words, unmapped, releases = 0, [], []
+
+        def read(address: int, size: int) -> bytes | None:
+            return memory.read(self.process.cpu, address, size)
+
+        def write(address: int, data: bytes) -> bool:
+            return memory.write(self.process.cpu, address, data)
+
+        if self.executor is None and getattr(self.process, "gpu", "null") != "off":
+            backend = gpuvk.process_backend(self.process)
+            options = {"backend": backend} if backend is not None else {}
+            self.executor = gpu.Executor(self.decoder, self.semaphores, read=read, write=write, **options)
+        if self.executor is not None:
+            self.executor.read, self.executor.write = read, write
+        for entry, segment in gpfifo.read_segments(entries, read):
+            if segment is None:
+                unmapped.append(f"{entry.address:#x}")
+                continue
+            words += len(segment)
+            run = self.executor.run if self.executor is not None else self.semaphores.run
+            for release in run(segment):
+                if not memory.write(self.process.cpu, release.address, release.data):
+                    release = f"{release} (not mapped)"
+                releases.append(str(release))
+        text = f"{len(entries)} entries, {words} words"
+        if releases:
+            text += ", releases " + ", ".join(releases)
+        if self.semaphores.skipped:
+            text += ", skipped " + ", ".join(f"{k} x{n}" for k, n in self.semaphores.skipped.items())
+            self.semaphores.skipped.clear()
+        if unmapped:
+            text += ", not mapped: " + " ".join(unmapped)
+        if self.decoder.errors:
+            text += ", " + "; ".join(self.decoder.errors)
+            self.decoder.errors.clear()
+        if self.executor is not None:
+            text += "; " + self.executor.stats()
+        return f"{text}; methods {self.decoder.summary() or 'none'}"

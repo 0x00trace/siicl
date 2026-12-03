@@ -95,6 +95,12 @@ CASES = [
     Case("LDC indexed", 0xB82, {16: 2, 24: 4, 38: 0x30, 54: 1, 73: 5}, "LDC.64 R2, c[0x1][R4+0x30]"),
     Case("ULDC", 0xAB9, {16: 4, 24: 0x3F, 38: 0x14C, 54: 6, 73: 4}, "ULDC UR4, c[0x6][0x14c]"),
     Case("IPA", 0x326, {16: 1, 32: 0xFF, 64: 0x1F, 81: 7, 87: 7}, "IPA.PASS R1, a[0x7c]"),
+    Case(
+        "IPA offset",
+        0x326,
+        {16: 1, 32: 2, 64: 0x20, 76: 2, 78: 1, 81: 1, 87: 7},
+        "IPA.CONSTANT.OFFSET R1, a[0x80], R2, P1",
+    ),
     Case("ALD", 0x321, {16: 4, 24: 0xFF, 32: 0xFF, 40: 0x80, 74: 1}, "ALD.64 R4, a[0x80]"),
     Case("AST", 0x322, {24: 0xFF, 32: 0x10, 40: 0xC8, 64: 0xFF}, "AST a[0xc8], R16"),
     Case("AST vertex", 0x322, {24: 0xFF, 32: 0x10, 40: 0xC8, 64: 3}, "AST a[0xc8], R16, R3"),

@@ -59,6 +59,8 @@ class Operand:
                 inner = self.index.core() + (f"+{v:#x}" if v else "")
             return f"c[{self.bank:#x}][{inner}]"
         if k == "attr":
+            if self.index is not None and not _is_zero_reg(self.index):
+                return f"a[{self.index.core()}+{v:#x}]"
             return f"a[{v:#x}]"
         if k == "addr":
             return _addr_text(self)
@@ -425,12 +427,19 @@ def _uldc(b: Bits) -> Instruction:
 # Attributes
 
 
-_IPA_MODE = {0: "PASS", 1: "CONSTANT", 2: "?", 3: "?"}
+_IPA_MODE = {0: "PASS", 1: "CONSTANT", 2: "STATE", 3: "?"}
+_IPA_LOC = {0: "", 1: "CENTROID", 2: "OFFSET", 3: "?"}
 
 
 @_op(0x326)
 def _ipa(b: Bits) -> Instruction:
-    return _ins("IPA", [_IPA_MODE[b.f(78, 2)]], [_dst(b), Operand("attr", b.f(62, 11))])
+    # The offset register (bits 32-39) and the predicate output (bits 81-83) appear only when used.
+    operands = [_dst(b), Operand("attr", b.f(62, 11))]
+    if b.f(32, 8) != 0xFF:
+        operands.append(b.reg(32))
+    if b.f(81, 3) != 7:
+        operands.append(b.pred(81))
+    return _ins("IPA", [_IPA_MODE[b.f(78, 2)], _IPA_LOC[b.f(76, 2)]], operands)
 
 
 _ATTR_SIZE = {0: "", 1: "64", 2: "96", 3: "128"}
@@ -438,12 +447,15 @@ _ATTR_SIZE = {0: "", 1: "64", 2: "96", 3: "128"}
 
 @_op(0x321)
 def _ald(b: Bits) -> Instruction:
-    return _ins("ALD", [_ATTR_SIZE[b.f(74, 2)]], [_dst(b), Operand("attr", b.f(40, 11))])
+    # Bits 24-31 are an index register and 32-39 a vertex register, RZ when unused.
+    attr = Operand("attr", b.f(40, 11), index=b.reg(24) if b.f(24, 8) != 255 else None)
+    return _ins("ALD", [_ATTR_SIZE[b.f(74, 2)]], [_dst(b), attr, _hidden_if(b.reg(32), b.f(32, 8) == 255)])
 
 
 @_op(0x322)
 def _ast(b: Bits) -> Instruction:
-    ops = [Operand("attr", b.f(40, 11)), b.reg(32), _hidden_if(b.reg(64), b.f(64, 8) == 255)]
+    attr = Operand("attr", b.f(40, 11), index=b.reg(24) if b.f(24, 8) != 255 else None)
+    ops = [attr, b.reg(32), _hidden_if(b.reg(64), b.f(64, 8) == 255)]
     return _ins("AST", [_ATTR_SIZE[b.f(74, 2)]], ops)
 
 
@@ -921,6 +933,11 @@ def _hfma2(b: Bits) -> Instruction:
 @_op(0x234, 0x434, 0x634)
 def _hsetp2(b: Bits) -> Instruction:
     f = _form(b)
+    if f not in (1, 2):
+        raise UnknownInstruction(f"form {f}")
+    if b.f(64, 5) or b.b(71):
+        # Bits no sample sets; the H_AND form's bit is likely among them, so refuse rather than guess.
+        raise UnknownInstruction("unknown HSETP2 bits")
     a = _hreg(b, 24, 74, neg=72, abs_=73, reuse=122)
     srcs = [_hreg(b, 32, 60, neg=63, abs_=62, reuse=123)] if f == 1 else _himm(b)
     mods = [_FCMP[b.f(76, 4)], "FTZ" if b.b(80) else "", _BOOL[b.f(69, 2)]]

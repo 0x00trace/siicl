@@ -106,6 +106,120 @@ class ProgramHeader:
         return self.sph_type in (1, 2) and self.version == SPH_VERSION and self.shader_type in STAGES
 
 
+PIXEL_INTERPOLATION = ("", "constant", "perspective", "linear")  # 2-bit input kinds of a pixel program
+
+
+def _nibbles(data: bytes, count: int) -> tuple[int, ...]:
+    """count 4-bit masks, two per byte, low nibble first."""
+    return tuple(data[i // 2] >> (4 * (i % 2)) & 0xF for i in range(count))
+
+
+@dataclass(frozen=True)
+class GraphicsHeader:
+    """The whole program header (SPH) of a graphics stage: 0x80 bytes before the instructions.
+
+    The layout is public (NVIDIA's shader program header description; Mesa's nak and yuzu
+    read it the same way). Five common words come first:
+
+    - word 0: bits 0-4 header type (1 vertex, tessellation and geometry; 2 pixel), 5-9
+      version, 10-13 stage, 14 multiple render targets, 15 the program kills pixels, 16
+      global stores, 26 loads or stores, 27 64-bit floats, 28-31 stream output mask.
+    - words 1-3: bits 0-23 local memory sizes (low, high, call/return stack); word 1 bits
+      24-31 per-patch attribute count, word 2 bits 24-31 threads per input primitive, word 3
+      bits 24-27 output topology.
+    - word 4: bits 0-11 maximum output vertices, 12-19 and 24-31 the first and last stored
+      attribute (store requests).
+
+    Then the input map at 0x14 and, for vertex-type programs, the output map at 0x32. An
+    attribute map has the same parts in both:
+
+    - 3 bytes of system values A (tessellation factors; not decoded here) and 1 byte of
+      system values B: bit 0 primitive id, 1 layer, 2 viewport index, 3 point size, 4-7 the
+      position's x, y, z and w.
+    - the 32 generic attributes, 4 components each. A vertex-type map gives one bit per
+      component: 16 bytes, two attributes per byte, low nibble first, bit 0 = x. A pixel input
+      map gives each component a 2-bit interpolation kind: 32 bytes, bits 0-1 x to 6-7 w,
+      kinds 0 unused, 1 constant (flat), 2 perspective, 3 screen linear.
+    - 2 bytes of fixed-function colours, then 2 bytes of system values C: bits 0-7 clip
+      distances, 8-9 point sprite s and t, 10 fog coordinate, 12-13 tessellation u and v, 14
+      instance id, 15 vertex id.
+    - fixed-function texture coordinates and padding: 6 bytes in a vertex-type map, 12 in a
+      pixel input map.
+
+    A pixel program's output map at 0x48 is a word with 4 component bits per colour target
+    (target 0 in bits 0-3), then a word with bit 0 sample mask and bit 1 depth.
+    """
+
+    program: ProgramHeader
+    local_memory: int  # bytes of local memory per thread (low + high sizes)
+    input_system: int  # system values B of the input map
+    inputs: tuple[int, ...]  # 32 component masks of the generic attributes read
+    interpolation: tuple[tuple[str, str, str, str], ...]  # pixel: per generic and component, PIXEL_INTERPOLATION
+    input_extra: int  # system values C of the input map
+    output_system: int  # vertex types: system values B of the output map
+    outputs: tuple[int, ...]  # vertex types: 32 component masks of the generic attributes written
+    output_extra: int  # vertex types: system values C of the output map
+    targets: tuple[int, ...]  # pixel: 8 component masks of the colour targets written
+    sample_mask: bool  # pixel: writes the sample mask
+    depth: bool  # pixel: writes depth
+
+    @classmethod
+    def parse(cls, data: bytes) -> GraphicsHeader:
+        if len(data) < SPH_SIZE:
+            raise ShaderError(f"a program header is {SPH_SIZE:#x} bytes, not {len(data):#x}")
+        words = struct.unpack_from("<5I", data, 0)
+        program = ProgramHeader.from_word(words[0])
+        if not program.plausible:
+            raise ShaderError(f"not a graphics program header (first word {words[0]:#010x})")
+        local = (words[1] & 0xFFFFFF) + (words[2] & 0xFFFFFF)
+        if program.sph_type == 2:
+            interp = tuple(
+                tuple(PIXEL_INTERPOLATION[data[0x18 + g] >> (2 * c) & 3] for c in range(4)) for g in range(32)
+            )
+            inputs = tuple(sum(1 << c for c in range(4) if kinds[c]) for kinds in interp)
+            colour_bits, special = struct.unpack_from("<II", data, 0x48)
+            return cls(
+                program, local, data[0x17], inputs, interp, int.from_bytes(data[0x3A:0x3C], "little"),
+                0, (0,) * 32, 0, tuple(colour_bits >> (4 * t) & 0xF for t in range(8)),
+                bool(special & 1), bool(special & 2),
+            )  # fmt: skip
+        return cls(
+            program, local, data[0x17], _nibbles(data[0x18:0x28], 32), (), int.from_bytes(data[0x2A:0x2C], "little"),
+            data[0x35], _nibbles(data[0x36:0x46], 32), int.from_bytes(data[0x48:0x4A], "little"), (), False, False,
+        )  # fmt: skip
+
+    @property
+    def stage(self) -> str:
+        return STAGES.get(self.program.shader_type, "unknown")
+
+    @property
+    def input_position(self) -> int:
+        """Component mask of the position read (a pixel program's fragment coordinates)."""
+        return self.input_system >> 4
+
+    @property
+    def output_position(self) -> int:
+        return self.output_system >> 4
+
+    @property
+    def vertex_id(self) -> bool:
+        return bool(self.input_extra >> 15 & 1)
+
+    @property
+    def instance_id(self) -> bool:
+        return bool(self.input_extra >> 14 & 1)
+
+    @property
+    def clip_distances(self) -> int:
+        """Bit i: the program writes clip distance i (vertex types)."""
+        return self.output_extra & 0xFF
+
+    @property
+    def point_size(self) -> bool:
+        """The program writes the point size."""
+        return bool(self.output_system >> 3 & 1)
+
+
 @dataclass
 class ShaderBinary:
     code_size: int

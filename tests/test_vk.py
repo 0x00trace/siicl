@@ -11,7 +11,58 @@ import pytest
 
 from siicl import interp, translate, vk
 from tests.sassasm import bra_self, exit_, program, s2r, store
-from tests.test_translate import INFO, PROGRAMS, fbits, launch_for
+from tests.test_translate import BRX_CASES, BRX_INFO, BRX_PROGRAM, BRX_TABLE, INFO, PROGRAMS, fbits, launch_for
+
+
+class FakeVulkan:
+    """Records the Vulkan calls made to it; each returns VK_SUCCESS but those in `results`."""
+
+    def __init__(self, results=None):
+        self.calls, self.results = [], results or {}
+
+    def __getattr__(self, name):
+        def call(*args):
+            self.calls.append(name)
+            if name == "CreateFence":
+                args[-1]._obj.value = 7  # the fence handle, through byref()
+            return self.results.get(name, 0)
+
+        return call
+
+
+def test_a_submit_that_times_out_lets_the_work_finish_before_freeing_it():
+    g = vk.Gpu.__new__(vk.Gpu)
+    g.vk, g.device, g.pool, g.queue = FakeVulkan({"WaitForFences": vk.TIMEOUT}), 1, 2, 3
+    with pytest.raises(vk.VulkanError, match="did not finish"):
+        g.submit(lambda cb: None, timeout=1)
+    calls = g.vk.calls
+    assert calls.index("WaitForFences") < calls.index("DeviceWaitIdle") < calls.index("DestroyFence")
+    assert calls.index("DeviceWaitIdle") < calls.index("FreeCommandBuffers")
+
+    g.vk = FakeVulkan()  # work that finishes in time is not waited for twice
+    g.submit(lambda cb: None)
+    assert "DeviceWaitIdle" not in g.vk.calls and g.vk.calls[-2:] == ["DestroyFence", "FreeCommandBuffers"]
+
+
+def test_a_vulkan_1_2_loader_opens_without_the_entry_points_of_draws(monkeypatch):
+    class Loader:  # a libvulkan without Vulkan 1.3's functions
+        def __getattr__(self, name):
+            if name in ("vkCmdBeginRendering", "vkCmdEndRendering"):
+                raise AttributeError(name)
+            return lambda *args: 0
+
+    monkeypatch.setattr(vk.C, "CDLL", lambda name: Loader())
+    functions = vk._Vk()
+    assert functions.CreateInstance() == 0 and functions.has("vkCreateInstance")
+    assert not functions.has("vkCmdBeginRendering")
+    with pytest.raises(vk.VulkanError, match="vkCmdBeginRendering"):
+        functions.CmdBeginRendering(None, None)
+    with pytest.raises(AttributeError):
+        functions.NoSuchFunction  # noqa: B018
+
+
+def test_shader_clip_distance_is_enabled_when_the_device_has_it():
+    assert vk.OPTIONAL_FEATURES["shaderClipDistance"] == 37  # its index in VkPhysicalDeviceFeatures
 
 
 @pytest.fixture(scope="module")
@@ -32,6 +83,26 @@ FLUSHING_GPUS_MAY_FLUSH = {
 }
 
 
+NVIDIA = 0x10DE
+
+
+def is_nan(bits):
+    return bits & 0x7F800000 == 0x7F800000 and bits & 0x7FFFFF != 0
+
+
+def test_a_run_frees_its_command_buffer(gpu, monkeypatch):
+    lines, cbufs, info = PROGRAMS["int"]
+    prog = interp.Program(program(*lines), info)
+    tr = translate.translate(prog.instructions, info)
+    calls = []
+    for name in ("AllocateCommandBuffers", "FreeCommandBuffers"):
+        real = getattr(gpu.vk, name)
+        monkeypatch.setattr(gpu.vk, name, lambda *args, name=name, real=real: calls.append(name) or real(*args))
+    for _ in range(2):
+        assert gpu.run(tr, launch_for(prog, cbufs)).status == 0
+    assert calls == ["AllocateCommandBuffers", "FreeCommandBuffers"] * 2
+
+
 @pytest.mark.parametrize("name", ["float", "int", "shared"])
 def test_gpu_matches_the_interpreter(name, gpu):
     lines, cbufs, info = PROGRAMS[name]
@@ -43,13 +114,19 @@ def test_gpu_matches_the_interpreter(name, gpu):
     assert gpu.run(tr, on_gpu).status == 0
     inputs = struct.unpack("<64I", cbufs[3]) if cbufs else ()
     threads = info.local_size[0]
+    # Only NVIDIA's NaN results must match the console bit for bit; other GPUs may answer any NaN.
+    any_nan = gpu.vendor != NVIDIA
+
+    def same(want, have):
+        return want == have or (any_nan and is_nan(want) and is_nan(have))
+
     for handle, surf in cpu.surfaces.items():
         got = on_gpu.surfaces[handle].data
         flushed = FLUSHING_GPUS_MAY_FLUSH.get(handle[1]) if name == "float" else None
         bad = []
         for t in range(threads):
             want, have = surf.data[4 * t], got[4 * t]
-            if want != have and not (flushed and have == flushed(inputs[2 * t], inputs[2 * t + 1])):
+            if not (same(want, have) or (flushed and same(flushed(inputs[2 * t], inputs[2 * t + 1]), have))):
                 bad.append((t, f"{want:#010x}", f"{have:#010x}"))
         text = next(ln[0] for ln in lines if ln[0].startswith("SUST") and ln[2][40] == handle[1])
         assert not bad, f"{text}: thread, cpu, gpu = {bad[:6]}"
@@ -77,3 +154,23 @@ def test_gpu_records_mufu_results(gpu):
     assert sorted(res.mufu) == [(0x20, fbits(float(t)), launch.surfaces[(0, 1)].data[4 * t]) for t in range(32)]
     assert res.mufu_dropped == 0
     assert all(abs(fbits(2.0**t) - r) <= 2 for t, (_, _, r) in enumerate(sorted(res.mufu)))
+
+
+def test_brx_cases_match_the_interpreter(gpu):
+    prog = interp.Program(program(*BRX_PROGRAM), BRX_INFO)
+    tr = translate.translate(prog.instructions, BRX_INFO)
+    cpu = launch_for(prog, {1: BRX_TABLE})
+    on_gpu = copy.deepcopy(cpu)
+    interp.run(prog, cpu)
+    assert gpu.run(tr, on_gpu).status == 0
+    assert on_gpu.surfaces[0, 1].data[: 4 * 32] == cpu.surfaces[0, 1].data[: 4 * 32]
+    assert [on_gpu.surfaces[0, 1].data[4 * t] for t in range(32)] == [BRX_CASES[t % 4] for t in range(32)]
+
+
+def test_brx_to_an_address_outside_its_table_stops(gpu):
+    prog = interp.Program(program(*BRX_PROGRAM), BRX_INFO)
+    tr = translate.translate(prog.instructions, BRX_INFO)
+    # The bound buffer's last case is the BRA at 0x60, which no word of the program's constant data names.
+    launch = launch_for(prog, {1: struct.pack("<4I", 0x50, 0x70, 0x90, 0x60)})
+    assert gpu.run(tr, launch).status == translate.STATUS_BRX
+    assert [launch.surfaces[0, 1].data[4 * t] for t in range(4)] == [0x11, 0x22, 0x33, 0]

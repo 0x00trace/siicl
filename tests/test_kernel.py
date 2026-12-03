@@ -478,6 +478,23 @@ def test_sleep_and_the_counter_move_virtual_time(tmp_path):
     assert p.cpu.x(19) < p.cpu.x(20) < p.cpu.x(21) < p.cpu.x(22)
 
 
+def test_a_full_slice_advances_time_by_its_instructions(tmp_path):
+    # 900,000 instructions: four full slices, and a rest that costs no time.
+    p, end, _ = run(
+        tmp_path,
+        """
+        mov x19, #0xddd0
+        movk x19, #0x6, lsl #16
+        1: subs x19, x19, #1
+        b.ne 1b
+        svc #0x07
+        """,
+    )
+    assert kernel.SLICE_NS == kernel.SLICE * kernel.INSTRUCTION_PS // 1000
+    one = kernel.ns_to_ticks(kernel.SLICE_NS)
+    assert 4 * one <= p.ticks < 5 * one
+
+
 def test_thread_priority_and_core_svcs(tmp_path):
     p, end, _ = run(
         tmp_path,

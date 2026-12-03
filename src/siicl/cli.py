@@ -5,8 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shutil
 import struct
 import sys
+import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +20,7 @@ from siicl import (
     addrspace,
     boot,
     cpu,
+    gputrace,
     kernel,
     loader,
     npdm,
@@ -163,34 +167,118 @@ def _cpu_backend(choice: str | None):
         return None
 
 
+# The names of the frames the Vulkan backend writes (gpuvk.VulkanBackend.present), which a boot removes
+# from its frames folder before it starts; other files there are not the boot's.
+FRAME_NAME = re.compile(r"frame-[0-9]+\.png")
+
+
 def cmd_boot(args: argparse.Namespace) -> int:
     source = Path(args.file).expanduser()
+    script = None
+    if args.input is not None:
+        from siicl.services import hid
+
+        try:
+            script = hid.InputScript.parse(args.input)
+        except ValueError as err:
+            print(f"siicl: --input: {err}", file=sys.stderr)
+            return 2
     title_id, mods, npdm_raw = _load_exefs(source)
     if not mods:
         print("siicl: no exefs modules found", file=sys.stderr)
         return 2
     label = f"{title_id:016X}" if title_id is not None else source.stem
     out_dir = paths.ensure_outside_repo(Path(args.out) if args.out else paths.cache_dir() / label)
+    gputrace.Trace.folder_from_environment()  # refused here, before the boot, when it is in the repository
+    # The save data the game works on is a folder that the boot makes in out_dir and removes when it
+    # ends. Without --save the boot starts as a console that has never run the game; with it, each save
+    # starts as a copy of its folder in the --save folder, and the game's commits replace that folder,
+    # which must then not hold out_dir.
+    store = None
+    if args.save:
+        store = paths.ensure_outside_repo(Path(args.save).expanduser())
+        if out_dir.is_relative_to(store):
+            print(
+                f"siicl: --save {store} holds {out_dir}, where the boot keeps the copy of the save data the "
+                "game works on; choose a folder outside it",
+                file=sys.stderr,
+            )
+            return 2
+    # The boot writes the log and the frames there and empties the frames folder of old frames: through
+    # a link that could be anywhere, including the repository.
+    frames_dir, log_path = out_dir / "frames", out_dir / "boot.log"
+    for path in (frames_dir, log_path):
+        if paths.is_link(path):
+            print(f"siicl: {path} is a link; siicl writes only to a folder or file of its own", file=sys.stderr)
+            return 2
+        paths.ensure_outside_repo(path)
     out_dir.mkdir(parents=True, exist_ok=True)
     backend = _cpu_backend(args.cpu)
     if backend is None:
         return 2
     process = kernel.Process(mods, npdm.parse(npdm_raw) if npdm_raw else None, cpu=backend)
+    if title_id is not None:
+        process.program_id = title_id
     process.stub_unknown = args.stub_unknown
-    log_path = out_dir / "boot.log"
+    process.input_script = script
+    process.window = None
+    process.gpu = args.gpu if args.gpu is not None else ("vulkan" if args.window else _default_gpu())
+    process.frames_dir = frames_dir
+    process.max_frames, process.frame_step = args.frames, args.frame_step
+    for old in frames_dir.glob("frame-*.png"):
+        if FRAME_NAME.fullmatch(old.name) and old.is_file():
+            old.unlink()
     reader = nup.NupReader(source) if not source.is_dir() else None
     if reader is not None:
         process.romfs = _romfs_image(reader)
-    with log_path.open("w") as log:
-        print(
-            f"siicl boot log for {source.name}" + (f", title {title_id:016X}" if title_id is not None else ""), file=log
-        )
-        end = boot.boot(process, log, max_seconds=args.seconds)
-    if reader is not None:
-        reader.close()
+    if store is not None:
+        process.save_store = store
+        store.mkdir(parents=True, exist_ok=True)
+    # A folder of this boot's own, so that a boot never removes save data it did not make, such as the
+    # working copy of another boot with the same output folder.
+    process.save_root = Path(tempfile.mkdtemp(prefix="save-", dir=out_dir))
+    try:
+        with log_path.open("w") as log:
+            print(
+                f"siicl boot log for {source.name}" + (f", title {title_id:016X}" if title_id is not None else ""),
+                file=log,
+            )
+            if args.window:
+                print(_open_window(process, label), file=log)
+            end = boot.boot(process, log, max_seconds=args.seconds)
+            backend = process.services.get("gpu backend")
+            if backend is not None:
+                print(backend.summary(), file=log)
+                backend.close()
+            if process.window is not None:
+                process.window.close()
+    finally:
+        shutil.rmtree(process.save_root, ignore_errors=True)
+        if reader is not None:
+            reader.close()
     print(f"stopped at {process.seconds:.6f} s: {boot.describe_end(process, end)}")
     print(f"Wrote {log_path}", file=sys.stderr)
     return 0
+
+
+def _open_window(process, label: str) -> str:
+    """Open the window that shows the presented frames as `process.window`, and say how it went."""
+    from siicl import window
+
+    process.window = None
+    if process.gpu != "vulkan":
+        return "window: off, it needs --gpu vulkan"
+    process.window = window.open_window(f"siicl {label}", 1280, 720)
+    if process.window is None:
+        return "window: off, no X display (DISPLAY unset, or libX11 or the display could not be opened)"
+    return "window: open, 1280x720"
+
+
+def _default_gpu() -> str:
+    """The GPU backend of a boot that names none. It stays null while the Vulkan backend carries out
+    only clears: on lavapipe it makes a boot about 30% slower, and the window images it presents
+    are drawn, not cleared, so its frames show nothing yet."""
+    return "null"
 
 
 def _gib(n: int) -> str:
@@ -683,9 +771,48 @@ def build_parser() -> argparse.ArgumentParser:
         "otherwise unicorn)",
     )
     bt.add_argument(
+        "--save",
+        metavar="DIR",
+        help="keep the game's save data in DIR across boots, as a console does: each save the game opens starts "
+        "as a copy of its folder in DIR, and the game's commits write it back. A save's folder is named "
+        "SPACE-TYPE-PROGRAM-USER-SYSTEMID-INDEX, as the boot's own save folder shows. Default: each boot starts "
+        "with empty save data",
+    )
+    bt.add_argument(
         "--stub-unknown",
         action="store_true",
         help="answer service commands siicl does not implement with success, and list them, instead of stopping",
+    )
+    bt.add_argument(
+        "--gpu",
+        choices=("vulkan", "null", "off"),
+        default=None,
+        help="run each submit's work through the GPU engines and carry out its clears on a Vulkan device, "
+        "writing presented frames as PNG files (vulkan), log its clears, draws and dispatches (null), "
+        "or only write its semaphore releases (off). Default: null",
+    )
+    bt.add_argument(
+        "--frames", type=int, default=10, metavar="N", help="with --gpu vulkan, write at most N frames (default 10)"
+    )
+    bt.add_argument(
+        "--frame-step",
+        type=int,
+        default=150,
+        metavar="K",
+        help="with --gpu vulkan, write one frame in K presents, from the first (default 150)",
+    )
+    bt.add_argument(
+        "--window",
+        action="store_true",
+        help="show the presented frames in an X window, a few times a second (needs DISPLAY; implies --gpu "
+        "vulkan unless --gpu names another backend, and the boot runs without a window when there is none)",
+    )
+    bt.add_argument(
+        "--input",
+        metavar="SPEC",
+        help='press player 1\'s buttons at times of guest time, e.g. "A@8+0.2,START@12,LX=-1@14+0.5": '
+        "NAME@START[+DURATION] holds a button (A B X Y L R ZL ZR PLUS/START MINUS/SELECT UP DOWN LEFT RIGHT "
+        "LSTICK RSTICK; 0.1 s if no duration), AXIS=VALUE@START[+DURATION] tilts LX LY RX or RY from -1 to 1",
     )
     bt.set_defaults(func=cmd_boot)
 

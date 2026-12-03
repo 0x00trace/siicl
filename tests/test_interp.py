@@ -332,10 +332,10 @@ def test_uniform_instructions_run_once_per_warp():
 
 
 def test_instruction_without_a_rule():
-    lines = [("HADD2 R1, R2, R3", 0x230, {16: 1, 24: 2, 32: 3}), exit_(), bra_self(2)]
+    lines = [("HMUL2 R1, R2, R3", 0x232, {16: 1, 24: 2, 32: 3}), exit_(), bra_self(2)]
     prog = interp.Program(program(*lines), ComputeInfo((32, 1, 1), 0, 32, b""))
-    assert [(ins.name, why) for ins, why in prog.unsupported()] == [("HADD2", "no rule for HADD2")]
-    with pytest.raises(interp.Unsupported, match="0x0000 HADD2"):
+    assert [(ins.name, why) for ins, why in prog.unsupported()] == [("HMUL2", "no rule for HMUL2")]
+    with pytest.raises(interp.Unsupported, match="0x0000 HMUL2"):
         run(lines)
 
 

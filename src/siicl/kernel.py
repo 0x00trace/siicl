@@ -10,7 +10,7 @@ cores turns in a fixed order: on its turn, a core runs its highest-priority runn
 the thread makes an SVC or has run SLICE instructions. Threads of equal priority on a core take
 turns too. Nothing depends on the host's timing, so two runs of the same game do the same thing.
 
-Time is virtual. The system counter (19.2 MHz) advances by one nanosecond for each instruction of
+Time is virtual. The system counter (19.2 MHz) advances by INSTRUCTION_PS for each instruction of
 a full slice, by SVC_NS for each SVC, and by one tick for each read of the counter. When every
 thread is waiting, it jumps to the next timeout.
 """
@@ -37,6 +37,12 @@ FIRST_THREAD_ID = 0x100
 
 TICK_HZ = 19_200_000
 SLICE = 200_000
+# Guest time of one instruction of a full slice, in picoseconds. It is an estimate of the console's
+# speed, not a measurement: cores of about 1 GHz that finish two to three instructions per cycle.
+# At 1,000 a game's CPU-bound loading took 2.5 times as much guest time, and since all threads
+# share the one CPU here, even that is slower than the console's several cores.
+INSTRUCTION_PS = 400
+SLICE_NS = SLICE * INSTRUCTION_PS // 1000
 SVC_NS = 1_000
 
 CURRENT_THREAD = 0xFFFF8000
@@ -254,7 +260,15 @@ class Process:
         self.queues: dict[int, list[Thread]] = {c: [] for c in self.cores}
         self.services: dict[str, object] = {}  # state the services keep for the process
         self.romfs = None  # the game's romfs image (siicl.romfs.RomFsImage), if it has one
+        self.save_root = None  # the host folder that holds the game's save data (a pathlib.Path), if any
+        self.save_store = None  # a host folder that keeps the save data the game commits across runs, if any
+        self.program_id = npdm.program_id if npdm else 0  # the title's program ID, which save data are kept by
         self.stub_unknown = False  # answer unknown service commands with success instead of ending the run
+        self.gpu = "null"  # the GPU backend the channels run their work on: "vulkan", "null" records it, "off" skips it
+        self.frames_dir = None  # where the vulkan backend writes presented frames as PNG files
+        self.max_frames, self.frame_step = 10, 150  # it writes at most max_frames, one per frame_step presents
+        self.input_script = None  # the scripted controller input (siicl.services.hid.InputScript), if any
+        self.timers: list[list] = []  # [due tick, period in ticks, callback], run on a regular tick of guest time
         self.stubbed: list[str] = []
         self.condvar_waiters: list[Thread] = []
         self.arbiter_waiters: list[Thread] = []
@@ -412,6 +426,19 @@ class Process:
 
                 svcs.time_out(self, t)
 
+    def every(self, seconds: float, callback) -> None:
+        """Call callback() each time the given guest time has passed, as a timer of the console would."""
+        period = max(1, round(seconds * TICK_HZ))
+        self.timers.append([self.ticks + period, period, callback])
+
+    def _run_timers(self) -> None:
+        # A timer that fell behind (when time jumped to a thread's deadline) runs once, not once per period.
+        for timer in self.timers:
+            due, period, callback = timer
+            if self.ticks >= due:
+                timer[0] = due + period * ((self.ticks - due) // period + 1)
+                callback()
+
     # Running
 
     @property
@@ -457,6 +484,7 @@ class Process:
                     return End("deadlock", "every thread is waiting, and none has a timeout")
                 self.ticks = max(self.ticks, min(deadlines))
                 self._time_out()
+                self._run_timers()
                 continue
             self.switch_to(thread)
             if self.cpu.native_counter:
@@ -468,7 +496,7 @@ class Process:
                 stop = self.cpu.run(limit=SLICE)
             thread.pc = self.cpu.pc
             if stop.reason == "limit":
-                self.ticks += ns_to_ticks(SLICE)
+                self.ticks += ns_to_ticks(SLICE_NS)
                 self.yield_thread(thread)
             elif stop.reason == "svc":
                 self.ticks += ns_to_ticks(SVC_NS)
@@ -484,6 +512,7 @@ class Process:
                 return End("crash", f"the game crashed: {stop.describe()}", thread, stop)
             thread.context = self.cpu.save_context()
             self._time_out()
+            self._run_timers()
 
     # Logs
 

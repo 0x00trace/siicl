@@ -91,7 +91,13 @@ How each field was checked against the sample's compute programs:
 - Registers: in every program the count is 3 more than the highest register number the code uses.
 - Constant data: the programs that read constant buffer 1 (`c[0x1][...]`) are exactly the ones with a nonzero size here, and their reads stay inside it. The data sits in the code after the last instruction's padding. This reading rests on 3 programs, and in one of them the data is all zeros.
 
-The meaning of the other words is not known, and graphics programs have not been checked.
+The meaning of the other words is not known.
+
+## Constant data of a graphics program
+
+A vertex or pixel program's control section gives its constant data too, with the size at 0x3C. Its offset is the word at 0x40, counted from the start of the code section, program header included. The word at 0x38 equals it in some of the sample's pixel programs and is the header's size (0x80) less in others, so 0x38 is not the offset from the end of the header. Compute programs show the same two kinds, so `compute_info()`'s reading of 0x38 may be off by 0x80 in some; that has not been checked against their reads.
+
+The compiler puts the jump tables of `BRX`, the indirect branch, there, and the program reads them as constant buffer 1. A switch loads a word of a table by its case number (`LDC Rt, c[0x1][Ri]`, after clamping the number) and branches to it with `BRX Rt -n`, whose offset is minus the address after the `BRX`, so each word is the address of an instruction, counted from the start of the code after the header. This was checked on every pixel program of the sample that has a `BRX`: the first word of each table is the address of the instruction after the `BRX`, and every word is the address of an instruction of the program. Since the tables are made by the compiler, the driver must bind constant buffer 1 to them for draws; the translator takes the words as the `BRX`'s possible targets.
 
 ## Not yet known
 
