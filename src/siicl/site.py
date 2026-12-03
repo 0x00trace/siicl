@@ -10,6 +10,7 @@ The page itself (index.html, style.css, app.js, the font and the icon) is in sit
 
 from __future__ import annotations
 
+import difflib
 import html
 import json
 import os
@@ -250,7 +251,7 @@ def _parse(text: str | None) -> list[roadmap.Milestone] | None:
 
 
 def _progress_note(text: str | None, milestones: list[roadmap.Milestone] | None) -> tuple[int, str] | None:
-    """The progress paragraph of the current milestone, or None when it has none yet.
+    """The progress note of the current milestone, or None when it has none yet.
 
     Only when the stage tables can't be read, as in older documents, is there no current milestone; then it is
     the paragraph of the first milestone that has one.
@@ -298,19 +299,140 @@ def _stage_events(sha: str, before: StageStates, after: StageStates) -> list[dic
     return events
 
 
+def _account(note: str) -> str:
+    """What a progress note tells beyond its summary, casefolded on one line: the paragraphs after its first, or
+    its only one."""
+    paragraphs = note.split("\n\n")
+    return " ".join(" ".join(paragraphs[1:] or paragraphs).split()).casefold()
+
+
 def _same_note(a: tuple[int, str], b: tuple[int, str]) -> bool:
-    """Whether two progress notes say the same thing: a change of case or spacing is not an advance."""
-    return a[0] == b[0] and " ".join(a[1].split()).casefold() == " ".join(b[1].split()).casefold()
+    """Whether two progress notes say the same thing: a change of case, spacing or paragraph breaks is not an
+    advance, nor is moving or repeating sentences within the note, nor a new summary over the same account."""
+    if a[0] != b[0]:
+        return False
+    text, told, account = (
+        [" ".join(note.split()).casefold() for _, note in (a, b)],
+        [{_norm(s) for p in note.split("\n\n") for s in sentences(p)} for _, note in (a, b)],
+        [_account(note) for _, note in (a, b)],
+    )
+    if text[0] == text[1] or account[0] == account[1]:
+        return True
+    # The same sentences, with those that both accounts tell in the same order: the order of events is told.
+    order = [list(dict.fromkeys(sentences(note))) for note in account]
+    both = set(order[0]) & set(order[1])
+    return told[0] == told[1] and [s for s in order[0] if s in both] == [s for s in order[1] if s in both]
+
+
+SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[.!?][)\"'`])\s+")
+
+
+def sentences(paragraph: str) -> list[str]:
+    """The sentences of a paragraph of plain text."""
+    return [s for s in SENTENCE_END.split(paragraph) if s]
+
+
+SIMILAR = 0.5
+"""How alike a sentence and one of the note before must be, as difflib's ratio of their words, to be one edited."""
+GREW = 0.8
+"""The share of a sentence's words, at least 3, that a longer one must keep in one run to be it grown."""
+
+
+def _word(word: str) -> str:
+    """A word as the comparison sees it: without the punctuation around it, and casefolded."""
+    return word.strip(".,;:!?()\"'").casefold()
+
+
+def _norm(sentence: str) -> str:
+    """A sentence as a note's sentences are told apart: casefolded, with single spaces."""
+    return " ".join(sentence.split()).casefold()
+
+
+Edit = tuple[list[str], difflib.SequenceMatcher]
+"""A sentence gone from a note, as its words, and how a new sentence lines up with it."""
+
+
+def _edits(new: list[str], gone: list[str]) -> dict[str, Edit]:
+    """Which new sentence is an edit of which sentence gone from the note: each pair alike (see SIMILAR and
+    GREW), the most alike first, and each sentence in one pair at most. The sentences are given as _norm gives
+    them, and their words line up without the punctuation around them."""
+    gone_keys = [[_word(w) for w in was.split()] for was in gone]
+    pairs = []
+    for i, sentence in enumerate(new):
+        keys = [_word(w) for w in sentence.split()]
+        for j, was in enumerate(gone_keys):
+            m = difflib.SequenceMatcher(None, was, keys, autojunk=False)
+            alike = m.real_quick_ratio() >= SIMILAR and m.quick_ratio() >= SIMILAR and m.ratio() >= SIMILAR
+            grew = len(was) >= 3 and m.find_longest_match().size >= GREW * len(was)
+            if alike or grew:
+                pairs.append((-m.ratio(), i, j, m))
+    edits: dict[str, Edit] = {}
+    used: set[int] = set()
+    for _, i, j, m in sorted(pairs, key=lambda p: p[:3]):
+        if new[i] not in edits and j not in used:
+            edits[new[i]] = (gone[j].split(), m)
+            used.add(j)
+    return edits
+
+
+def _new_words(words: list[str], edit: Edit | None) -> list[bool]:
+    """Which words of a new sentence, as _norm gives it, are new: those an edit changed, its punctuation
+    included, or all of them."""
+    new = [True] * len(words)
+    if edit is not None:
+        was, m = edit
+        for tag, i1, _, j1, j2 in m.get_opcodes():
+            if tag == "equal":
+                for k in range(j2 - j1):
+                    new[j1 + k] = was[i1 + k] != words[j1 + k]
+    # A single old word between two changes, such as "the", reads as part of one change.
+    for i in range(1, len(words) - 1):
+        if new[i - 1] and new[i + 1]:
+            new[i] = True
+    return new
+
+
+def marked(before: str | None, note: str) -> list[list[dict]]:
+    """The paragraphs of a progress note, each as runs of its words, with whether each run is new: not in the
+    note before it. With no note before it, nothing is new.
+
+    A sentence the note before has, in any paragraph, is old. A new sentence like one that the note no longer has
+    is that one edited (see _edits), and the words that changed are new. Any other sentence is new as a whole, so
+    the words it shares with the note before by chance, such as "the" or "GPU", don't break it up.
+    """
+    split = [[sentences(p) for p in text.split("\n\n")] if text is not None else [] for text in (before, note)]
+    old = dict.fromkeys(_norm(s) for p in split[0] for s in p)
+    now = dict.fromkeys(_norm(s) for p in split[1] for s in p)
+    edits = _edits([s for s in now if s not in old], [s for s in old if s not in now])
+    paragraphs = []
+    for paragraph in split[1]:
+        runs: list[dict] = []
+        for sentence in paragraph:
+            words, key = sentence.split(), _norm(sentence)
+            if before is None or key in old:
+                marks = [False] * len(words)
+            else:
+                marks = _new_words(key.split(), edits.get(key))
+            for word, new in zip(words, marks, strict=True):
+                if runs and runs[-1]["new"] == new:
+                    runs[-1]["text"] += " " + word
+                else:
+                    runs.append({"text": word, "new": new})
+        paragraphs.append(runs)
+    return paragraphs
 
 
 def history(root: Path) -> dict:
     """The first-parent commits of HEAD, oldest first, with the tests and the roadmap at each, the changes to
-    the stages, and each advance of the progress paragraph.
+    the stages, and each advance of the progress note.
 
-    A progress note that only rewords the last one in form (its lead, markdown, case or line breaks) keeps the
-    commit that made the advance and takes the newer wording. A commit that finishes the current milestone can
-    also change that milestone's note, which is no longer the current one: its note counts when it differs from
-    the one in the last readable roadmap.
+    A progress note that only rewords the last one in form (its lead, markdown, case, line or paragraph breaks)
+    or only changes its summary keeps the commit that made the advance and takes the newer wording. A commit that
+    finishes the current milestone can also change that milestone's note, which is no longer the current one: its
+    note counts when it differs from the one in the last readable roadmap.
+
+    Each advance holds its note's paragraphs, with what is new since the advance before it in that milestone
+    marked (see marked).
     """
     commits = first_parent_log(root)
     if not commits:
@@ -363,8 +485,11 @@ def history(root: Path) -> dict:
             # The milestones this commit finished, whose notes are no longer the current one.
             for finished in range(was_current, number) if was_current is not None else ():
                 note = (finished, now_notes[finished]) if finished in now_notes else None
+                # A note the same as the last advance still takes the newer wording (see record).
                 if note is not None and (
-                    finished not in was_notes or not _same_note(note, (finished, was_notes[finished]))
+                    finished not in was_notes
+                    or not _same_note(note, (finished, was_notes[finished]))
+                    or (last_note is not None and _same_note(note, last_note))
                 ):
                     record(c, pr, note)
             was_current, was_notes = number, now_notes
@@ -373,6 +498,9 @@ def history(root: Path) -> dict:
             record(c, pr, note)
         previous_doc = doc
         rows.append(row)
+    for i, note in enumerate(notes):
+        before = notes[i - 1] if i and notes[i - 1]["milestone"] == note["milestone"] else None
+        note["paragraphs"] = marked(before and before["text"], note["text"])
     return {"commits": rows, "events": events, "progress": notes}
 
 

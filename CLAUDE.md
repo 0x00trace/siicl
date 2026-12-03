@@ -14,7 +14,7 @@ Never commit game files or anything taken from them. This covers dumps, extracte
 
 ## Rule: keep the roadmap current
 
-- A pull request that starts or finishes a stage of `docs/roadmap.md` changes the stage's status there in the same pull request: `Done`, `In progress` or `Planned`. When the boot of the sample gets further, it also updates the progress paragraph of the current milestone.
+- A pull request that starts or finishes a stage of `docs/roadmap.md` changes the stage's status there in the same pull request: `Done`, `In progress` or `Planned`. When the boot of the sample gets further, it also updates the progress note of the current milestone: a summary of a few sentences in its first paragraph, and the account in the paragraphs after it. The progress site shows the summary and folds the account away.
 - After a change to a stage table, run `uv run siicl roadmap` to redraw `docs/roadmap.svg`. `tests/test_roadmap.py` fails when the drawing doesn't match the tables.
 - When work shows that a stage is missing, is too large or belongs to another milestone, change the tables in a pull request of its own.
 

@@ -271,6 +271,186 @@ def test_a_reworded_progress_note_keeps_its_advance_and_takes_the_new_words(tmp_
     assert [(p["pr"], p["text"]) for p in progress] == [(1, "The game starts.")]
 
 
+def test_a_summary_over_the_same_account_keeps_its_advance_and_takes_the_new_words(tmp_path):
+    r = Repo(tmp_path / "repo")
+    doc = lambda note: roadmap_doc("Done", "Done", "In progress", note)  # noqa: E731
+    r.commit("feat: start (#1)", {"docs/roadmap.md": doc("the game starts. It opens the display.")})
+    # The same account, now in two paragraphs under a summary: no advance.
+    r.commit(
+        "docs: sum it up (#2)",
+        {"docs/roadmap.md": doc("it shows the display.\n\nThe game starts.\n\nIt opens the display.")},
+    )
+    # A new summary alone is no advance either.
+    r.commit(
+        "docs: sum it up again (#3)",
+        {"docs/roadmap.md": doc("it opens the display.\n\nThe game starts.\n\nIt opens the display.")},
+    )
+    r.commit(
+        "feat: draw (#4)",
+        {"docs/roadmap.md": doc("it draws.\n\nThe game starts.\n\nIt opens the display. It draws a frame.")},
+    )
+    progress = site.history(r.root)["progress"]
+    assert [(p["pr"], p["text"]) for p in progress] == [
+        (1, "It opens the display.\n\nThe game starts.\n\nIt opens the display."),
+        (4, "It draws.\n\nThe game starts.\n\nIt opens the display. It draws a frame."),
+    ]
+
+
+def test_moving_sentences_between_summary_and_account_is_no_advance(tmp_path):
+    r = Repo(tmp_path / "repo")
+    doc = lambda note: roadmap_doc("Done", "Done", "In progress", note)  # noqa: E731
+    r.commit("feat: start (#1)", {"docs/roadmap.md": doc("it starts. It draws.\n\nThe game starts.")})
+    r.commit("docs: move a sentence (#2)", {"docs/roadmap.md": doc("it starts.\n\nIt draws. The game starts.")})
+    r.commit("docs: move one back (#3)", {"docs/roadmap.md": doc("it starts. The game starts.\n\nIt draws.")})
+    # A sentence of the account repeated in the summary is no advance either.
+    r.commit("docs: repeat one (#4)", {"docs/roadmap.md": doc("it starts. It draws.\n\nThe game starts. It draws.")})
+    progress = site.history(r.root)["progress"]
+    assert [(p["pr"], p["text"]) for p in progress] == [(1, "It starts. It draws.\n\nThe game starts. It draws.")]
+
+
+def test_reordering_the_account_is_an_advance(tmp_path):
+    r = Repo(tmp_path / "repo")
+    doc = lambda note: roadmap_doc("Done", "Done", "In progress", note)  # noqa: E731
+    r.commit("feat: start (#1)", {"docs/roadmap.md": doc("it starts.\n\nThe game waits. The title appears.")})
+    r.commit("fix: reorder (#2)", {"docs/roadmap.md": doc("it starts.\n\nThe title appears. The game waits.")})
+    progress = site.history(r.root)["progress"]
+    assert [p["pr"] for p in progress] == [1, 2]
+
+
+def test_finishing_a_milestone_takes_its_new_summary_over_the_same_account(tmp_path):
+    r = Repo(tmp_path / "repo")
+    r.commit(
+        "feat: start (#1)",
+        {
+            "docs/roadmap.md": milestones_doc(
+                (None, [("A", "Done")]), ("it starts.", [("B", "In progress")]), (None, [("C", "Planned")])
+            )
+        },
+    )
+    r.commit(
+        "feat: finish (#2)",
+        {
+            "docs/roadmap.md": milestones_doc(
+                (None, [("A", "Done")]), ("it runs.\n\nIt starts.", [("B", "Done")]), (None, [("C", "Planned")])
+            )
+        },
+    )
+    progress = site.history(r.root)["progress"]
+    assert [(p["pr"], p["milestone"], p["text"]) for p in progress] == [(1, 1, "It runs.\n\nIt starts.")]
+
+
+def test_each_advance_marks_what_is_new_in_it(tmp_path):
+    r = Repo(tmp_path / "repo")
+    doc = lambda note: roadmap_doc("Done", "Done", "In progress", note)  # noqa: E731
+    r.commit("feat: start (#1)", {"docs/roadmap.md": doc("the game starts. It stops at a missing service.")})
+    # A new sentence that shares a few words with the one it replaces ("It", "stops at", "service.") is new whole.
+    r.commit(
+        "feat: open the display (#2)",
+        {"docs/roadmap.md": doc("the game starts. It opens the display, and then it stops at the camera service.")},
+    )
+    # In an edited sentence only the words that changed are new.
+    r.commit(
+        "feat: draw (#3)",
+        {
+            "docs/roadmap.md": doc(
+                "it draws.\n\nThe game starts. It opens the display and the window, and then it stops at the "
+                "camera service.\n\nIt draws a frame."
+            )
+        },
+    )
+    progress = site.history(r.root)["progress"]
+
+    def marks(p):
+        return [[(run["text"], run["new"]) for run in paragraph] for paragraph in p["paragraphs"]]
+
+    # The first note of a milestone has nothing to compare with, so none of it is marked.
+    assert marks(progress[0]) == [[("The game starts. It stops at a missing service.", False)]]
+    assert marks(progress[1]) == [
+        [("The game starts.", False), ("It opens the display, and then it stops at the camera service.", True)]
+    ]
+    assert marks(progress[2]) == [
+        [("It draws.", True)],
+        [
+            ("The game starts. It opens the", False),
+            ("display and the window,", True),
+            ("and then it stops at the camera service.", False),
+        ],
+        [("It draws a frame.", True)],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("before", "note", "expected"),
+    [
+        # A single old word between two changes is part of one change.
+        (
+            "It starts the engine and stops.",
+            "It starts its engine, the GPU and stops.",
+            [[("It starts", False), ("its engine, the GPU", True), ("and stops.", False)]],
+        ),
+        # Another paragraph's sentence, and a change of case or spacing, are not new.
+        ("It starts.\n\nIt stops.", "It  STOPS. It starts.", [[("It STOPS. It starts.", False)]]),
+        (None, "It starts.", [[("It starts.", False)]]),
+        # Each removed sentence is the edit of one new sentence at most: the one most like it.
+        (
+            "The game renders the loading screen and displays the menu.",
+            "The game renders the updated loading screen and displays the menu. The game renders the menu.",
+            [
+                [
+                    ("The game renders the", False),
+                    ("updated", True),
+                    ("loading screen and displays the menu.", False),
+                    ("The game renders the menu.", True),
+                ]
+            ],
+        ),
+        # A word whose punctuation changed is new, though the sentences are paired without it.
+        (
+            "It runs for .5 seconds.",
+            "It runs for 5 seconds.",
+            [[("It runs for", False), ("5", True), ("seconds.", False)]],
+        ),
+        # A sentence that grows keeps its old words unmarked.
+        (
+            "The game starts its engine.",
+            "The game starts its engine, opens the GPU driver, the display and the audio service, and creates a "
+            "window and its images.",
+            [
+                [
+                    ("The game starts its", False),
+                    (
+                        "engine, opens the GPU driver, the display and the audio service, and creates a window and "
+                        "its images.",
+                        True,
+                    ),
+                ]
+            ],
+        ),
+        # A new sentence like one the note keeps is not an edit of it.
+        (
+            "The GPU clears the target.",
+            "The GPU clears the target. The GPU draws the scene.",
+            [[("The GPU clears the target.", False), ("The GPU draws the scene.", True)]],
+        ),
+    ],
+)
+def test_marked(before, note, expected):
+    assert [[(run["text"], run["new"]) for run in p] for p in site.marked(before, note)] == expected
+
+
+@pytest.mark.parametrize(
+    ("paragraph", "expected"),
+    [
+        ("It opens a channel (/dev/gpu). siicl answers.", ["It opens a channel (/dev/gpu).", "siicl answers."]),
+        ('It asks "why?" It stops!  It ends.', ['It asks "why?"', "It stops!", "It ends."]),
+        ("See boot.md for more. It ends.", ["See boot.md for more.", "It ends."]),
+        ("One sentence", ["One sentence"]),
+    ],
+)
+def test_sentences(paragraph, expected):
+    assert site.sentences(paragraph) == expected
+
+
 def test_history_does_not_depend_on_color_settings(repo):
     repo.git("config", "color.ui", "always")
     repo.git("config", "color.grep", "always")

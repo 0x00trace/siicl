@@ -128,6 +128,7 @@
     const inProgress = m.stages.filter((st) => st.status === "In progress");
     const latest = data.progress.length ? data.progress[data.progress.length - 1] : null;
     const note = m.progress || (latest && latest.text);
+    const [summary, ...account] = note ? paragraphsOf(note) : [];
     add($("hero"),
       h("p", { class: "hero-over" }, "Milestone " + m.number),
       h("h1", { class: "hero-title", id: "hero-title" }, m.name),
@@ -143,7 +144,8 @@
           h("h2", { id: "now-title" }, "How far the boot gets"),
           inProgress.map((st) => h("p", { class: "now-stage" }, glyph(st.status), "Working on stage " + st.number + ": " + st.name)),
         ),
-        h("p", { class: "now-text" }, note),
+        h("p", { class: "now-text" }, summary),
+        account.length > 0 && accountOf(account.map((p) => h("p", {}, p)), "Read the whole account"),
         latest && latest.text === note &&
           h("p", { class: "now-meta" }, "Last moved on " + longDate(latest.date) + ", in ", ref(latest)),
       ),
@@ -284,10 +286,17 @@
           h("h3", {}, "Milestone " + m.number + ": " + m.name),
           m.goal && h("p", { class: "panel-goal" }, m.goal)),
         h("p", { class: "panel-counts" }, countsText(m))),
-      m.progress && m !== current && h("p", { class: "panel-note" }, h("strong", {}, "Progress on the sample: "), m.progress),
+      m.progress && m !== current && panelNote(m.progress),
       h("ol", { class: "stages" }, m.stages.map((st) => stageRow(st))),
       doc && h("p", { class: "panel-more" }, link(doc, "Read milestone " + m.number + " in docs/roadmap.md")),
     );
+  }
+
+  function panelNote(note) {
+    const [summary, ...account] = paragraphsOf(note);
+    return h("div", { class: "panel-note" },
+      h("p", {}, h("strong", {}, "Progress on the sample: "), summary),
+      account.length > 0 && accountOf(account.map((p) => h("p", {}, p)), "Read the whole account"));
   }
 
   function stageRow(st) {
@@ -570,59 +579,39 @@
             h("td", {}, ref(r), " ", r.title)))))));
   }
 
-  /* Boot progress: each version of the progress paragraph, newest first, with its new words marked. */
-  function diffWords(before, after) {
-    const a = after.split(/\s+/).filter(Boolean);
-    if (!before) return [after];
-    const b = before.split(/\s+/).filter(Boolean);
-    const n = a.length, m = b.length;
-    if (n * m > 4e6) return [after];
-    const L = new Uint16Array((n + 1) * (m + 1));
-    for (let i = n - 1; i >= 0; i--) {
-      for (let j = m - 1; j >= 0; j--) {
-        L[i * (m + 1) + j] = a[i] === b[j] ? L[(i + 1) * (m + 1) + j + 1] + 1 : Math.max(L[(i + 1) * (m + 1) + j], L[i * (m + 1) + j + 1]);
-      }
-    }
-    const kept = new Array(n).fill(false);
-    for (let i = 0, j = 0; i < n && j < m;) {
-      if (a[i] === b[j]) { kept[i] = true; i++; j++; } else if (L[(i + 1) * (m + 1) + j] >= L[i * (m + 1) + j + 1]) i++; else j++;
-    }
-    const out = [];
-    let run = [];
-    let added = false;
-    const flush = () => {
-      if (!run.length) return;
-      const text = run.join(" ");
-      out.push(added ? h("ins", {}, text) : text);
-      run = [];
-    };
-    a.forEach((word, i) => {
-      if (run.length && added !== !kept[i]) { flush(); out.push(" "); }
-      added = !kept[i];
-      run.push(word);
-    });
-    flush();
-    return out;
-  }
+  /* Progress notes. A note's first paragraph sums up how far the boot gets; the paragraphs after it give the
+     account, behind a disclosure so that the summary reads at a glance. */
+  const paragraphsOf = (note) => note.split("\n\n");
+  const accountOf = (paragraphs, label) =>
+    h("details", { class: "account" },
+      h("summary", {}, label),
+      h("div", { class: "account-body" }, paragraphs));
+
+  /* A paragraph of an update, given as runs of its words: the runs new in the update are marked. */
+  const markedParagraph = (runs, props) =>
+    h("p", props, runs.map((run, i) => [i ? " " : null, run.new ? h("ins", {}, run.text) : run.text]));
 
   function renderUpdates() {
     const root = $("updates");
     const updates = [...data.progress].reverse();
     if (!updates.length) {
-      root.append(h("p", { class: "empty" }, "The roadmap has no progress paragraph yet."));
+      root.append(h("p", { class: "empty" }, "The roadmap has no progress note yet."));
       return;
     }
     const SHOWN = 3;
     const list = h("ol", { class: "updates", id: "update-list" });
     updates.forEach((u, i) => {
-      const older = updates[i + 1];
+      // A page cached from before the data had paragraphs gives the note's text alone.
+      const [summary, ...account] = u.paragraphs || [[{ text: u.text, new: false }]];
+      const label = "Read the whole account" + (account.flat().some((run) => run.new) ? ", its changes underlined" : "");
       list.append(h("li", { class: "update", hidden: i >= SHOWN },
         h("p", { class: "update-meta" },
           h("time", { datetime: u.date }, longDate(u.date)),
           h("span", {}, "Milestone " + u.milestone),
           h("span", {}, u.pr != null ? "Pull request " : "Commit ", ref(u)),
           i === 0 && h("span", { class: "update-latest" }, "Latest")),
-        h("p", { class: "update-text" }, diffWords(older && older.milestone === u.milestone ? older.text : null, u.text))));
+        markedParagraph(summary, { class: "update-text" }),
+        account.length > 0 && accountOf(account.map((p) => markedParagraph(p)), label)));
     });
     root.append(list);
     if (updates.length > SHOWN) {

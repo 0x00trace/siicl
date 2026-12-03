@@ -70,7 +70,7 @@ class Details:
     cells: dict[tuple[int, int], dict[str, str]]
     """(milestone number, stage number): the stage row's cells as plain text, by column name."""
     progress: dict[int, str]
-    """Milestone number: what its progress paragraph says about the sample, as plain text (see sample_text)."""
+    """Milestone number: what its progress note says about the sample, as plain text (see note_text)."""
 
 
 PROGRESS_LEAD = "Progress on the sample:"
@@ -78,7 +78,13 @@ PROGRESS_LEAD = "Progress on the sample:"
 STATUS_LEAD = "Status:"
 OLD_SAMPLE_LEAD = re.compile(r"\bOn the sample,\s*")
 RULE_CELL = re.compile(r":?-+:?")
-HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
+# A line that ends a progress note: a heading, a table row, a list item or a thematic break.
+NOTE_END = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|\||[-*+][ \t]|\d+[.)][ \t]|(?:[-*_][ \t]*){3,}$)")
+# A line that ends a paragraph of the note with no blank line before it: the same, except that, as in Markdown,
+# only an ordered list that starts at 1 interrupts a paragraph.
+PARAGRAPH_END = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|\||[-*+][ \t]|1[.)][ \t]|(?:[*_][ \t]*){3,}$)")
+# A line under a paragraph that makes it a heading.
+SETEXT_UNDERLINE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
 
 
 def sample_text(paragraph: str) -> str | None:
@@ -98,8 +104,22 @@ def sample_text(paragraph: str) -> str | None:
     return _sentence_case(text) if text else None
 
 
+def note_text(paragraphs: list[str]) -> str | None:
+    """A progress note as plain text, or None when its first paragraph says nothing about the sample.
+
+    The note is its progress paragraph (see sample_text), which sums up how far the boot gets, and the
+    paragraphs after it up to the next heading, table, list or thematic break, which give the account. A note in
+    the older form is its Status: paragraph alone. Each paragraph is on one line, and a blank line separates them.
+    """
+    summary = sample_text(paragraphs[0])
+    if summary is None:
+        return None
+    account = (" ".join(plain(p).split()) for p in paragraphs[1:])
+    return "\n\n".join([summary, *filter(None, account)])
+
+
 def details(text: str) -> Details:
-    """The goals, stage cells and progress paragraphs of a roadmap document.
+    """The goals, stage cells and progress notes of a roadmap document.
 
     Unlike parse, this never raises: it reads old forms of the document too, and skips a row or a table it
     can't read.
@@ -110,17 +130,40 @@ def details(text: str) -> Details:
     section: int | str | None = None
     in_stages = False
     header: list[str] | None = None
+    # The lines of the paragraph being read, and the paragraphs of the progress note it belongs to.
     paragraph: list[str] | None = None
+    note: list[str] | None = None
+
+    def finish_note() -> None:
+        nonlocal note
+        if isinstance(section, int) and note and (found := note_text(note)):
+            progress.setdefault(section, found)
+        note = None
 
     for line in [*text.splitlines(), ""]:
         if paragraph is not None:
-            # A heading ends the paragraph without a blank line before it, and is read below as a heading.
-            if line.strip() and not HEADING.match(line):
+            # An underlined paragraph is a heading, before which the note ends.
+            if SETEXT_UNDERLINE.match(line):
+                paragraph = None
+                finish_note()
+                continue
+            # A heading, table row or list item ends the paragraph without a blank line before it, and is read
+            # below as what it is.
+            if line.strip() and not PARAGRAPH_END.match(line):
                 paragraph.append(line.strip())
                 continue
-            if isinstance(section, int) and (note := sample_text(" ".join(paragraph))):
-                progress.setdefault(section, note)
+            note.append(" ".join(paragraph))
             paragraph = None
+            # The older form's note is its Status: paragraph alone.
+            if note[0].startswith(STATUS_LEAD):
+                finish_note()
+        if note is not None:
+            if not line.strip():
+                continue
+            if not NOTE_END.match(line) and not line.startswith((PROGRESS_LEAD, STATUS_LEAD)):
+                paragraph = [line.strip()]
+                continue
+            finish_note()
         if line.startswith("## "):
             m = MILESTONE_HEADING.match(line)
             section = int(m.group(1)) if m else "milestones" if line.strip() == "## Milestones" else None
@@ -130,7 +173,7 @@ def details(text: str) -> Details:
             in_stages, header = line.strip() == "### Stages", None
             continue
         if isinstance(section, int) and line.startswith((PROGRESS_LEAD, STATUS_LEAD)):
-            paragraph = [line.strip()]
+            paragraph, note, header = [line.strip()], [], None
             continue
         if not line.startswith("|"):
             header = None
@@ -151,6 +194,7 @@ def details(text: str) -> Details:
             goals[int(m.group(1))] = plain(row[header.index("Goal")] if "Goal" in header else row[-1])
         elif isinstance(section, int) and in_stages:
             cells[(section, int(m.group(1)))] = {name: plain(cell) for name, cell in zip(header, row, strict=True)}
+    finish_note()
     return Details(goals, cells, progress)
 
 
