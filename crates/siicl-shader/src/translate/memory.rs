@@ -3,7 +3,7 @@
 use super::{
     RegFile, STATUS_TRACED, SU_CHANNELS, SU_COORDS, SurfaceImage, TEX_COORDS, TextureHandle,
     Traced, Translator, at, finish, int_field, lookup, mods, pair_repr, stop_iteration, str_repr,
-    tex_source_count, text_value, texture_handle, trace, value_str,
+    tex_source_count, text_value, texture_handle, trace, unpack, value_str,
 };
 use crate::sass::{self, Instruction, Kind, Operand};
 use crate::spirv::{Op, capability, image_operands, scope, storage};
@@ -48,19 +48,6 @@ const ATOMIC: [(&str, Op); 4] = [
     ("OR", Op::AtomicOr),
     ("XOR", Op::AtomicXor),
 ];
-
-/// The items of a slice as an array of `N`, or Python's ValueError of an unpacking that doesn't
-/// fit.
-fn unpack<const N: usize, T: Copy>(items: &[T]) -> Result<[T; N]> {
-    <[T; N]>::try_from(items).map_err(|_| {
-        let got = items.len();
-        let what = if got > N { "too many" } else { "not enough" };
-        Error::new(
-            "ValueError",
-            format!("{what} values to unpack (expected {N}, got {got})"),
-        )
-    })
-}
 
 /// Python's AttributeError for an operand's register that is None.
 fn no_register() -> Error {

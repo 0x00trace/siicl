@@ -3,26 +3,13 @@
 
 use super::{
     Mods, NAN, STATUS_WORDS, Translator, at, combine, finish, int_field, lookup, mods, str_repr,
+    unpack,
 };
 use crate::sass::{Instruction, Kind, Operand};
 use crate::spirv::{Op, glsl, scope, storage};
 use crate::{Error, Result};
 
 // -- Python's unpacking -------------------------------------------------------------------------
-
-/// Python's `a, b, ... = items` into exactly `N` names, with its ValueError when the count
-/// differs.
-fn unpack<T: Copy, const N: usize>(items: &[T]) -> Result<[T; N]> {
-    <[T; N]>::try_from(items).map_err(|_| {
-        let got = items.len();
-        let message = if got > N {
-            format!("too many values to unpack (expected {N}, got {got})")
-        } else {
-            format!("not enough values to unpack (expected {N}, got {got})")
-        };
-        Error::new("ValueError", message)
-    })
-}
 
 /// Python's ValueError when a starred unpacking such as `a, *rest = items` gets fewer than
 /// `least` items.

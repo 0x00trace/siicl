@@ -7,44 +7,12 @@
 
 use super::{
     ATTR_COUNT, ATTR_FRONT_FACE, ATTR_GENERIC, ATTR_GENERIC_COUNT, ATTR_POSITION, RegFile,
-    Translator, combine, lookup, mods, py_hex, str_repr, text_value, value_str,
+    Translator, combine, lookup, mods, py_hex, str_repr, text_value, unpack, unpack_rest,
+    value_str,
 };
 use crate::sass::{self, Instruction};
 use crate::spirv::{Op, glsl, storage};
 use crate::{Error, Result};
-
-/// Python's unpacking of a list into N names (`a, b = items`), with its `ValueError` when the
-/// list has another length.
-fn unpack<const N: usize, T>(items: &[T]) -> Result<&[T; N]> {
-    items.try_into().map_err(|_| {
-        let which = if items.len() > N {
-            "too many"
-        } else {
-            "not enough"
-        };
-        Error::new(
-            "ValueError",
-            format!(
-                "{which} values to unpack (expected {N}, got {})",
-                items.len()
-            ),
-        )
-    })
-}
-
-/// Python's unpacking with a starred name last (`a, b, *rest = items`): the first N items and
-/// the rest, or its `ValueError` when the list is shorter.
-fn unpack_rest<const N: usize, T>(items: &[T]) -> Result<(&[T; N], &[T])> {
-    items.split_first_chunk().ok_or_else(|| {
-        Error::new(
-            "ValueError",
-            format!(
-                "not enough values to unpack (expected at least {N}, got {})",
-                items.len()
-            ),
-        )
-    })
-}
 
 /// Python's `list.pop(0)`: the first item of a list, taken off it, or Python's `IndexError`.
 fn pop_front<'a, T>(items: &mut &'a [T]) -> Result<&'a T> {
@@ -66,7 +34,7 @@ fn attr_count(mods: &super::Mods) -> Result<u32> {
 /// MOV and UMOV: copy a source to a register.
 pub(super) fn mov(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     mods(ins, &[])?;
-    let [d, a] = unpack(ins.operands())?;
+    let [d, a] = &unpack(ins.operands())?;
     let x = t.src(a)?;
     t.dst(d, x)
 }
@@ -77,7 +45,7 @@ pub(super) fn mov(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
 pub(super) fn ald(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     let mods = mods(ins, &["64", "96", "128"])?;
     let ops = ins.operands();
-    let [d, a] = unpack(ops.get(..2).unwrap_or(ops))?;
+    let [d, a] = &unpack(ops.get(..2).unwrap_or(ops))?;
     if t.stage != "vertex" {
         return Err(Error::unsupported(format!("ALD in a {} program", t.stage)));
     }
@@ -97,7 +65,7 @@ pub(super) fn ald(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
 /// AST: store one to four words to a vertex program's output attributes.
 pub(super) fn ast(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     let mods = mods(ins, &["64", "96", "128"])?;
-    let [a, data, vtx] = unpack(ins.operands())?;
+    let [a, data, vtx] = &unpack(ins.operands())?;
     if t.stage != "vertex" {
         return Err(Error::unsupported(format!("AST in a {} program", t.stage)));
     }
@@ -119,7 +87,7 @@ pub(super) fn ast(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
 
 /// IPA: read a pixel program's input attribute, as the header's interpolation kinds allow.
 pub(super) fn ipa(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
-    let &[freq, loc] = unpack(ins.mods())?;
+    let &[freq, loc] = &unpack(ins.mods())?;
     if t.stage != "fragment" {
         return Err(Error::unsupported(format!("IPA in a {} program", t.stage)));
     }
@@ -137,7 +105,7 @@ pub(super) fn ipa(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
             "IPA with an offset register or a predicate output",
         ));
     }
-    let [d, a] = unpack(ins.operands())?;
+    let [d, a] = &unpack(ins.operands())?;
     let generic = i64::from(ATTR_GENERIC);
     let position = i64::from(ATTR_POSITION);
     if (generic..generic + 16 * i64::from(ATTR_GENERIC_COUNT)).contains(&a.value) {
@@ -211,11 +179,11 @@ const LDC_SIZE: [(&str, (u32, bool)); 6] = [
 /// LDC and ULDC: load one or two words of a constant buffer, at an offset plus an optional
 /// register.
 pub(super) fn ldc(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
-    let &[size_name] = unpack(ins.mods())?;
+    let &[size_name] = &unpack(ins.mods())?;
     let Some((size, is_signed)) = lookup(&LDC_SIZE, size_name) else {
         return Err(Error::unsupported(format!("{}.{size_name}", ins.name)));
     };
-    let [d, c] = unpack(ins.operands())?;
+    let [d, c] = &unpack(ins.operands())?;
     let mut off = t.u(c.value as u32);
     if let Some(index) = c.index
         && !index.is_zero()
@@ -241,7 +209,7 @@ const SREG_COMPONENT: [(&str, u32); 3] = [("X", 0), ("Y", 1), ("Z", 2)];
 /// S2R: read a thread or workgroup id component, or SRZ (zero).
 pub(super) fn s2r(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     mods(ins, &[])?;
-    let [d, s] = unpack(ins.operands())?;
+    let [d, s] = &unpack(ins.operands())?;
     let Some(name) = text_value(s) else {
         return Err(Error::new(
             "AttributeError",
@@ -272,7 +240,7 @@ pub(super) fn s2r(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
 /// CS2R: zero one register (CS2R.32) or a pair, from SRZ.
 pub(super) fn cs2r(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     let mods = mods(ins, &["32"])?;
-    let [d, s] = unpack(ins.operands())?;
+    let [d, s] = &unpack(ins.operands())?;
     if text_value(s) != Some("SRZ") {
         return Err(Error::unsupported(format!("CS2R from {}", value_str(s))));
     }
@@ -286,7 +254,7 @@ pub(super) fn cs2r(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
 /// P2R: pack the predicates of a mask into the bits of a register, keeping its other bits.
 pub(super) fn p2r(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     mods(ins, &[])?;
-    let [d, _, a, m] = unpack(ins.operands())?;
+    let [d, _, a, m] = &unpack(ins.operands())?;
     let mask = m.value & 0x7F;
     let mut pr = t.u(0);
     for i in 0..7 {
@@ -308,7 +276,7 @@ pub(super) fn p2r(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
 /// R2P: set the predicates of a mask from the bits of a register.
 pub(super) fn r2p(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     mods(ins, &[])?;
-    let [_, a, m] = unpack(ins.operands())?;
+    let [_, a, m] = &unpack(ins.operands())?;
     let x = t.src(a)?;
     for i in 0..7 {
         if m.value >> i & 1 != 0 {
@@ -393,7 +361,7 @@ pub(super) fn imad(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
 pub(super) fn lea(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     let mods = mods(ins, &["HI", "X"])?;
     let ops = ins.operands();
-    let [d, p, a, b] = unpack(ops.get(..4).unwrap_or(ops))?;
+    let [d, p, a, b] = &unpack(ops.get(..4).unwrap_or(ops))?;
     let mut rest = ops.get(4..).unwrap_or_default();
     let c = if mods.has("HI") {
         Some(pop_front(&mut rest)?)
@@ -479,7 +447,7 @@ fn lut3(t: &mut Translator<'_>, lut: i64, a: u32, b: u32, c: u32) -> Result<u32>
 /// isn't zero or a predicate input is true.
 pub(super) fn lop3(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     mods(ins, &["LUT"])?;
-    let [p, d, a, b, c, lut, pin] = unpack(ins.operands())?;
+    let [p, d, a, b, c, lut, pin] = &unpack(ins.operands())?;
     let x = t.src(a)?;
     let y = t.src(b)?;
     let z = t.src(c)?;
@@ -498,7 +466,7 @@ pub(super) fn lop3(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
 /// PLOP3: two predicates, each a function of three predicates from a lookup table.
 pub(super) fn plop3(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     mods(ins, &["LUT"])?;
-    let [p0, p1, a, b, c, lut0, lut1] = unpack(ins.operands())?;
+    let [p0, p1, a, b, c, lut0, lut1] = &unpack(ins.operands())?;
     let pa = t.psrc(a)?;
     let four = t.u(4);
     let zero = t.u(0);
@@ -530,12 +498,12 @@ pub(super) fn plop3(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
 /// SHF and USHF: a funnel shift of the pair (c, a) by b, left or right, giving the low or (HI)
 /// the high word. W wraps the shift to 5 bits; without it the shift stops at 32.
 pub(super) fn shf(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
-    let &[direction, wrap, dtype, hi] = unpack(ins.mods())?;
+    let &[direction, wrap, dtype, hi] = &unpack(ins.mods())?;
     mods(ins, &[direction, wrap, dtype, hi])?;
     if !matches!(dtype, "U32" | "S32") {
         return Err(Error::unsupported(format!("SHF.{dtype}")));
     }
-    let [d, a, b, c] = unpack(ins.operands())?;
+    let [d, a, b, c] = &unpack(ins.operands())?;
     let s = t.src(b)?;
     let s = if wrap.is_empty() {
         let k = t.u(32);
@@ -573,7 +541,7 @@ pub(super) fn shf(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
 /// SGXT: sign-extend (or with U32 zero-extend) the low b bits of a.
 pub(super) fn sgxt(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     let mods = mods(ins, &["W", "U32"])?;
-    let [d, a, b] = unpack(ins.operands())?;
+    let [d, a, b] = &unpack(ins.operands())?;
     let n = t.src(b)?;
     let n = if mods.has("W") {
         let k = t.u(31);
@@ -596,7 +564,7 @@ pub(super) fn sgxt(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
 /// IMNMX: the minimum of a and b when the predicate is true, else the maximum.
 pub(super) fn imnmx(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     let mods = mods(ins, &["U32"])?;
-    let [d, a, b, p] = unpack(ins.operands())?;
+    let [d, a, b, p] = &unpack(ins.operands())?;
     let x = t.src(a)?;
     let y = t.src(b)?;
     let (lo, hi) = if mods.has("U32") {
@@ -615,7 +583,7 @@ pub(super) fn imnmx(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
 /// set gives the byte's sign bit replicated.
 pub(super) fn prmt(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     mods(ins, &[])?;
-    let [d, a, sel, b] = unpack(ins.operands())?;
+    let [d, a, sel, b] = &unpack(ins.operands())?;
     let high = t.src(b)?;
     let high = t.to64(high);
     let k32 = t.m.u64(32);
@@ -679,12 +647,12 @@ const ICMP_U: [(&str, Op); 6] = [
 /// ISETP and UISETP: compare two words, and combine the result and its negation with a predicate
 /// input.
 pub(super) fn isetp(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
-    let &[cmp_name, _, bop, ex] = unpack(ins.mods())?;
+    let &[cmp_name, _, bop, ex] = &unpack(ins.mods())?;
     if !ex.is_empty() {
         return Err(Error::unsupported("ISETP.EX"));
     }
     let mods = mods(ins, &[cmp_name, bop, "U32"])?;
-    let [p0, p1, a, b, pin] = unpack(ins.operands())?;
+    let [p0, p1, a, b, pin] = &unpack(ins.operands())?;
     let x = t.src(a)?;
     let y = t.src(b)?;
     let c = if matches!(cmp_name, "F" | "T") {
@@ -706,7 +674,7 @@ pub(super) fn isetp(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
 /// IABS: the absolute value of a signed word.
 pub(super) fn iabs(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     mods(ins, &[])?;
-    let [d, a] = unpack(ins.operands())?;
+    let [d, a] = &unpack(ins.operands())?;
     let x = t.src(a)?;
     let value = t.m.ext(t.u32, glsl::SAbs, &[x]);
     t.dst(d, value)
@@ -715,7 +683,7 @@ pub(super) fn iabs(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
 /// POPC and UPOPC: the number of bits set.
 pub(super) fn popc(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     mods(ins, &[])?;
-    let [d, a] = unpack(ins.operands())?;
+    let [d, a] = &unpack(ins.operands())?;
     let x = t.src(a)?;
     let value = t.v(Op::BitCount, t.u32, &[x]);
     t.dst(d, value)
@@ -724,7 +692,7 @@ pub(super) fn popc(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
 /// BREV and UBREV: the bits in reverse order.
 pub(super) fn brev(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     mods(ins, &[])?;
-    let [d, a] = unpack(ins.operands())?;
+    let [d, a] = &unpack(ins.operands())?;
     let x = t.src(a)?;
     let value = t.v(Op::BitReverse, t.u32, &[x]);
     t.dst(d, value)
@@ -734,7 +702,7 @@ pub(super) fn brev(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
 /// differs from the sign), or 0xFFFFFFFF for none; SH counts from the top instead.
 pub(super) fn flo(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     let mods = mods(ins, &["U32", "SH"])?;
-    let [d, a] = unpack(ins.operands())?;
+    let [d, a] = &unpack(ins.operands())?;
     let find = if mods.has("U32") {
         glsl::FindUMsb
     } else {

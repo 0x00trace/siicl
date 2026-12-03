@@ -71,11 +71,8 @@ use crate::spirv::{
 };
 use crate::{Error, Result};
 
-#[allow(dead_code)] // until `emit` dispatches to the rules (M3)
 mod float;
-#[allow(dead_code)]
 mod integer;
-#[allow(dead_code)]
 mod memory;
 
 pub use memory::fswzadd_lanes;
@@ -152,7 +149,6 @@ pub const ATTR_INSTANCE_ID: u32 = 0x2F8;
 /// Attribute address of the vertex id.
 pub const ATTR_VERTEX_ID: u32 = 0x2FC;
 /// Words an attribute access moves for each size modifier (`_ATTR_COUNT`).
-#[allow(dead_code, reason = "the ALD and AST rules (integer.rs) use it")]
 pub(crate) const ATTR_COUNT: [(&str, u32); 4] = [("", 1), ("64", 2), ("96", 3), ("128", 4)];
 
 /// The value of a static table's key, as a Python dict lookup gives it.
@@ -821,7 +817,6 @@ pub(crate) fn operand_repr(op: &Operand) -> String {
 /// predicate, uniform and uniform predicate registers, and the internal program counter and
 /// step counter of the dispatch loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // until `run` uses it (M3)
 enum RegFile {
     R = 0,
     P = 1,
@@ -831,7 +826,6 @@ enum RegFile {
     Steps = 5,
 }
 
-#[allow(dead_code)] // until `run` uses it (M3)
 impl RegFile {
     /// The prefix of the variable's debug name.
     const fn prefix(self) -> &'static str {
@@ -854,7 +848,6 @@ impl RegFile {
 /// The attribute of an Input or Output variable (the second half of Python's `attrs` keys):
 /// a generic attribute index, or a built-in's name such as `"position"` or `"FrontFacing"`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // until `run` uses it (M3)
 enum Attr {
     Generic(u32),
     Named(&'static str),
@@ -865,7 +858,6 @@ type SurfaceImage = (u32, u32, &'static str);
 
 /// The state of one translation (Python's `_Translator`): the module being built, the
 /// resources and interface variables, and the Function variable of each register used.
-#[allow(dead_code)] // until `run` uses it (M3)
 struct Translator<'a> {
     ins: &'a [Instruction],
     info: Option<&'a ComputeInfo<'a>>,
@@ -919,7 +911,6 @@ struct Translator<'a> {
     index: usize,
 }
 
-#[allow(dead_code)] // until `run` uses it (M3)
 impl<'a> Translator<'a> {
     /// A translator of `instructions`, with the capabilities and types every module declares.
     fn new(
@@ -987,7 +978,6 @@ impl<'a> Translator<'a> {
     }
 }
 
-#[allow(dead_code)] // until `run` uses it (M3)
 impl Translator<'_> {
     /// The variable of register `n` of a file in the arrays, or 0 when it is kept in
     /// `more_regs` or not created yet.
@@ -1055,7 +1045,6 @@ impl Translator<'_> {
 
 // -- small helpers -------------------------------------------------------------------------
 
-#[allow(dead_code)] // until `run` uses it (M3)
 impl Translator<'_> {
     /// A result of type `ty`.
     fn v(&mut self, op: Op, ty: u32, args: &[u32]) -> u32 {
@@ -1170,7 +1159,6 @@ impl Translator<'_> {
 
 // -- operands -----------------------------------------------------------------------------
 
-#[allow(dead_code)] // until `run` uses it (M3)
 impl Translator<'_> {
     /// The 32-bit value of a source operand, with its integer negation applied.
     fn src(&mut self, op: &Operand) -> Result<u32> {
@@ -1314,7 +1302,6 @@ impl Translator<'_> {
 
 // -- constant buffers ---------------------------------------------------------------------
 
-#[allow(dead_code)] // until `run` uses it (M3)
 impl Translator<'_> {
     /// The storage buffer of a constant bank, or Python's `KeyError` when it has none.
     fn cbuf_var(&self, bank: i64) -> Result<u32> {
@@ -1390,7 +1377,6 @@ impl Translator<'_> {
 
 // -- resources (translate.py lines 388-481)
 
-#[allow(dead_code)] // until `run` uses it (M3)
 impl Translator<'_> {
     /// A storage buffer of 32-bit words at a binding of set 0.
     fn ssbo(&mut self, binding: Binding) -> u32 {
@@ -1559,7 +1545,6 @@ fn py_x(v: i64) -> String {
 
 // -- interface variables (translate.py lines 482-592)
 
-#[allow(dead_code)] // until the rules use them
 impl Translator<'_> {
     /// The value of a built-in's name, or Python's `KeyError`.
     fn builtin_value(name: &str) -> Result<u32> {
@@ -2115,18 +2100,6 @@ pub(crate) fn stop_iteration() -> Error {
     Error::new("StopIteration", "")
 }
 
-/// The operands and their index registers, in order (`_all_operands`).
-pub(crate) fn all_operands(ins: &Instruction) -> Vec<Operand> {
-    let mut out = Vec::with_capacity(ins.operands().len() * 2);
-    for op in ins.operands() {
-        out.push(*op);
-        if let Some(index) = op.index {
-            out.push(index.operand());
-        }
-    }
-    out
-}
-
 /// The set of an instruction's modifiers (`_mods`), refusing any outside `allowed`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Mods(Vec<&'static str>);
@@ -2161,6 +2134,33 @@ pub(crate) fn mods(ins: &Instruction, allowed: &[&str]) -> Result<Mods> {
         return Err(Error::unsupported(format!("modifier {}", extra.join("."))));
     }
     Ok(Mods(set))
+}
+
+/// Python's unpacking of a list into N names (`a, b = items`): the items as an array, or Python's
+/// `ValueError` when the list has another length.
+fn unpack<const N: usize, T: Copy>(items: &[T]) -> Result<[T; N]> {
+    <[T; N]>::try_from(items).map_err(|_| {
+        let got = items.len();
+        let what = if got > N { "too many" } else { "not enough" };
+        Error::new(
+            "ValueError",
+            format!("{what} values to unpack (expected {N}, got {got})"),
+        )
+    })
+}
+
+/// Python's unpacking with a starred name last (`a, b, *rest = items`): the first N items and the
+/// rest, or Python's `ValueError` when the list is shorter.
+fn unpack_rest<const N: usize, T>(items: &[T]) -> Result<(&[T; N], &[T])> {
+    items.split_first_chunk().ok_or_else(|| {
+        Error::new(
+            "ValueError",
+            format!(
+                "not enough values to unpack (expected at least {N}, got {})",
+                items.len()
+            ),
+        )
+    })
 }
 
 /// FTZ, then SAT, as the modifiers ask (`_finish`).
