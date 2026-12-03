@@ -45,6 +45,7 @@ def test_texels_can_be_thinned_and_a_format_not_decoded_gives_none():
 def test_two_channel_16_bit_and_32_bit_depth_with_stencil_texels_are_decoded():
     snorm = Format("RN16_GN16", surfaces.VK_R16G16_SNORM, 4)
     assert gputrace.texels(struct.pack("<2h", 32767, -32767), surface(0, 1, 1, snorm), 1, 1, 1) == [(1.0, -1.0)]
+    assert gputrace.texels(struct.pack("<2h", -32768, 0), surface(0, 1, 1, snorm), 1, 1, 1) == [(-1.0, 0.0)]
     unorm = Format("R16_G16", surfaces.VK_R16G16_UNORM, 4)
     assert gputrace.texels(struct.pack("<2H", 0, 65535), surface(0, 1, 1, unorm), 1, 1, 1) == [(0.0, 1.0)]
     # As the renderer reads the image back: the depth, then the stencil in the low byte of a word.

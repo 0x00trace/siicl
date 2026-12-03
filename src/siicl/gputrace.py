@@ -72,6 +72,8 @@ def texels(data: bytes, desc: SurfaceDesc, width: int, height: int, step: int) -
         if vk_format in _CHANNELS:
             code, channels, one, order = _CHANNELS[vk_format]
             values = struct.unpack(f"<{width * channels}{code}", row)
+            if code == "h":  # signed normalized: the lowest two values are both -1
+                values = tuple(max(v, -one) for v in values)
             out += [tuple(values[x * channels + c] / one for c in order) for x in range(0, width, step)]
         elif vk_format in _PACKED:
             for x in range(0, width, step):
@@ -181,6 +183,11 @@ class Trace:
         self.index += 1
         if self.active:
             self.log.write(f"{self.index:06d} f{self.present} {text}\n")
+
+    def skip(self) -> None:
+        """Number a line that is not written, before the first present with lines, as line() does
+        without building its text."""
+        self.index += 1
 
     def targets(self, descs: list[SurfaceDesc]) -> None:
         """Say which surfaces the next clear or draw writes: the ones a pass has stopped writing are dumped."""

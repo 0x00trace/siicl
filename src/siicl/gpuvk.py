@@ -16,6 +16,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import math
+import operator
 import struct
 import time
 import zlib
@@ -450,6 +451,7 @@ class VulkanBackend:
         self._draw_state = ""
         self._cbuf_notes: list[str] = []
         self._dispatch_note = ""
+        self._dispatch_dumps: list[tuple[SurfaceDesc, str]] = []
         self._memory_notes: dict[tuple[int, bytes], str] = {}
         self._programs_seen: dict[bytes, tuple[str, list, dict]] = {}
 
@@ -499,7 +501,10 @@ class VulkanBackend:
     def copy_launched(self, source: int, target: int, count: int, lines: int, launch: int) -> None:
         """The copy engine launched a copy (siicl.gpucopy.copy): the trace names its GPU addresses,
         the memory they map to and the rendered surfaces that memory is in."""
-        if self.trace is None or not self.trace.active:
+        if self.trace is None:
+            return
+        if not self.trace.active:
+            self.trace.skip()
             return
         ends = []
         for end, address in (("from", source), ("to", target)):
@@ -567,11 +572,19 @@ class VulkanBackend:
         return found
 
     def _trace_dispatch(self, event: gpu.Dispatch, outcome: str) -> None:
-        """For the trace: a dispatch's outcome, its QMD's program and launch shape, and the texture
-        headers of the textures and images the program reads."""
+        """For the trace: a dispatch's outcome, its QMD's program and launch shape, the texture
+        headers of the textures and images the program reads, and the images of a scaled copy."""
         note, self._dispatch_note = self._dispatch_note, ""
+        dumps, self._dispatch_dumps = self._dispatch_dumps, []
         if not self.trace.active:
+            self.trace.skip()
             return
+        self._dispatch_line(event, outcome, note)
+        for desc, what in dumps:
+            self.trace.dump(desc, what)
+
+    def _dispatch_line(self, event: gpu.Dispatch, outcome: str, note: str) -> None:
+        """The line of _trace_dispatch."""
         text = f"dispatch: {outcome}, QMD at {event.qmd_address:#x}" + (" inline" if event.inline else "")
         if event.inline:
             words = event.qmd
@@ -584,7 +597,7 @@ class VulkanBackend:
         qmd = gpu.Qmd.parse(tuple(words))
         cbufs = {bank: f"{size} bytes at {address:#x}" for bank, (address, size) in sorted(qmd.cbufs.items())}
         text += f", program {qmd.program:#x} grid {qmd.grid} block {qmd.block} constant buffers {cbufs}"
-        code = self._compute_code(qmd.program)
+        code = self._compute_code(qmd.program, keep=False)
         if isinstance(code, str):
             self.trace.line(f"{text}\n       program {code}{note}")
             return
@@ -592,24 +605,35 @@ class VulkanBackend:
         text += f"\n       {summary}"
         regs = event.regs or {}
         pool, limit = (regs.get(TIC_POOL, 0) & 0xFF) << 32 | regs.get(TIC_POOL + 4, 0), regs.get(TIC_POOL + 8, 0)
-        banks: dict[int, bytes] = {}
+        banks: dict[int, bytes | None] = {}
 
-        def word(bank: int, offset: int) -> int:
-            if offset < 0:
-                return 0
+        def word(bank: int, offset: int) -> int | str:
+            """A word of a constant buffer the QMD binds, or why it is not read."""
+            if bank not in qmd.cbufs:
+                return f"constant buffer {bank} not bound"
             if bank not in banks:
-                banks[bank] = (self._read_gpu(*qmd.cbufs[bank]) if bank in qmd.cbufs else None) or b""
-            return int.from_bytes(banks[bank][offset : offset + 4], "little")
+                banks[bank] = self._read_gpu(*qmd.cbufs[bank])
+            data = banks[bank]
+            if data is None:
+                return f"constant buffer {bank} not mapped"
+            if offset + 4 > len(data):
+                return f"constant buffer {bank} has no word at {offset:#x}"
+            return int.from_bytes(data[offset : offset + 4], "little")
+
+        def describe(*words: int | str) -> str:
+            unread = [w for w in words if isinstance(w, str)]
+            if unread:
+                return f"handle not read: {unread[0]}"
+            return self._describe_tic(pool, limit, functools.reduce(operator.or_, words) & 0xFFFFF)
 
         for bank, offset, offset2, dim, shadow in textures:
-            tic = (word(bank, offset) | word(bank, offset2)) & 0xFFFFF
             handle = f"c[{bank}][{offset:#x}]" + (f" | c[{bank}][{offset2:#x}]" if offset2 >= 0 else "")
+            words = (word(bank, offset),) + ((word(bank, offset2),) if offset2 >= 0 else ())
             compare = " compare" if shadow else ""
-            text += f"\n       texture {handle} {dim}{compare}: {self._describe_tic(pool, limit, tic)}"
+            text += f"\n       texture {handle} {dim}{compare}: {describe(*words)}"
         for (bank, index), (dim, channels) in images.items():
-            tic = word(bank, 4 * index) & 0xFFFFF
             text += f"\n       image c[{bank}][{4 * index:#x}] {dim} channels {channels}: "
-            text += self._describe_tic(pool, limit, tic)
+            text += describe(word(bank, 4 * index))
         self.trace.line(text + note)
 
     def _describe_state(self, state: drawstate.DrawState) -> str:
@@ -783,7 +807,7 @@ class VulkanBackend:
         data = self._read_gpu(desc.address, size)
         if data is None:
             return "draws skipped: texture not mapped"
-        if self.trace is not None:
+        if self.trace is not None and self.trace.active:
             self._memory_notes[key] = f", {_nonzero(data)}"
             self._sampled[-1] += self._memory_notes[key]
         crc = zlib.crc32(data)
@@ -1155,19 +1179,24 @@ class VulkanBackend:
             self.note(f"a dispatch failed: {err}")
             outcome = "dispatches that failed"
         if self.trace is not None:
-            self._trace_dispatch(event, outcome)
+            try:
+                self._trace_dispatch(event, outcome)
+            except (ValueError, vk.VulkanError) as err:  # the trace changes nothing the dispatch did
+                self.note(f"the trace of a dispatch failed: {err}")
         self.counts[outcome] += 1
 
-    def _compute_code(self, address: int) -> bytes | str:
-        """The code of the compute program at a GPU address, or why there is none. Its length is
-        kept, so that the next read of it is one transfer."""
+    def _compute_code(self, address: int, *, keep: bool = True) -> bytes | str:
+        """The code of the compute program at a GPU address, or why there is none. With `keep` its
+        length is kept, so that the next read of it is one transfer; the trace doesn't keep it, as a
+        launch it reads but doesn't carry out mustn't change what a later one runs."""
         length = self._compute_lengths.get(address)
         code = self._read_gpu(address, length) if length is not None else None
         if code is None:
             code = self._program(address, header=0)
             if isinstance(code, str):
                 return code
-            self._compute_lengths[address] = len(code)
+            if keep:
+                self._compute_lengths[address] = len(code)
         return code
 
     def compute(self, qmd: gpu.Qmd) -> translate.Translation | ScaledCopy | str:
@@ -1295,13 +1324,12 @@ class VulkanBackend:
         except (ValueError, vk.VulkanError) as err:
             self.note(f"a scaled copy failed: {err}")
             return "dispatches that failed"
-        if self.trace is not None:
-            self._dispatch_note = f"\n       scaled copy {_describe(source)} -> {_describe(target)}"
-            self.trace.dump(source, "copy-source")
-            self.trace.dump(target, "copy-target")
         self.cache.wrote(target)
         for key in [key for key in self.textures if key[0] == target.address]:
             del self.textures[key]
+        if self.trace is not None:  # the images follow the dispatch's line
+            self._dispatch_note = f"\n       scaled copy {_describe(source)} -> {_describe(target)}"
+            self._dispatch_dumps = [(source, "copy-source"), (target, "copy-target")]
         return "dispatches substituted: scaled copy"
 
     def _storage(self, tic_address: int, binding: translate.Binding) -> tuple | str:
