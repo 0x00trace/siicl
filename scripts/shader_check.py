@@ -18,6 +18,10 @@ The calls are the runtime's (siicl.gpuvk):
     compute-info          translate.translate(code, the program's ComputeInfo with its constants)
     scaled                scaled_copy_shape(code)
 
+The options of a compute case are the program's launch shape, `X,Y,Z SHARED REGISTERS`: its workgroup
+size, its bytes of shared memory and its registers; a compute-info case adds its constants in hex, or
+`-` for none. The other calls have none: `-`.
+
 The result is the metadata as text: `error=...` with the error's text, or the bindings and what else the
 call returns (see `describe`).
 """
@@ -91,14 +95,15 @@ def cases(binary: bytes) -> tuple[str, list[tuple[str, bytes, str, bytes | None,
         except nvshader.ShaderError as err:
             return f"skipped: {err}", []
         launch = SimpleNamespace(block=info.local_size, shared_size=info.shared_size, registers=info.registers)
+        shape = f"{','.join(map(str, info.local_size))} {info.shared_size} {info.registers}"
         tr = gpuvk.translate_compute(code, launch)
-        out.append(("compute", code, "-", tr.spirv if isinstance(tr, translate.Translation) else None, describe(tr)))
-        constants = info.constants.hex() or "-"
+        out.append(("compute", code, shape, tr.spirv if isinstance(tr, translate.Translation) else None, describe(tr)))
+        options = f"{shape} {info.constants.hex() or '-'}"
         try:
             full = translate.translate(decode(code), info)
-            out.append(("compute-info", code, constants, full.spirv, describe(full)))
+            out.append(("compute-info", code, options, full.spirv, describe(full)))
         except Exception as err:  # noqa: BLE001 - the error's text is the result
-            out.append(("compute-info", code, constants, None, describe(f"{type(err).__name__}: {err}")))
+            out.append(("compute-info", code, options, None, describe(f"{type(err).__name__}: {err}")))
         out.append(("scaled", code, "-", None, describe(gpuvk.scaled_copy_shape(code))))
         return "compute", out
     data = binary[nvshader.HEADER_SIZE : nvshader.HEADER_SIZE + nvshader.SPH_SIZE] + code
