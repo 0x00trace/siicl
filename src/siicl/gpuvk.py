@@ -61,6 +61,7 @@ MAX_VERTEX_BYTES = 64 << 20  # vertex data read for one stream of one draw
 MAX_NOTES = 40  # notes the summary lists
 _PAGE = 0x1000
 MAX_SURFACE_WORDS = 1 << 22  # storage surfaces with more 32-bit words than this are not run on
+MAX_SURFACE_BYTES = 64 << 20  # nor those with more guest bytes than this to read and write back
 # The formats a compute program's storage surfaces are carried out in, by Vulkan format: channels, and
 # the struct code of one: a formatted store converts float32 registers to half floats ("e"), floats
 # ("f") or unsigned normalized bytes ("B"), and keeps the bits of integer ones ("I").
@@ -992,12 +993,17 @@ class VulkanBackend:
         depth = desc.layers if arrayed else desc.depth
         if desc.width * desc.height * depth * binding.channels > MAX_SURFACE_WORDS:
             return "surface too large"  # before its bytes are read
-        data = self._read_gpu(desc.address, surfaces.surface_size(desc))
+        # The program sees level 0 of the first layer, or of every layer when it is bound as an array:
+        # only those bytes are read and written back, from the address to the end of the last of them.
+        desc = replace(desc, layers=desc.layers if arrayed else 1)
+        size = surfaces.layer_stride(desc) * (desc.layers - 1) + surfaces.layer_size(desc, 0)
+        if size > MAX_SURFACE_BYTES:
+            return "surface too large"  # pitch padding, or the levels between layers
+        data = self._read_gpu(desc.address, size)
         if data is None:
             return "surface not mapped"
         linear = surfaces.deswizzle(data, desc, 0)
-        used = linear[: vkdraw.linear_size(desc, 0) * (desc.layers if arrayed else 1)]
-        words = surface_words(used, desc.format.vk, binding.channels)
+        words = surface_words(linear, desc.format.vk, binding.channels)
         surface = interp.Surface(desc.width, desc.height, depth, binding.channels, words)
         return desc, data, linear, surface
 

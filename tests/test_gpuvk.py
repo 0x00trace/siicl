@@ -584,6 +584,45 @@ def test_a_storage_surface_too_large_is_refused_before_its_bytes_are_read():
     assert backend._storage(LUT_TIC, binding) == "surface too large"
     assert reads == [32]  # the header only
 
+    # 16 texels by 4096 rows is few words, but the pitch makes them 8 GiB of guest memory.
+    fields = {
+        **fields, (87, 85): s.HEADER_PITCH, (63, 37): LUT >> 5 & 0x7FFFFFF, (111, 96): 0xFFFF, (143, 128): 15,
+    }  # fmt: skip
+    header = bits(fields)
+    assert s.TextureHeader.parse(header).desc().pitch == 0xFFFF << 5
+    reads.clear()
+    assert backend._storage(LUT_TIC, binding) == "surface too large"
+    assert reads == [32]
+
+
+@pytest.mark.parametrize("dim", ["2D", "2D_ARRAY"])
+def test_a_storage_surface_is_read_only_as_far_as_the_program_sees_it(dim):
+    """A 16x16 array of 16 layers with 4 levels: an image bound as 2D sees level 0 of layer 0, an
+    array image level 0 of every layer. The levels after the last layer's level 0 are not read."""
+    fields = {
+        (6, 0): 0x03, (9, 7): s.FLOAT, (12, 10): s.FLOAT, (15, 13): s.FLOAT, (18, 16): s.FLOAT,
+        (21, 19): s.SOURCE_R, (24, 22): s.SOURCE_G, (27, 25): s.SOURCE_B, (30, 28): s.SOURCE_A,
+        (63, 41): LUT >> 9 & 0x7FFFFF, (79, 64): LUT >> 32, (87, 85): s.HEADER_BLOCKLINEAR, (127, 124): 3,
+        (143, 128): 15, (154, 151): s.TEX_2D_ARRAY, (175, 160): 15, (189, 176): 15, (191, 191): 1,
+    }  # fmt: skip
+    header = bits(fields)
+    whole = s.TextureHeader.parse(header).desc()
+    assert (whole.layers, whole.levels) == (16, 4)
+    reads = []
+
+    def read(address, n):
+        reads.append(n)
+        return header if address == LUT_TIC else bytes(n)
+
+    backend = gpuvk.VulkanBackend(object(), read=read)
+    found = backend._storage(LUT_TIC, translate.Binding(1, "surface", handle=(0, 2), dim=dim, channels=4))
+    desc, data, linear, surface = found
+    level0 = 16 * 16 * 8  # RGBA16F
+    expected = s.layer_stride(whole) * 15 + level0 if dim == "2D_ARRAY" else level0
+    assert reads == [32, expected] and len(data) == expected < s.surface_size(whole)
+    assert desc.layers == (16 if dim == "2D_ARRAY" else 1) and len(linear) == level0 * desc.layers
+    assert len(surface.data) == 16 * 16 * 4 * desc.layers
+
 
 @pytest.mark.parametrize("vk_format", [s.VK_D24_UNORM_S8_UINT, s.VK_D32_SFLOAT_S8_UINT], ids=["D24S8", "D32S8"])
 @pytest.mark.parametrize("rect", [None, (1, 1, 2, 2)], ids=["whole", "rect"])
