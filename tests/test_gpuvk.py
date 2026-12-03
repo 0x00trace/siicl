@@ -6,7 +6,7 @@ import struct
 import pytest
 
 from siicl import drawstate as ds
-from siicl import gpu, gpuvk, png, surfaces, vk, vkdraw
+from siicl import gpu, gpuvk, png, surfaces, translate, vk, vkdraw
 from siicl import surfaces as s
 from tests.sassasm import bra_self, exit_, mov_imm, program, s2r, word
 from tests.test_drawstate import attribute, f
@@ -543,6 +543,27 @@ def test_guest_transfers_follow_every_page_between_their_ends():
     assert backend._read_gpu(0x10800, 0x2000) is None
     assert not backend._write_gpu(0x10800, bytes(0x2000))
     assert memory == before
+
+
+def test_a_storage_surface_too_large_is_refused_before_its_bytes_are_read():
+    fields = {
+        (6, 0): 0x03, (9, 7): s.FLOAT, (12, 10): s.FLOAT, (15, 13): s.FLOAT, (18, 16): s.FLOAT,
+        (21, 19): s.SOURCE_R, (24, 22): s.SOURCE_G, (27, 25): s.SOURCE_B, (30, 28): s.SOURCE_A,
+        (63, 41): LUT >> 9 & 0x7FFFFF, (79, 64): LUT >> 32, (87, 85): s.HEADER_BLOCKLINEAR,
+        (143, 128): 4095, (154, 151): s.TEX_2D, (175, 160): 4095, (189, 176): 0, (191, 191): 1,
+    }  # fmt: skip
+    header = bits(fields)
+    assert s.TextureHeader.parse(header).desc().width == 4096
+    reads = []
+
+    def read(address, n):
+        reads.append(n)
+        return header if address == LUT_TIC else bytes(n)
+
+    backend = gpuvk.VulkanBackend(object(), read=read)
+    binding = translate.Binding(1, "surface", handle=(0, 2), dim="2D", channels=4)
+    assert backend._storage(LUT_TIC, binding) == "surface too large"
+    assert reads == [32]  # the header only
 
 
 def test_surface_words_round_trip_through_half_floats():

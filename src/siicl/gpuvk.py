@@ -972,13 +972,13 @@ class VulkanBackend:
             return "surface not mapped"
         if self.cache.find(cpu) is not None:
             return "surface is a rendered image"
-        data = self._read_gpu(desc.address, surfaces.surface_size(desc))
-        if data is None:
-            return "surface not mapped"
         arrayed = binding.dim.endswith("ARRAY")
         depth = desc.layers if arrayed else desc.depth
         if desc.width * desc.height * depth * binding.channels > MAX_SURFACE_WORDS:
-            return "surface too large"
+            return "surface too large"  # before its bytes are read
+        data = self._read_gpu(desc.address, surfaces.surface_size(desc))
+        if data is None:
+            return "surface not mapped"
         linear = surfaces.deswizzle(data, desc, 0)
         used = linear[: vkdraw.linear_size(desc, 0) * (desc.layers if arrayed else 1)]
         words = surface_words(used, desc.format.vk, binding.channels)
