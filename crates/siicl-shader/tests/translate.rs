@@ -403,13 +403,20 @@ fn untranslatable_instruction() {
 }
 
 #[test]
+fn blocks_up_to_the_switch_limit() {
+    // Each EXIT but the last ends a basic block. SPIR-V allows an OpSwitch 16,383 cases.
+    let lines = vec![exit(); 16383];
+    let tr = translate::translate(&instructions(&lines), &INFO, DEFAULT_STEP_LIMIT, false).unwrap();
+    validate(&tr.spirv);
+}
+
+#[test]
 fn too_many_blocks_for_one_switch() {
-    // Each EXIT but the last ends a basic block, and the dispatch switch holds at most 32,766 cases.
-    let lines = vec![exit(); 32767];
+    let lines = vec![exit(); 16384];
     assert_err(
         translate::translate(&instructions(&lines), &INFO, DEFAULT_STEP_LIMIT, false),
         "Unsupported",
-        "32767 basic blocks, more than one SPIR-V switch holds (32766)",
+        "16384 basic blocks, more than one SPIR-V switch holds (16383)",
     );
 }
 

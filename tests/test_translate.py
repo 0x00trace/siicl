@@ -153,11 +153,16 @@ def test_untranslatable_instruction():
         translate.translate(prog.instructions, INFO)
 
 
+def test_blocks_up_to_the_switch_limit(tmp_path):
+    # Each EXIT but the last ends a basic block. SPIR-V allows an OpSwitch 16,383 cases.
+    prog = interp.Program(program(*[exit_()] * 16383), INFO)
+    validate(translate.translate(prog.instructions, INFO), tmp_path)
+
+
 def test_too_many_blocks_for_one_switch():
-    # Each EXIT but the last ends a basic block, and the dispatch switch holds at most 32,766 cases.
-    prog = interp.Program(program(*[exit_()] * 32767), INFO)
+    prog = interp.Program(program(*[exit_()] * 16384), INFO)
     with pytest.raises(
-        translate.Unsupported, match=r"^32767 basic blocks, more than one SPIR-V switch holds \(32766\)$"
+        translate.Unsupported, match=r"^16384 basic blocks, more than one SPIR-V switch holds \(16383\)$"
     ):
         translate.translate(prog.instructions, INFO)
 

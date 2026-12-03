@@ -22,9 +22,9 @@ from siicl.nvshader import ComputeInfo, GraphicsHeader
 
 EXIT_BLOCK = 0xFFFFFFFF
 DEFAULT_STEP_LIMIT = 1_000_000  # basic blocks per thread
-# An OpSwitch has a word for its selector, one for its default and two for each case, and at most 0xFFFF
-# words with its first: the most basic blocks the dispatch switch can hold.
-MAX_BLOCKS = (0xFFFF - 3) // 2
+# The most basic blocks the dispatch switch can hold: SPIR-V's universal limits allow an OpSwitch 16,383
+# (literal, label) pairs.
+MAX_BLOCKS = 16383
 STATUS_STEP_LIMIT = 1  # status bit: a thread stopped at the step limit
 STATUS_TRACED = 2  # status bit: a value traced at translation (texture handle, offset) differed
 STATUS_BRX = 4  # status bit: a BRX went to an address that is not one of its jump table's targets
