@@ -6,10 +6,8 @@ on:
     branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: read
-  pages: write
-  id-token: write
+# No permissions by default: each job asks for what it needs.
+permissions: {}
 
 concurrency:
   group: pages
@@ -20,6 +18,8 @@ jobs:
     # workflow_dispatch can run on any branch: deploy only main, whose history the site shows.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -31,7 +31,6 @@ jobs:
         run: uv python install
       - name: Build the site
         run: uv run --frozen siicl site --out _site
-      - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:
           path: _site
@@ -40,9 +39,15 @@ jobs:
     needs: build
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      # configure-pages reads the Pages settings through the API, which needs the pages permission, so it runs
+      # here rather than in the build job.
+      - uses: actions/configure-pages@v6
       - id: deployment
         uses: actions/deploy-pages@v5

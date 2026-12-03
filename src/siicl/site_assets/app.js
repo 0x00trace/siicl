@@ -1,5 +1,6 @@
 /* The SIICL progress page. It draws everything from the JSON in #siicl-data, which siicl site writes
-   from docs/roadmap.md and the history of main. No framework, no requests: every value is in the page. */
+   from docs/roadmap.md and the history of the branch it is built on (main, for the deployed site). No framework,
+   no requests: every value is in the page. */
 "use strict";
 
 (() => {
@@ -49,6 +50,8 @@
   const monthTitle = (iso) => { const d = new Date(iso); return MONTHS[d.getMonth()] + " " + d.getFullYear(); };
   const number = (v) => (v >= 10000 ? +(v / 1000).toFixed(1) + "K" : v.toLocaleString("en-US"));
   const shortSha = (sha) => sha.slice(0, 7);
+  /* The branch whose history the page shows: main, unless the site was built elsewhere. */
+  const branch = data.built.ref;
 
   /* Links into the repository. Without a repository address, references are plain text. */
   const repo = data.repo;
@@ -232,6 +235,9 @@
       return tab;
     });
     tablist.append(...tabs);
+    /* While a smooth scroll runs, the next key press measures from where it will end. */
+    let aim = null;
+    scroller.addEventListener("scrollend", () => { aim = null; });
 
     function select(i, byUser) {
       tabs.forEach((tab, j) => {
@@ -240,13 +246,32 @@
       });
       panel.setAttribute("aria-labelledby", tabs[i].id);
       renderPanel(panel, milestones[i]);
-      const tab = tabs[i];
-      const pad = parseFloat(getComputedStyle(scroller).paddingLeft) || 0;
-      const left = tab.offsetLeft - pad;
-      const right = tab.offsetLeft + tab.offsetWidth + pad - scroller.clientWidth;
-      const target = scroller.scrollLeft > left ? left : scroller.scrollLeft < right ? right : scroller.scrollLeft;
-      scroller.scrollTo({ left: target, behavior: byUser && !reducedMotion ? "smooth" : "auto" });
-      if (byUser) tab.focus({ preventScroll: true });
+      const smooth = byUser && !reducedMotion;
+      const target = snapTarget(tabs[i], aim ?? scroller.scrollLeft);
+      if (target !== scroller.scrollLeft) scroller.scrollTo({ left: target, behavior: smooth ? "smooth" : "auto" });
+      aim = smooth && target !== scroller.scrollLeft ? target : null;
+      if (byUser) tabs[i].focus({ preventScroll: true });
+    }
+
+    /* Where to scroll the row so that a tile is wholly in view: no scroll when it already is, else the
+       nearest snap position (a tile's start, less the scroll padding) that shows it. The row snaps to those
+       positions, so scrolling anywhere between them would be undone. */
+    function snapTarget(tab, now) {
+      const style = getComputedStyle(scroller);
+      const padLeft = parseFloat(style.scrollPaddingLeft) || 0;
+      const padRight = parseFloat(style.scrollPaddingRight) || 0;
+      const box = scroller.getBoundingClientRect();
+      const max = scroller.scrollWidth - scroller.clientWidth;
+      const start = (el) => el.getBoundingClientRect().left - box.left - scroller.clientLeft + scroller.scrollLeft;
+      const left = start(tab);
+      const right = left + tab.getBoundingClientRect().width;
+      const view = scroller.clientWidth;
+      const own = Math.max(0, Math.min(max, left - padLeft));
+      if (left - padLeft < now - 0.5) return own;
+      if (right + padRight <= now + view + 0.5) return now;
+      const snaps = tabs.map((t) => Math.max(0, Math.min(max, start(t) - padLeft)));
+      const fits = snaps.find((p) => p + view + 0.5 >= right + padRight);
+      return Math.min(fits === undefined ? max : fits, own);
     }
     select(milestones.indexOf(current), false);
   }
@@ -332,6 +357,8 @@
   const linePath = (pts) => pts.map(([x, y], i) => (i ? "L" : "M") + x.toFixed(1) + " " + y.toFixed(1)).join("");
 
   function renderCharts() {
+    $("history-sub").textContent =
+      "Each point is a commit on " + branch + ". Point at a chart, or focus it and use the arrow keys, to read the commits.";
     const commits = data.commits;
     const domain = [instant(commits[0].date), instant(commits[commits.length - 1].date)];
     const planned = commits.filter((c) => c.done != null);
@@ -629,6 +656,8 @@
   }
 
   function renderTimeline() {
+    $("timeline-sub").textContent =
+      "Every commit on " + branch + ", newest first, with the changes it made to the stages of the roadmap.";
     const root = $("timeline-body");
     const bySha = new Map();
     for (const e of data.events) {
@@ -708,7 +737,8 @@
   function renderFooter() {
     const doc = urls.doc(data.roadmap_path);
     add($("footer"),
-      h("p", {}, "Built from ", link(doc, data.roadmap_path), " and the history of main each time a pull request is merged. The site holds no game content."),
+      h("p", {}, "Built from ", link(doc, data.roadmap_path), " and the history of " + branch,
+        branch === "main" ? " each time a pull request is merged." : ".", " The site holds no game content."),
       repo && h("p", { class: "footer-links" }, link(repo, "The repository"), link(doc, "The roadmap")),
     );
   }

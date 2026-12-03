@@ -19,6 +19,7 @@ import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from siicl import roadmap
 
@@ -49,11 +50,9 @@ OTHER_KIND = "Change"
 SQUASH = re.compile(r"^(?P<title>.*?)\s*\(#(?P<pr>\d+)\)$")
 MERGE = re.compile(r"^Merge pull request #(?P<pr>\d+) from (?P<branch>\S+)")
 CONVENTIONAL = re.compile(r"^(?P<type>[A-Za-z]+)(?:\((?P<scope>[^)]*)\))?!?:\s*(?P<text>\S.*)$")
-URL_REMOTE = re.compile(
-    r"^(?P<scheme>https?|ssh|git)://(?:[^@/]+@)?(?P<host>[^/:]+)(?::(?P<port>\d+))?/(?P<path>[^\s:]+?/[^\s:]+?)"
-    r"(?:\.git)?/?$"
-)
-SCP_REMOTE = re.compile(r"^(?:[^@/\s]+@)?(?P<host>[^/:\s]+):(?P<path>[^/\s:][^\s:]*?/[^\s:]+?)(?:\.git)?/?$")
+WEB_SCHEMES = ("http", "https")
+REMOTE_SCHEMES = (*WEB_SCHEMES, "ssh", "git")
+HOST = re.compile(r"[A-Za-z0-9.-]+")
 
 
 class SiteError(RuntimeError):
@@ -172,28 +171,67 @@ def count_tests(root: Path, shas: list[str]) -> dict[str, int]:
     return counts
 
 
-def web_url(remote: str) -> str | None:
-    """The web address of a repository from the URL of a git remote, in its https, ssh or scp-like form.
+def _repo_path(path: str) -> str | None:
+    """The owner/repo part of a remote's path (a group may hold subgroups), without the slashes around it or
+    .git, or None when the path doesn't name an owner and a repository."""
+    path = path.strip("/").removesuffix(".git")
+    parts = path.split("/")
+    if len(parts) < 2 or any(p in ("", ".", "..") for p in parts) or ":" in path:
+        return None
+    return path
 
-    An http(s) URL keeps its port, which the web server listens on too. The port of an ssh or git URL is the
-    port of that transport, so the web address leaves it out.
+
+def web_url(remote: str) -> str | None:
+    """The web address of a repository from the URL of a git remote, in its https, ssh or scp-like form, or
+    None when the URL doesn't name a host, an owner and a repository.
+
+    The address never keeps the user name or password of the URL, nor its query or fragment. An http(s) URL
+    keeps its port, which the web server listens on too. The port of an ssh or git URL is the port of that
+    transport, so the web address leaves it out.
     """
     remote = remote.strip()
-    if m := URL_REMOTE.match(remote):
-        if m["scheme"] in ("http", "https"):
-            port = f":{m['port']}" if m["port"] else ""
-            return f"{m['scheme']}://{m['host']}{port}/{m['path']}"
-        return f"https://{m['host']}/{m['path']}"
-    if m := SCP_REMOTE.match(remote):
-        return f"https://{m['host']}/{m['path']}"
-    return None
+    if not remote or any(c.isspace() for c in remote):
+        return None
+    if "://" in remote:
+        try:
+            parts = urlsplit(remote)
+            port = parts.port
+        except ValueError:
+            return None
+        scheme, host, path = parts.scheme.lower(), parts.hostname or "", _repo_path(parts.path)
+        if scheme not in REMOTE_SCHEMES or path is None:
+            return None
+        if HOST.fullmatch(host) is None:
+            if ":" not in host or re.fullmatch(r"[0-9a-f:.]+", host) is None:
+                return None
+            host = f"[{host}]"
+        if scheme in WEB_SCHEMES:
+            return f"{scheme}://{host}{f':{port}' if port else ''}/{path}"
+        return f"https://{host}/{path}"
+    # The scp-like form [user@]host:owner/repo: a colon before any slash, which a local path such as ../siicl
+    # doesn't have.
+    login, colon, rest = remote.partition(":")
+    host = login.rpartition("@")[2]
+    path = _repo_path(rest) if not rest.startswith("/") else None
+    if not colon or "/" in login or HOST.fullmatch(host) is None or path is None:
+        return None
+    return f"https://{host}/{path}"
 
 
 def repo_url(root: Path, given: str | None = None, env: Mapping[str, str] | None = None) -> str | None:
     """The repository's web address for links: the one given, else the one GitHub Actions names, else the
-    address of the remote origin. None when there is none."""
+    address of the remote origin. None when there is none, or when origin is not a URL of that form (a local
+    folder, say). An address given that doesn't name an owner and a repository is refused, and the page never
+    shows the user name or password of a URL."""
     if given:
-        return web_url(given) or given.rstrip("/")
+        url = web_url(given)
+        if url is None:
+            # The address may hold a password, so the message doesn't repeat it.
+            raise SiteError(
+                "the repository address given doesn't name a host, an owner and a repository, as in "
+                "https://github.com/owner/repo"
+            )
+        return url
     env = os.environ if env is None else env
     if env.get("GITHUB_SERVER_URL") and env.get("GITHUB_REPOSITORY"):
         return f"{env['GITHUB_SERVER_URL'].rstrip('/')}/{env['GITHUB_REPOSITORY']}"
@@ -211,30 +249,50 @@ def _parse(text: str | None) -> list[roadmap.Milestone] | None:
 
 
 def _progress_note(text: str | None, milestones: list[roadmap.Milestone] | None) -> tuple[int, str] | None:
-    """The progress paragraph of the current milestone, or else of the first milestone that has one (also when
-    the stage tables can't be read)."""
+    """The progress paragraph of the current milestone, or None when it has none yet.
+
+    Only when the stage tables can't be read, as in older documents, is there no current milestone; then it is
+    the paragraph of the first milestone that has one.
+    """
     notes = roadmap.details(text).progress if text is not None else {}
-    if not notes:
-        return None
-    if milestones is not None and (number := roadmap.current(milestones).number) in notes:
-        return number, notes[number]
-    return min(notes.items())
+    if milestones is not None:
+        number = roadmap.current(milestones).number
+        return (number, notes[number]) if number in notes else None
+    return min(notes.items()) if notes else None
 
 
-def _stage_events(sha: str, before: dict, after: dict) -> list[dict]:
-    """How the stages changed from one readable roadmap to the next. A stage is known by its milestone and
-    name: a stage first seen is added, and a stage no longer there is removed."""
+StageKey = tuple[int, str, int]
+"""A stage: its milestone, its name, and how many stages of that name come before it in the milestone."""
+StageStates = dict[StageKey, tuple[int, str]]
+"""Each stage of a roadmap by its key, as (number, status)."""
+
+
+def stage_states(milestones: list[roadmap.Milestone]) -> StageStates:
+    """Each stage of a roadmap by its key, as (number, status). The key doesn't hold the stage number, so a
+    stage inserted before another doesn't make that one look new, and two stages of one name stay two."""
+    states: StageStates = {}
+    for m in milestones:
+        seen: dict[str, int] = {}
+        for s in m.stages:
+            states[(m.number, s.name, seen.get(s.name, 0))] = (s.number, s.status)
+            seen[s.name] = seen.get(s.name, 0) + 1
+    return states
+
+
+def _stage_events(sha: str, before: StageStates, after: StageStates) -> list[dict]:
+    """How the stages changed from one readable roadmap to the next (see stage_states): a stage first seen is
+    added, and a stage no longer there is removed."""
     events = []
-    for (milestone, name), (number, status) in after.items():
-        event = {"sha": sha, "milestone": milestone, "stage": number, "name": name, "status": status}
-        if (milestone, name) not in before:
+    for key, (number, status) in after.items():
+        event = {"sha": sha, "milestone": key[0], "stage": number, "name": key[1], "status": status}
+        if key not in before:
             events.append({**event, "kind": "added"})
-        elif before[(milestone, name)][1] != status:
-            events.append({**event, "kind": "status", "from": before[(milestone, name)][1]})
-    for (milestone, name), (number, status) in before.items():
-        if (milestone, name) not in after:
+        elif before[key][1] != status:
+            events.append({**event, "kind": "status", "from": before[key][1]})
+    for key, (number, status) in before.items():
+        if key not in after:
             events.append(
-                {"sha": sha, "milestone": milestone, "stage": number, "name": name, "status": status, "kind": "removed"}
+                {"sha": sha, "milestone": key[0], "stage": number, "name": key[1], "status": status, "kind": "removed"}
             )
     return events
 
@@ -257,8 +315,9 @@ def history(root: Path) -> dict:
     docs = blobs(root, [f"{c.sha}:{ROADMAP}" for c in commits])
     tests = count_tests(root, [c.sha for c in commits])
     rows, events, notes = [], [], []
-    stages: dict | None = None
-    last_doc: str | None = None
+    # The stages of the last readable roadmap, to compare the next readable one with.
+    stages: StageStates = {}
+    previous_doc: str | None = None
     last_note: tuple[int, str] | None = None
     for c, doc in zip(commits, docs, strict=True):
         pr, title = pull_request(c.subject, c.body)
@@ -274,14 +333,15 @@ def history(root: Path) -> dict:
             "tests": tests[c.sha],
             "done": None,
             "total": None,
-            "roadmap": doc is not None and doc != last_doc,
+            # Against the commit just before, so deleting the roadmap and restoring it are changes to it too.
+            "roadmap": doc != previous_doc,
         }
         milestones = _parse(doc)
         if milestones is not None:
-            now = {(m.number, s.name): (s.number, s.status) for m in milestones for s in m.stages}
-            events += _stage_events(c.sha, stages or {}, now)
+            now = stage_states(milestones)
+            events += _stage_events(c.sha, stages, now)
             stages = now
-            row["done"] = sum(m.count(roadmap.DONE) for m in milestones)
+            row["done"] = sum(status == roadmap.DONE for _, status in now.values())
             row["total"] = len(now)
         note = _progress_note(doc, milestones)
         if note is not None and last_note is not None and _same_note(note, last_note):
@@ -290,12 +350,30 @@ def history(root: Path) -> dict:
         elif note is not None:
             notes.append({"sha": c.sha, "date": c.date, "pr": pr, "milestone": note[0], "text": note[1]})
             last_note = note
-        last_doc = doc if doc is not None else last_doc
+        previous_doc = doc
         rows.append(row)
     return {"commits": rows, "events": events, "progress": notes}
 
 
-def collect(root: Path, repo: str | None = None) -> dict:
+def walked_ref(root: Path, env: Mapping[str, str] | None = None) -> str:
+    """The name of what HEAD is, whose history the page shows: its branch, else (HEAD detached) the ref GitHub
+    Actions checked out at HEAD, else the short commit hash."""
+    env = os.environ if env is None else env
+    r = _git(root, "rev-parse", "--abbrev-ref", "HEAD")
+    name = _text(r.stdout).strip() if r.returncode == 0 else ""
+    if name and name != "HEAD":
+        return name
+    head = _git(root, "rev-parse", "HEAD")
+    sha = _text(head.stdout).strip() if head.returncode == 0 else ""
+    if env.get("GITHUB_REF_NAME") and sha and env.get("GITHUB_SHA") == sha:
+        return env["GITHUB_REF_NAME"]
+    short = _git(root, "rev-parse", "--short", "HEAD")
+    if short.returncode:
+        raise SiteError(f"git rev-parse failed in {root}: {_text(short.stderr).strip()}")
+    return _text(short.stdout).strip()
+
+
+def collect(root: Path, repo: str | None = None, env: Mapping[str, str] | None = None) -> dict:
     """Everything the page shows, from the checkout at root."""
     text = (root / ROADMAP).read_text()
     milestones = roadmap.parse(text)
@@ -303,8 +381,8 @@ def collect(root: Path, repo: str | None = None) -> dict:
     past = history(root)
     head = past["commits"][-1]
     return {
-        "built": {"sha": head["sha"], "date": head["date"]},
-        "repo": repo_url(root, repo),
+        "built": {"sha": head["sha"], "date": head["date"], "ref": walked_ref(root, env)},
+        "repo": repo_url(root, repo, env),
         "roadmap_path": ROADMAP,
         "current": roadmap.current(milestones).number,
         "milestones": [
@@ -351,9 +429,9 @@ def describe_page(data: dict) -> tuple[str, str]:
     return title, description
 
 
-def build(root: Path, out: Path, repo: str | None = None) -> dict:
-    """Write the site into out and return the data it shows."""
-    data = collect(root, repo)
+def build(root: Path, out: Path, repo: str | None = None, env: Mapping[str, str] | None = None) -> dict:
+    """Write the site into out and return the data it shows. env stands in for the environment variables."""
+    data = collect(root, repo, env)
     out.mkdir(parents=True, exist_ok=True)
     for path in sorted(ASSETS.rglob("*")):
         if path.is_file() and path.name != "index.html" and "__pycache__" not in path.parts:

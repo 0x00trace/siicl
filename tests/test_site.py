@@ -59,6 +59,19 @@ OLD_ROADMAP = """# Roadmap
 | 1. Loader | Load the modules | The first instruction runs |
 """
 
+
+def milestones_doc(*milestones):
+    """A roadmap of milestones numbered from 0, each given as (its progress note or None, [(stage, status)])."""
+    parts = ["# Roadmap\n"]
+    for number, (progress, stages) in enumerate(milestones):
+        parts.append(f"## Milestone {number}: part {number}\n\n### Stages\n")
+        if progress:
+            parts.append(f"Progress on the sample: {progress}\n")
+        rows = "".join(f"| {i}. {name} | Work | Done | {status} |\n" for i, (name, status) in enumerate(stages, 1))
+        parts.append("| Stage | Work | Done when | Status |\n|---|---|---|---|\n" + rows)
+    return "\n".join(parts)
+
+
 TESTS_A = "def test_one():\n    pass\n\n\ndef test_two():\n    pass\n"
 TESTS_B = (
     "import pytest\n\n\ndef helper():\n    pass\n\n\ndef test_x():\n    pass\n\n\n"
@@ -193,8 +206,9 @@ def test_history_records_how_the_stages_changed(repo):
 def test_history_records_each_change_to_the_progress_paragraph(repo):
     past = site.history(repo.root)
     shas = [c["sha"] for c in past["commits"]]
+    # At #2 the current milestone is 0, which has no progress note: the note of milestone 1 counts from #3, when
+    # milestone 1 is current.
     assert [(shas.index(p["sha"]), p["pr"], p["milestone"], p["text"]) for p in past["progress"]] == [
-        (2, 2, 1, "The game starts."),
         (3, 3, 1, "The game starts and stops at its first call."),
     ]
 
@@ -276,6 +290,101 @@ def test_history_removes_a_stage_that_is_gone(repo):
     assert (last["kind"], last["milestone"], last["name"]) == ("removed", 1, "Window")
 
 
+def test_two_stages_of_one_name_stay_two(tmp_path):
+    r = Repo(tmp_path / "repo")
+    r.commit("docs: plan (#1)", {"docs/roadmap.md": milestones_doc((None, [("Tests", "Done"), ("Tests", "Planned")]))})
+    # A stage of another name inserted before them doesn't make them look new.
+    r.commit(
+        "docs: insert (#2)",
+        {"docs/roadmap.md": milestones_doc((None, [("Setup", "Done"), ("Tests", "Done"), ("Tests", "Planned")]))},
+    )
+    r.commit(
+        "feat: finish (#3)",
+        {"docs/roadmap.md": milestones_doc((None, [("Setup", "Done"), ("Tests", "Done"), ("Tests", "Done")]))},
+    )
+    past = site.history(r.root)
+    assert [(c["done"], c["total"]) for c in past["commits"]] == [(1, 2), (2, 3), (3, 3)]
+    shas = [c["sha"] for c in past["commits"]]
+    assert [
+        (shas.index(e["sha"]), e["kind"], e["stage"], e["name"], e.get("from"), e["status"]) for e in past["events"]
+    ] == [
+        (0, "added", 1, "Tests", None, "Done"),
+        (0, "added", 2, "Tests", None, "Planned"),
+        (1, "added", 1, "Setup", None, "Done"),
+        (2, "status", 3, "Tests", "Planned", "Done"),
+    ]
+
+
+def test_deleting_and_restoring_the_roadmap_are_roadmap_commits(repo):
+    doc = (repo.root / "docs" / "roadmap.md").read_text()
+    repo.commit("chore: drop the roadmap (#6)", {"docs/roadmap.md": None})
+    repo.commit("revert: restore the roadmap (#7)", {"docs/roadmap.md": doc})
+    past = site.history(repo.root)
+    commits = past["commits"]
+    assert [c["roadmap"] for c in commits] == [False, True, True, True, True, True, True, True]
+    assert [(c["done"], c["total"]) for c in commits[-2:]] == [(None, None), (3, 4)]
+    # The stages are compared with the last roadmap that could be read, so neither commit changed them.
+    assert not [e for e in past["events"] if e["sha"] in {commits[-2]["sha"], commits[-1]["sha"]}]
+    assert [p["pr"] for p in past["progress"]] == [3]
+
+
+def test_progress_waits_for_the_current_milestone_to_have_its_own_note(tmp_path):
+    r = Repo(tmp_path / "repo")
+    r.commit(
+        "docs: plan (#1)",
+        {
+            "docs/roadmap.md": milestones_doc(
+                (None, [("A", "Done")]), ("it starts.", [("B", "In progress")]), (None, [("C", "Planned")])
+            )
+        },
+    )
+    r.commit(
+        "feat: run (#2)",
+        {
+            "docs/roadmap.md": milestones_doc(
+                (None, [("A", "Done")]),
+                ("it starts.", [("B", "Done")]),
+                ("it runs.", [("C", "In progress")]),
+                (None, [("D", "Planned")]),
+            )
+        },
+    )
+    # Milestone 3 is current and has no progress note yet: the notes of milestones 1 and 2 are no advance.
+    r.commit(
+        "feat: draw (#3)",
+        {
+            "docs/roadmap.md": milestones_doc(
+                (None, [("A", "Done")]),
+                ("it starts.", [("B", "Done")]),
+                ("it runs.", [("C", "Done")]),
+                (None, [("D", "In progress")]),
+            )
+        },
+    )
+    data = site.build(r.root, tmp_path / "site", REPO, env={})
+    assert [(p["pr"], p["milestone"], p["text"]) for p in data["progress"]] == [
+        (1, 1, "It starts."),
+        (2, 2, "It runs."),
+    ]
+    assert data["current"] == 3
+    assert data["milestones"][3]["progress"] is None
+    # The hero shows the newest entry when the current milestone has no note.
+    assert data["progress"][-1]["text"] == "It runs."
+
+
+def test_the_data_names_the_branch_whose_history_it_walked(repo, tmp_path):
+    head = repo.git("rev-parse", "HEAD").strip()
+    assert site.walked_ref(repo.root, env={}) == "main"
+    repo.git("checkout", "-q", "-b", "feat/x")
+    assert site.build(repo.root, tmp_path / "site", REPO, env={})["built"]["ref"] == "feat/x"
+    repo.git("checkout", "-q", "--detach")
+    short = repo.git("rev-parse", "--short", "HEAD").strip()
+    assert site.walked_ref(repo.root, env={}) == short
+    # GitHub Actions names the ref it checked out at HEAD; a ref checked out at another commit is not this one.
+    assert site.walked_ref(repo.root, env={"GITHUB_REF_NAME": "v1", "GITHUB_SHA": head}) == "v1"
+    assert site.walked_ref(repo.root, env={"GITHUB_REF_NAME": "v1", "GITHUB_SHA": "0" * 40}) == short
+
+
 @pytest.mark.parametrize(
     ("subject", "body", "expected"),
     [
@@ -321,10 +430,30 @@ def test_describe(title, expected):
         ("/home/me/siicl", None),
         ("../siicl", None),
         ("file:///home/me/siicl", None),
+        ("https://user:token@host/single", None),
+        ("https://user:p@ss@forge.example/o/r.git", "https://forge.example/o/r"),
+        ("u@ser@forge.example:o/r.git", "https://forge.example/o/r"),
+        ("https://github.com/o/r?token=x#readme", "https://github.com/o/r"),
+        ("HTTPS://GitHub.com/o/r", "https://github.com/o/r"),
+        ("https://[::1]:8443/o/r", "https://[::1]:8443/o/r"),
+        ("https://host:port/o/r", None),
+        ("ftp://host/o/r", None),
+        ("https://host/o/../r", None),
+        ("host:/srv/o/r", None),
+        ("C:/Users/me/siicl", None),
     ],
 )
 def test_web_url(remote, url):
     assert site.web_url(remote) == url
+
+
+def test_repo_url_refuses_an_address_without_owner_and_repository(repo):
+    with pytest.raises(site.SiteError, match="owner and a repository") as err:
+        site.repo_url(repo.root, "https://user:token@host/single", env={})
+    assert "token" not in str(err.value)
+    # A remote origin of that kind leaves the page without links, and without its password.
+    repo.git("remote", "add", "origin", "https://user:token@host/single")
+    assert site.repo_url(repo.root, None, env={}) is None
 
 
 def test_repo_url_prefers_the_option_then_github_actions_then_origin(repo):
@@ -351,6 +480,7 @@ def test_build_writes_the_page_with_its_data(repo, tmp_path):
     assert inlined == data
     assert inlined["repo"] == REPO
     assert inlined["built"]["sha"] == repo.git("rev-parse", "HEAD").strip()
+    assert inlined["built"]["ref"] == "main"
     assert inlined["current"] == 1
     assert [m["goal"] for m in inlined["milestones"]] == ["Read the files", "Show the first frame"]
     assert inlined["milestones"][1]["progress"] == "The game starts and stops at its first call."
