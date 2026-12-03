@@ -57,11 +57,11 @@ class Binding:
     kind: str  # "status", "cbuf", "surface" or "texture"
     bank: int = 0  # cbuf: constant buffer bank; texture: the bank that holds the handle
     handle: tuple[int, int] = (0, 0)  # surface: the two numbers of the instruction's handle
-    dim: str = ""  # surface: 1D, 1D_ARRAY, 2D, 2D_ARRAY or 3D; texture: 1D, 2D, 3D or CUBE
+    dim: str = ""  # surface: 1D, 1D_ARRAY, 2D, 2D_ARRAY or 3D; texture: 1D, 2D, 3D, CUBE, ARRAY_1D or ARRAY_2D
     channels: int = 0  # surface: 32-bit words per texel, 1 (R32ui) or 4 (Rgba32ui)
     offset: int = 0  # texture: byte offset of the handle in the bank
     offset2: int = -1  # texture: byte offset of a second word the handle is the OR with, or -1
-    arrayed: bool = False  # texture: an array texture (not translated yet, so always False)
+    arrayed: bool = False  # texture: an array texture (ARRAY_1D or ARRAY_2D)
     shadow: bool = False  # texture: sampled with a compare to a reference (a depth image)
 
 
@@ -104,7 +104,10 @@ def surfaces(instructions: list[sass.Instruction]) -> dict[tuple[int, int], tupl
     return out
 
 
-TEX_COORDS = {"1D": 1, "2D": 2, "3D": 3, "CUBE": 3}
+TEX_COORDS = {"1D": 1, "2D": 2, "3D": 3, "CUBE": 3, "ARRAY_1D": 1, "ARRAY_2D": 2}
+# The SPIR-V dimension of each texture dimension, and whether it is arrayed.
+TEX_IMAGE = {d: (d, False) for d in ("1D", "2D", "3D")} | {"CUBE": ("Cube", False)}
+TEX_IMAGE |= {"ARRAY_1D": ("1D", True), "ARRAY_2D": ("2D", True)}
 TEX_NAMES = ("TEX", "TLD", "TXD", "TXQ")
 
 
@@ -126,10 +129,14 @@ class TextureHandle:
 
 
 def _tex_source_count(ins: sass.Instruction) -> int:
-    """Source values of a TEX: coordinates, LOD or bias, compare reference, then an offset or a handle."""
+    """Source values of a TEX: the layer of an array, coordinates, LOD or bias, compare reference, then an
+    offset or a handle."""
     mods = set(ins.mods)
     dim = ins.operands[-2].value
-    return TEX_COORDS.get(dim, 0) + bool(mods & {"LB", "LL"}) + ("DC" in mods) + ("AOFFI" in mods) + ("B" in mods)
+    layer = dim in TEX_COORDS and dim.startswith("ARRAY")
+    return (
+        TEX_COORDS.get(dim, 0) + layer + bool(mods & {"LB", "LL"}) + ("DC" in mods) + ("AOFFI" in mods) + ("B" in mods)
+    )
 
 
 def _same_reg(a: sass.Operand, b: sass.Operand) -> bool:
@@ -380,12 +387,13 @@ class _Translator:
         # (bank, offset, offset2, dim, shadow) -> (var, sampled image type, image type)
         self.textures: dict[tuple[int, int, int, str, bool], tuple[int, int, int]] = {}
         for bank, offset, offset2, dim, shadow in textures(self.ins):
-            if dim == "1D":
+            image_dim, arrayed = TEX_IMAGE[dim]
+            if image_dim == "1D":
                 m.capability("Sampled1D")
             image = m.image(
                 self.f32,
-                "Cube" if dim == "CUBE" else dim,
-                arrayed=False,
+                image_dim,
+                arrayed=arrayed,
                 fmt="Unknown",
                 depth=shadow,
                 with_sampler=True,
@@ -393,7 +401,14 @@ class _Translator:
             ty = m.sampled_image(image)
             var = m.variable(m.pointer("UniformConstant", ty), "UniformConstant")
             b = Binding(
-                len(self.bindings), "texture", bank=bank, dim=dim, offset=offset, offset2=offset2, shadow=shadow
+                len(self.bindings),
+                "texture",
+                bank=bank,
+                dim=dim,
+                offset=offset,
+                offset2=offset2,
+                arrayed=arrayed,
+                shadow=shadow,
             )
             m.decorate(var, "DescriptorSet", 0)
             m.decorate(var, "Binding", b.binding)
@@ -1844,10 +1859,13 @@ def _suatom(t: _Translator, ins: sass.Instruction) -> None:
 # -- textures --------------------------------------------------------------------------------------
 #
 # A texture instruction reads its n source values from two registers fields a and b: one value is a, two
-# are a and b, and three are a, a+1 and b. The values are the coordinates, then the LOD or bias (LL,
-# LB), then the reference of a compare (DC). It writes the components its mask selects, packed in RGBA
-# order: the first two to the destination and the one after it, the rest to the second destination and
-# the one after that. A compare gives its result in the first three components and 1.0 in the fourth.
+# are a and b, three are a, a+1 and b, and four are a, a+1, b and b+1. The values are the layer of an
+# array texture, the coordinates, then the LOD or bias (LL, LB), then the reference of a compare (DC).
+# The layer is an unsigned integer in the low 16 bits of its register (programs make it with
+# F2I.U16); TXD, whose b holds the derivatives, takes it from a after the coordinates instead. It
+# writes the components its mask selects, packed in RGBA order: the first two to the destination and
+# the one after it, the rest to the second destination and the one after that. A compare gives its
+# result in the first three components and 1.0 in the fourth.
 
 
 def _tex_reg(t: _Translator, n: int) -> int:
@@ -1862,7 +1880,8 @@ def _tex_sources(t: _Translator, ins: sass.Instruction, count: int) -> list[int]
         return [_tex_reg(t, a), _tex_reg(t, b)]
     if count == 3:
         return [_tex_reg(t, a), _tex_reg(t, a + 1 if a < 255 else a), _tex_reg(t, b)]
-    if count == 4 and "B" in ins.mods and a < 255 and b < 255:  # seen with a bindless handle last
+    measured = "B" in ins.mods or str(ins.operands[-2].value).startswith("ARRAY")  # a handle or a layer
+    if count == 4 and measured and a < 255 and b < 255:  # seen with a bindless handle, and an array's LOD
         return [_tex_reg(t, a), _tex_reg(t, a + 1), _tex_reg(t, b), _tex_reg(t, b + 1)]
     raise Unsupported(f"{ins.name} with {count} source values")
 
@@ -1925,6 +1944,13 @@ def _f32s(t: _Translator, values: list[int]) -> list[int]:
     return [t.as_f(x) for x in values]
 
 
+def _tex_layer(t: _Translator, value: int, *, fp: bool) -> int:
+    """The layer of an array texture from its register: the low 16 bits, an unsigned integer (as a float
+    for sampling, an i32 for a fetch)."""
+    layer = t.v("OpBitwiseAnd", t.u32, value, t.u(0xFFFF))
+    return t.v("OpConvertUToF", t.f32, layer) if fp else t.v("OpBitcast", t.i32, layer)
+
+
 @_rule("TEX")
 def _tex(t: _Translator, ins: sass.Instruction) -> None:
     mods = _mods(ins, {"SCR", "LZ", "LB", "LL", "DC", "NODEP", "AOFFI", "B"})
@@ -1937,8 +1963,9 @@ def _tex(t: _Translator, ins: sass.Instruction) -> None:
     if "AOFFI" in mods and (lod in ("LB", "LL") or shadow or dim == "CUBE"):
         raise Unsupported(f"TEX.AOFFI.{lod or 'DC'} of a {dim} texture" if dim != "CUBE" else "TEX.AOFFI of a cube")
     sources = _tex_sources(t, ins, _tex_source_count(ins))
+    layer = [_tex_layer(t, sources.pop(0), fp=True)] if dim.startswith("ARRAY") else []
     values = _f32s(t, sources[: len(sources) - bool(mods & {"AOFFI", "B"})])
-    coords = _tex_vector(t, t.f32, values[:n])
+    coords = _tex_vector(t, t.f32, values[:n] + layer)
     mask, operands = 0, []
     if lod == "LZ":
         mask, operands = spirv.IMAGE_OPERANDS["Lod"], [t.m.f32(0)]
@@ -1969,10 +1996,13 @@ def _tld(t: _Translator, ins: sass.Instruction) -> None:
     if dim == "CUBE":
         raise Unsupported("TLD of a cube texture")
     n = TEX_COORDS[dim]
-    values = [t.v("OpBitcast", t.i32, x) for x in _tex_sources(t, ins, n + ("LL" in mods))]
+    array = dim.startswith("ARRAY")
+    sources = _tex_sources(t, ins, array + n + ("LL" in mods))
+    layer = [_tex_layer(t, sources.pop(0), fp=False)] if array else []
+    values = [t.v("OpBitcast", t.i32, x) for x in sources]
     lod = values[n] if "LL" in mods else t.m.const(t.i32, 0)
     image = t.v("OpImage", image_ty, sampled)
-    texel = t.v("OpImageFetch", t.vec4f, image, _tex_vector(t, t.i32, values[:n]), 0x2, lod)
+    texel = t.v("OpImageFetch", t.vec4f, image, _tex_vector(t, t.i32, values[:n] + layer), 0x2, lod)
     _tex_write(t, ins, [t.as_u(t.v("OpCompositeExtract", t.f32, texel, k)) for k in range(4)])
 
 
@@ -1980,11 +2010,13 @@ def _tld(t: _Translator, ins: sass.Instruction) -> None:
 def _txd(t: _Translator, ins: sass.Instruction) -> None:
     _mods(ins, {"NODEP"})
     dim, _, sampled, _ = _tex_lookup(t, ins)
-    if dim not in ("1D", "2D"):
+    if dim not in ("1D", "2D", "ARRAY_1D", "ARRAY_2D"):
         raise Unsupported(f"TXD of a {dim} texture")
     n = TEX_COORDS[dim]
     a, b = ins.operands[2].value, ins.operands[3].value
     coords = _f32s(t, [_tex_reg(t, a + k if a < 255 else a) for k in range(n)])
+    if dim.startswith("ARRAY"):  # the layer after the coordinates
+        coords.append(_tex_layer(t, _tex_reg(t, a + n if a < 255 else a), fp=True))
     # Derivatives from b on: x by x, x by y, then y by x and y by y (the layout yuzu uses; not yet measured).
     derivs = _f32s(t, [_tex_reg(t, b + k if b < 255 else b) for k in range(2 * n)])
     dx = _tex_vector(t, t.f32, derivs[0::2])
@@ -2003,7 +2035,9 @@ def _txq(t: _Translator, ins: sass.Instruction) -> None:
     var, ty, image_ty = t.textures[key]
     image = t.v("OpImage", image_ty, t.v("OpLoad", ty, var))
     lod = t.v("OpBitcast", t.i32, _tex_reg(t, ins.operands[2].value))
-    n = {"1D": 1, "2D": 2, "3D": 3, "CUBE": 2}[key[3]]
+    if key[3] not in ("1D", "2D", "3D", "CUBE", "ARRAY_2D"):
+        raise Unsupported(f"TXQ of a {key[3]} texture")
+    n = {"1D": 1, "2D": 2, "3D": 3, "CUBE": 2, "ARRAY_2D": 3}[key[3]]
     size = t.v("OpImageQuerySizeLod", t.i32 if n == 1 else t.m.vector(t.i32, n), image, lod)
     sizes = [size] if n == 1 else [t.v("OpCompositeExtract", t.i32, size, k) for k in range(n)]
     sizes = [t.as_u(x) for x in sizes] + [t.u(0)] * (3 - n)

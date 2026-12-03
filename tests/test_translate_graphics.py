@@ -247,7 +247,7 @@ def test_stage_must_match_header():
 
 # -- textures ----------------------------------------------------------------------------------------
 
-_DIMS = {"1D": 0, "2D": 1, "3D": 2, "CUBE": 3, "ARRAY_2D": 5}
+_DIMS = {"1D": 0, "2D": 1, "3D": 2, "CUBE": 3, "ARRAY_1D": 4, "ARRAY_2D": 5, "ARRAY_CUBE": 7}
 _LODS = {"": 0, "LZ": 1, "LB": 2, "LL": 3}
 
 
@@ -311,6 +311,13 @@ PIXEL_TEXTURE_FORMS = {
     "fetch-lod": [tex("TLD", 0, 4, 6, 2, 0x30, mods=("LL",))],
     "gradient": [tex("TXD", 0, 4, 6, 2, 0x30)],
     "query": [tex("TXQ", 0, 4, 255, 2, 0x34)],
+    # Arrays: the layer comes first (a), then the coordinates and the LOD (a+1, b, b+1). TXD has it after them in a.
+    "array-implicit": [tex("TEX", 0, 4, 6, 255, 0x20, "ARRAY_2D")],
+    "array-explicit-lod": [tex("TEX", 0, 4, 6, 2, 0x20, "ARRAY_2D", mods=("LL",))],
+    "array-lod-zero-1d": [tex("TEX", 0, 4, 6, 255, 0x20, "ARRAY_1D", mask=0x1, mods=("LZ",))],
+    "array-fetch": [tex("TLD", 0, 4, 6, 255, 0x30, "ARRAY_2D", mods=("LZ",))],
+    "array-fetch-lod": [tex("TLD", 0, 4, 6, 2, 0x30, "ARRAY_2D", mods=("LL",))],
+    "array-gradient": [tex("TXD", 0, 4, 6, 2, 0x30, "ARRAY_2D")],
 }
 PIXEL_TEXTURE_BINDINGS = {
     "implicit-2d": [(2, 0x20, "2D", False)],
@@ -325,6 +332,12 @@ PIXEL_TEXTURE_BINDINGS = {
     "fetch-lod": [(2, 0x30, "2D", False)],
     "gradient": [(2, 0x30, "2D", False)],
     "query": [(2, 0x34, "2D", False)],
+    "array-implicit": [(2, 0x20, "ARRAY_2D", False)],
+    "array-explicit-lod": [(2, 0x20, "ARRAY_2D", False)],
+    "array-lod-zero-1d": [(2, 0x20, "ARRAY_1D", False)],
+    "array-fetch": [(2, 0x30, "ARRAY_2D", False)],
+    "array-fetch-lod": [(2, 0x30, "ARRAY_2D", False)],
+    "array-gradient": [(2, 0x30, "ARRAY_2D", False)],
 }
 
 
@@ -334,6 +347,15 @@ def test_texture_program_is_valid_spirv(form, tmp_path):
     tr = translate.translate_graphics(texture_program(*PIXEL_TEXTURE_FORMS[form]), header, "fragment")
     validate(tr, tmp_path)
     assert texture_bindings(tr) == PIXEL_TEXTURE_BINDINGS[form]
+
+
+@pytest.mark.parametrize(("form", "dim"), [("array-implicit", 1), ("array-fetch", 1), ("array-lod-zero-1d", 0)])
+def test_array_texture_is_an_arrayed_image(form, dim):
+    header = GraphicsHeader.parse(pixel_header({}, 0xF, 0))
+    tr = translate.translate_graphics(texture_program(*PIXEL_TEXTURE_FORMS[form]), header, "fragment")
+    images = [words for opcode, words in spirv_ops(tr.spirv) if opcode == 25]  # OpTypeImage
+    assert [(w[2], w[4]) for w in images] == [(dim, 1)]  # the dimension (1D or 2D), arrayed
+    assert [b.arrayed for b in tr.bindings if b.kind == "texture"] == [True]
 
 
 def test_texture_binding_numbers():
@@ -370,7 +392,7 @@ def test_texture_write_mask(d, d2, mask, written):
         (tex("TEX", 0, 4, 5, 255, 0, mods=("LB",), handle="bindless"), "fragment", "bindless TEX.B.LB"),
         (tex("TEX", 0, 4, 5, 255, 4, mods=("LZ",), handle="ureg", field=2), "fragment", "uniform register"),
         (tex("TEX", 0, 4, 5, 255, 4, mods=("LZ",), handle="ureg"), "fragment", "writes ureg 4"),
-        (tex("TEX", 0, 4, 5, 255, 0x20, "ARRAY_2D", mask=0x1, mods=("LZ",)), "fragment", "ARRAY_2D"),
+        (tex("TEX", 0, 4, 5, 255, 0x20, "ARRAY_CUBE", mask=0x1, mods=("LZ",)), "fragment", "ARRAY_CUBE"),
         (tex("TEX", 0, 4, 6, 2, 0x20, mods=("LB", "DC")), "fragment", "4 source values"),
         (tex("TEX", 0, 4, 5, 255, 0x20, mask=0x1), "vertex", "implicit LOD"),
     ],
@@ -380,7 +402,7 @@ def test_texture_write_mask(d, d2, mask, written):
         "bindless-bias",
         "uniform-register-field",
         "uniform-register-unwritten",
-        "array",
+        "cube-array",
         "four-sources",
         "implicit-in-vertex",
     ],
