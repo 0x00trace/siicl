@@ -2398,3 +2398,26 @@ pub fn decode(lo: u64, hi: u64, address: u32) -> Result<Instruction> {
     Ok(ins)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f32_text(bits: u32) -> String {
+        let mut out = String::new();
+        write_f32(&mut out, bits);
+        out
+    }
+
+    #[test]
+    fn float_immediates() {
+        for (bits, text) in [
+            (0x3F00_0000, "0.5"),
+            (0x5015_02F9, "1.00000000000000000000e+10"),
+            (0x3586_37BD, "9.9999999747524270788e-07"),
+            (0x7F80_0000, "+INF "),
+            (0xFF80_0000, "-INF "),
+        ] {
+            assert_eq!(f32_text(bits), text, "{bits:#x}");
+        }
+    }
+}
