@@ -22,9 +22,12 @@ from siicl.interp import Launch, Surface
 from siicl.translate import STATUS_WORDS, Translation
 
 API_VERSION_1_2 = (1 << 22) | (2 << 12)
+API_VERSION_1_3 = (1 << 22) | (3 << 12)
 VALIDATION_LAYER = b"VK_LAYER_KHRONOS_validation"
 FEATURE_SHADER_INT64 = 40  # index in VkPhysicalDeviceFeatures
 FEATURE_COUNT = 55
+# optional VkPhysicalDeviceFeatures that draws use when the device has them
+OPTIONAL_FEATURES = {"independentBlend": 3, "depthClamp": 11, "fillModeNonSolid": 13, "multiViewport": 18}
 DEVICE_TYPE_DISCRETE = 2
 
 # Structure types
@@ -55,6 +58,21 @@ USAGE_COLOR_ATTACHMENT, USAGE_DEPTH_STENCIL_ATTACHMENT = 0x10, 0x20
 PIPE_ALL_COMMANDS = 0x10000
 ACCESS_MEMORY_READ, ACCESS_MEMORY_WRITE = 0x8000, 0x10000
 FEATURE_COLOR_ATTACHMENT, FEATURE_DEPTH_STENCIL_ATTACHMENT = 0x80, 0x200  # VkFormatFeatureFlagBits
+
+# Graphics (siicl.vkdraw)
+ST_VERTEX_INPUT, ST_INPUT_ASSEMBLY, ST_VIEWPORT_STATE, ST_RASTERIZATION, ST_MULTISAMPLE = 19, 20, 22, 23, 24
+ST_DEPTH_STENCIL, ST_COLOR_BLEND, ST_DYNAMIC_STATE, ST_GRAPHICS_PIPELINE, ST_SAMPLER = 25, 26, 27, 28, 31
+ST_RENDERING_INFO, ST_RENDERING_ATTACHMENT, ST_PIPELINE_RENDERING = 1000044000, 1000044001, 1000044002
+ST_DYNAMIC_RENDERING_FEATURES = 1000044003
+QUEUE_GRAPHICS = 0x1
+STAGE_VERTEX_BIT, STAGE_FRAGMENT_BIT, STAGE_ALL_GRAPHICS = 0x1, 0x10, 0x1F
+BIND_POINT_GRAPHICS = 0
+DESCRIPTOR_COMBINED_IMAGE_SAMPLER, DESCRIPTOR_UNIFORM_BUFFER = 1, 6
+LAYOUT_COLOR_ATTACHMENT, LAYOUT_DEPTH_STENCIL_ATTACHMENT, LAYOUT_SHADER_READ_ONLY = 2, 3, 5
+BUFFER_UNIFORM, BUFFER_INDEX, BUFFER_VERTEX = 0x10, 0x40, 0x80
+DYNAMIC_VIEWPORT, DYNAMIC_SCISSOR = 0, 1
+LOAD_OP_LOAD, STORE_OP_STORE = 0, 0
+INDEX_TYPE_UINT16, INDEX_TYPE_UINT32 = 0, 1
 TIMEOUT = 2
 
 IMAGE_KIND = {  # surface dimension -> (image type, view type)
@@ -389,6 +407,130 @@ FormatProperties = _struct(
 )
 FenceCreateInfo = _struct("FenceCreateInfo", [("sType", c_int32), ("pNext", c_void_p), ("flags", c_uint32)])
 
+# -- graphics pipelines and dynamic rendering (siicl.vkdraw)
+
+_HEAD = [("sType", c_int32), ("pNext", c_void_p)]
+_FLAGS = _HEAD + [("flags", c_uint32)]
+DynamicRenderingFeatures = _struct("DynamicRenderingFeatures", _HEAD + [("dynamicRendering", c_uint32)])
+Offset2D = _struct("Offset2D", [("x", c_int32), ("y", c_int32)])
+Extent2D = _struct("Extent2D", [("width", c_uint32), ("height", c_uint32)])
+Rect2D = _struct("Rect2D", [("offset", Offset2D), ("extent", Extent2D)])
+Viewport = _struct("Viewport", [(n, c_float) for n in ("x", "y", "width", "height", "minDepth", "maxDepth")])
+VertexBindingDescription = _struct(
+    "VertexBindingDescription", [("binding", c_uint32), ("stride", c_uint32), ("inputRate", c_int32)]
+)
+VertexAttributeDescription = _struct(
+    "VertexAttributeDescription",
+    [("location", c_uint32), ("binding", c_uint32), ("format", c_int32), ("offset", c_uint32)],
+)
+VertexInputStateCreateInfo = _struct(
+    "VertexInputStateCreateInfo",
+    _FLAGS + [
+        ("vertexBindingDescriptionCount", c_uint32),
+        ("pVertexBindingDescriptions", POINTER(VertexBindingDescription)),
+        ("vertexAttributeDescriptionCount", c_uint32),
+        ("pVertexAttributeDescriptions", POINTER(VertexAttributeDescription)),
+    ],
+)  # fmt: skip
+InputAssemblyStateCreateInfo = _struct(
+    "InputAssemblyStateCreateInfo", _FLAGS + [("topology", c_int32), ("primitiveRestartEnable", c_uint32)]
+)
+ViewportStateCreateInfo = _struct(
+    "ViewportStateCreateInfo",
+    _FLAGS
+    + [("viewportCount", c_uint32), ("pViewports", c_void_p), ("scissorCount", c_uint32), ("pScissors", c_void_p)],
+)
+RasterizationStateCreateInfo = _struct(
+    "RasterizationStateCreateInfo",
+    _FLAGS + [
+        ("depthClampEnable", c_uint32), ("rasterizerDiscardEnable", c_uint32), ("polygonMode", c_int32),
+        ("cullMode", c_uint32), ("frontFace", c_int32), ("depthBiasEnable", c_uint32),
+        ("depthBiasConstantFactor", c_float), ("depthBiasClamp", c_float), ("depthBiasSlopeFactor", c_float),
+        ("lineWidth", c_float),
+    ],
+)  # fmt: skip
+MultisampleStateCreateInfo = _struct(
+    "MultisampleStateCreateInfo",
+    _FLAGS + [
+        ("rasterizationSamples", c_uint32), ("sampleShadingEnable", c_uint32), ("minSampleShading", c_float),
+        ("pSampleMask", c_void_p), ("alphaToCoverageEnable", c_uint32), ("alphaToOneEnable", c_uint32),
+    ],
+)  # fmt: skip
+StencilOpState = _struct(
+    "StencilOpState",
+    [
+        ("failOp", c_int32), ("passOp", c_int32), ("depthFailOp", c_int32), ("compareOp", c_int32),
+        ("compareMask", c_uint32), ("writeMask", c_uint32), ("reference", c_uint32),
+    ],
+)  # fmt: skip
+DepthStencilStateCreateInfo = _struct(
+    "DepthStencilStateCreateInfo",
+    _FLAGS + [
+        ("depthTestEnable", c_uint32), ("depthWriteEnable", c_uint32), ("depthCompareOp", c_int32),
+        ("depthBoundsTestEnable", c_uint32), ("stencilTestEnable", c_uint32), ("front", StencilOpState),
+        ("back", StencilOpState), ("minDepthBounds", c_float), ("maxDepthBounds", c_float),
+    ],
+)  # fmt: skip
+ColorBlendAttachmentState = _struct(
+    "ColorBlendAttachmentState",
+    [
+        ("blendEnable", c_uint32), ("srcColorBlendFactor", c_int32), ("dstColorBlendFactor", c_int32),
+        ("colorBlendOp", c_int32), ("srcAlphaBlendFactor", c_int32), ("dstAlphaBlendFactor", c_int32),
+        ("alphaBlendOp", c_int32), ("colorWriteMask", c_uint32),
+    ],
+)  # fmt: skip
+ColorBlendStateCreateInfo = _struct(
+    "ColorBlendStateCreateInfo",
+    _FLAGS + [
+        ("logicOpEnable", c_uint32), ("logicOp", c_int32), ("attachmentCount", c_uint32),
+        ("pAttachments", POINTER(ColorBlendAttachmentState)), ("blendConstants", c_float * 4),
+    ],
+)  # fmt: skip
+DynamicStateCreateInfo = _struct(
+    "DynamicStateCreateInfo", _FLAGS + [("dynamicStateCount", c_uint32), ("pDynamicStates", POINTER(c_int32))]
+)
+PipelineRenderingCreateInfo = _struct(
+    "PipelineRenderingCreateInfo",
+    _HEAD + [
+        ("viewMask", c_uint32), ("colorAttachmentCount", c_uint32), ("pColorAttachmentFormats", POINTER(c_int32)),
+        ("depthAttachmentFormat", c_int32), ("stencilAttachmentFormat", c_int32),
+    ],
+)  # fmt: skip
+GraphicsPipelineCreateInfo = _struct(
+    "GraphicsPipelineCreateInfo",
+    _FLAGS + [
+        ("stageCount", c_uint32), ("pStages", POINTER(ShaderStageCreateInfo)), ("pVertexInputState", c_void_p),
+        ("pInputAssemblyState", c_void_p), ("pTessellationState", c_void_p), ("pViewportState", c_void_p),
+        ("pRasterizationState", c_void_p), ("pMultisampleState", c_void_p), ("pDepthStencilState", c_void_p),
+        ("pColorBlendState", c_void_p), ("pDynamicState", c_void_p), ("layout", Handle), ("renderPass", Handle),
+        ("subpass", c_uint32), ("basePipelineHandle", Handle), ("basePipelineIndex", c_int32),
+    ],
+)  # fmt: skip
+RenderingAttachmentInfo = _struct(
+    "RenderingAttachmentInfo",
+    _HEAD + [
+        ("imageView", Handle), ("imageLayout", c_int32), ("resolveMode", c_uint32), ("resolveImageView", Handle),
+        ("resolveImageLayout", c_int32), ("loadOp", c_int32), ("storeOp", c_int32), ("clearValue", c_uint32 * 4),
+    ],
+)  # fmt: skip
+RenderingInfo = _struct(
+    "RenderingInfo",
+    _FLAGS + [
+        ("renderArea", Rect2D), ("layerCount", c_uint32), ("viewMask", c_uint32), ("colorAttachmentCount", c_uint32),
+        ("pColorAttachments", POINTER(RenderingAttachmentInfo)), ("pDepthAttachment", c_void_p),
+        ("pStencilAttachment", c_void_p),
+    ],
+)  # fmt: skip
+SamplerCreateInfo = _struct(
+    "SamplerCreateInfo",
+    _FLAGS + [
+        ("magFilter", c_int32), ("minFilter", c_int32), ("mipmapMode", c_int32), ("addressModeU", c_int32),
+        ("addressModeV", c_int32), ("addressModeW", c_int32), ("mipLodBias", c_float), ("anisotropyEnable", c_uint32),
+        ("maxAnisotropy", c_float), ("compareEnable", c_uint32), ("compareOp", c_int32), ("minLod", c_float),
+        ("maxLod", c_float), ("borderColor", c_int32), ("unnormalizedCoordinates", c_uint32),
+    ],
+)  # fmt: skip
+
 P = c_void_p  # pointer to a struct, passed with byref()
 _SIGNATURES = {
     "vkCreateInstance": (P, P, P),
@@ -448,8 +590,30 @@ _SIGNATURES = {
     "vkCmdClearColorImage": (c_void_p, Handle, c_int32, P, c_uint32, P),
     "vkCmdClearDepthStencilImage": (c_void_p, Handle, c_int32, P, c_uint32, P),
     "vkCmdCopyImage": (c_void_p, Handle, c_int32, Handle, c_int32, c_uint32, P),
+    "vkGetPhysicalDeviceFeatures": (c_void_p, P),
+    "vkCreateGraphicsPipelines": (c_void_p, Handle, c_uint32, P, P, P),
+    "vkCreateSampler": (c_void_p, P, P, P),
+    "vkDestroySampler": (c_void_p, Handle, P),
+    "vkCmdBeginRendering": (c_void_p, P),
+    "vkCmdEndRendering": (c_void_p,),
+    "vkCmdSetViewport": (c_void_p, c_uint32, c_uint32, P),
+    "vkCmdSetScissor": (c_void_p, c_uint32, c_uint32, P),
+    "vkCmdBindVertexBuffers": (c_void_p, c_uint32, c_uint32, P, P),
+    "vkCmdBindIndexBuffer": (c_void_p, Handle, c_uint64, c_int32),
+    "vkCmdDraw": (c_void_p, c_uint32, c_uint32, c_uint32, c_uint32),
+    "vkCmdDrawIndexed": (c_void_p, c_uint32, c_uint32, c_uint32, c_int32, c_uint32),
 }
 _VOID = {
+    "vkGetPhysicalDeviceFeatures",
+    "vkDestroySampler",
+    "vkCmdBeginRendering",
+    "vkCmdEndRendering",
+    "vkCmdSetViewport",
+    "vkCmdSetScissor",
+    "vkCmdBindVertexBuffers",
+    "vkCmdBindIndexBuffer",
+    "vkCmdDraw",
+    "vkCmdDrawIndexed",
     "vkDestroyInstance",
     "vkGetPhysicalDeviceProperties",
     "vkGetPhysicalDeviceQueueFamilyProperties",
@@ -566,7 +730,7 @@ class Gpu:
     def __init__(self, *, validation: bool = False) -> None:
         self.vk = vk = _Vk()
         self._alive: list = []  # objects that must outlive a call
-        app = ApplicationInfo(ST_APPLICATION_INFO, None, b"siicl", 1, b"siicl", 1, API_VERSION_1_2)
+        app = ApplicationInfo(ST_APPLICATION_INFO, None, b"siicl", 1, b"siicl", 1, API_VERSION_1_3)
         layers = (c_char_p * 1)(VALIDATION_LAYER)
         info = InstanceCreateInfo(ST_INSTANCE, None, 0, C.pointer(app), int(validation), layers, 0, None)
         self.instance = c_void_p()
@@ -584,20 +748,35 @@ class Gpu:
             vendor, _, dtype = struct.unpack_from("<III", props.raw, 8)
             name = props.raw[20:276].split(b"\0")[0].decode()
             if best is None or dtype == DEVICE_TYPE_DISCRETE:
-                best = (dev, name, vendor)
-        self.physical, self.name, self.vendor = best  # vendor: the PCI vendor ID
+                best = (dev, name, vendor, struct.unpack_from("<I", props.raw, 0)[0])
+        self.physical, self.name, self.vendor, self.api_version = best  # vendor: the PCI vendor ID
         nfam = c_uint32()
         vk.GetPhysicalDeviceQueueFamilyProperties(self.physical, byref(nfam), None)
         families = (QueueFamilyProperties * nfam.value)()
         vk.GetPhysicalDeviceQueueFamilyProperties(self.physical, byref(nfam), families)
-        self.family = next(i for i, f in enumerate(families) if f.queueFlags & QUEUE_COMPUTE)
+        both = QUEUE_GRAPHICS | QUEUE_COMPUTE
+        self.family = next(
+            (i for i, f in enumerate(families) if f.queueFlags & both == both),
+            next(i for i, f in enumerate(families) if f.queueFlags & QUEUE_COMPUTE),
+        )
+        self.graphics = bool(families[self.family].queueFlags & QUEUE_GRAPHICS)
         self.memory = MemoryProperties()
         vk.GetPhysicalDeviceMemoryProperties(self.physical, byref(self.memory))
         priority = c_float(1.0)
         queue = DeviceQueueCreateInfo(ST_QUEUE, None, 0, self.family, 1, C.pointer(priority))
+        supported = (c_uint32 * FEATURE_COUNT)()
+        vk.GetPhysicalDeviceFeatures(self.physical, supported)
         features = (c_uint32 * FEATURE_COUNT)()
         features[FEATURE_SHADER_INT64] = 1
+        self.features = {name: bool(supported[i]) for name, i in OPTIONAL_FEATURES.items()}
+        for i in OPTIONAL_FEATURES.values():
+            features[i] = supported[i]
+        # dynamic rendering (core in 1.3) lets vkdraw draw without render passes and framebuffers
+        self.dynamic_rendering = self.graphics and self.api_version >= API_VERSION_1_3
+        rendering = DynamicRenderingFeatures(ST_DYNAMIC_RENDERING_FEATURES, None, 1)
         dinfo = DeviceCreateInfo(ST_DEVICE, None, 0, 1, C.pointer(queue), 0, None, 0, None, C.pointer(features))
+        if self.dynamic_rendering:
+            dinfo.pNext = C.addressof(rendering)
         self.device = c_void_p()
         _check(vk.CreateDevice(self.physical, byref(dinfo), None, byref(self.device)), "vkCreateDevice")
         self.queue = c_void_p()
@@ -637,10 +816,10 @@ class Gpu:
         cleanup.append(lambda: self.vk.FreeMemory(self.device, mem, None))
         return mem
 
-    def _buffer(self, data: bytes, cleanup: list) -> tuple[Handle, int]:
+    def _buffer(self, data: bytes, cleanup: list, usage: int = BUFFER_USAGE) -> tuple[Handle, int]:
         """A host-visible buffer holding data; returns it and the address of its mapping."""
         vk, dev = self.vk, self.device
-        info = BufferCreateInfo(ST_BUFFER, None, 0, len(data), BUFFER_USAGE, 0, 0, None)
+        info = BufferCreateInfo(ST_BUFFER, None, 0, len(data), usage, 0, 0, None)
         buf = Handle()
         _check(vk.CreateBuffer(dev, byref(info), None, byref(buf)), "vkCreateBuffer")
         cleanup.append(lambda: vk.DestroyBuffer(dev, buf, None))
@@ -713,10 +892,10 @@ class Gpu:
             raise
         return image
 
-    def host_buffer(self, size: int) -> HostBuffer:
+    def host_buffer(self, size: int, *, usage: int = BUFFER_USAGE) -> HostBuffer:
         """A host-visible, coherent buffer of `size` bytes, mapped; free it with destroy()."""
         cleanup: list = []
-        buf, ptr = self._buffer(bytes(size), cleanup)
+        buf, ptr = self._buffer(bytes(size), cleanup, usage)
         return HostBuffer(buf, ptr, size, cleanup)
 
     def submit(self, record, *, timeout: float = 120.0) -> None:
