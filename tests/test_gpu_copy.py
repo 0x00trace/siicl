@@ -2,11 +2,11 @@
 
 import struct
 
-from siicl import gpu, gpucopy
+from siicl import gpu, gpucopy, surfaces
 from siicl.gpfifo import INCREASING, NON_INCREASING, header
 
 THREE_D, COMPUTE, INLINE, COPY = 0, 1, 2, 3  # the subchannels the tests bind
-BASE, SIZE = 0x1_0000_0000, 0x4000  # the synthetic memory's GPU address and size
+BASE, SIZE = 0x1_0000_0000, 0x10000  # the synthetic memory's GPU address and size
 
 
 class Memory:
@@ -97,10 +97,126 @@ def test_an_inline_upload_releases_its_semaphore():
     assert [(r.address, r.data, r.source) for r in releases] == [(BASE + 0x200, struct.pack("<I", 77), "I2M")]
 
 
-def test_a_block_linear_upload_is_counted_and_skipped():
-    executor, memory, _ = run(inline(COMPUTE, 0, b"abcdefgh", launch=0))
-    assert memory.at(0, 8) == bytes(8)
-    assert executor.counts["inline upload block-linear (skipped)"] == 1
+BYTE = surfaces.Format("R8", 9, 1)  # one-byte elements for the reference layouts
+SURFACE = 0x8000  # where the tests put block-linear surfaces
+
+
+def noise(n: int, seed: int = 7) -> bytes:
+    """Bytes 1..255 (never 0, so untouched memory stays distinguishable)."""
+    out, x = bytearray(n), seed
+    for i in range(n):
+        x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+        out[i] = 1 + (x >> 16) % 255
+    return bytes(out)
+
+
+def bl_offset(width: int, bh: int, x: int, y: int) -> int:
+    """The GOB formula: byte offset of byte column `x` of row `y` in a block-linear surface `width`
+    bytes wide whose blocks are one GOB wide, `1 << bh` GOBs high and one deep."""
+    gobs_x, block_rows = -(-width // 64), 8 << bh
+    block = (y // block_rows) * gobs_x + x // 64
+    return block * (512 << bh) + (y % block_rows // 8) * 512 + surfaces.gob_offset(x % 64, y % 8)
+
+
+def block_regs(method, bh, width, height, depth=1, layer=0, origin=0, bd=0, subchannel=COPY):
+    return write(subchannel, method, 1 << 12 | bd << 8 | bh << 4, width, height, depth, layer, origin)
+
+
+BL_TO_PITCH, PITCH_TO_BL = 1 | 1 << 8 | 1 << 9, 1 | 1 << 7 | 1 << 9  # multi-line, one side block-linear
+
+
+def test_a_pitch_copy_into_a_block_linear_surface_matches_swizzle():
+    width, height, bh = 128, 32, 1  # two GOBs wide, blocks two GOBs high
+    data = noise(width * height)
+    desc = surfaces.SurfaceDesc(BASE + SURFACE, width, height, BYTE, block_height_log2=bh)
+    executor, memory, _ = run(
+        inline(INLINE, 0, data),
+        block_regs(gpucopy.SET_DST_BLOCK_SIZE, bh, width, height),
+        copy(0, SURFACE, width, PITCH_TO_BL, lines=height, pitch_in=width),
+    )
+    assert memory.at(SURFACE, surfaces.surface_size(desc)) == bytes(surfaces.swizzle(data, desc))
+    assert executor.counts["copy block-linear destination"] == 1 and executor.counts["copy"] == 1
+
+
+def test_a_block_linear_surface_copies_out_to_pitch_rows():
+    width, height, bh = 64, 64, 2  # blocks four GOBs high
+    data = noise(width * height, seed=3)
+    desc = surfaces.SurfaceDesc(BASE + SURFACE, width, height, BYTE, block_height_log2=bh)
+    executor, memory, _ = run(
+        inline(INLINE, SURFACE, bytes(surfaces.swizzle(data, desc))),
+        block_regs(gpucopy.SET_SRC_BLOCK_SIZE, bh, width, height),
+        copy(SURFACE, 0x100, width, BL_TO_PITCH, lines=height, pitch_out=width),
+    )
+    assert memory.at(0x100, len(data)) == data
+    assert executor.counts["copy block-linear source"] == 1
+
+
+def test_a_sub_rectangle_lands_at_its_origin():
+    width, height, bh = 128, 32, 1
+    rect = noise(20 * 5, seed=5)  # 20 bytes by 5 rows at (50, 13): across GOBs and rows of blocks
+    for origin in (
+        block_regs(gpucopy.SET_DST_BLOCK_SIZE, bh, width, height, origin=13 << 16 | 50),
+        block_regs(gpucopy.SET_DST_BLOCK_SIZE, bh, width, height) + write(COPY, gpucopy.DST_ORIGIN_X, 50, 13),
+    ):
+        _, memory, _ = run(inline(INLINE, 0, rect), origin, copy(0, SURFACE, 20, PITCH_TO_BL, lines=5, pitch_in=20))
+        expected = bytearray(width * height)
+        for j in range(5):
+            for i in range(20):
+                expected[bl_offset(width, bh, 50 + i, 13 + j)] = rect[j * 20 + i]
+        assert memory.at(SURFACE, len(expected)) == bytes(expected)
+
+
+def test_a_sub_rectangle_reads_from_its_origin():
+    width, height, bh = 128, 48, 1
+    surface = noise(width * height, seed=9)
+    _, memory, _ = run(
+        inline(INLINE, SURFACE, surface),
+        block_regs(gpucopy.SET_SRC_BLOCK_SIZE, bh, width, height, origin=30 << 16 | 60),
+        copy(SURFACE, 0x100, 8, BL_TO_PITCH, lines=4, pitch_out=8),
+    )
+    expected = bytes(surface[bl_offset(width, bh, 60 + i, 30 + j)] for j in range(4) for i in range(8))
+    assert memory.at(0x100, 32) == expected
+
+
+def test_layers_select_depth_slices_of_a_3d_surface():
+    width, height, depth, bh, bd = 64, 16, 2, 1, 1  # blocks two GOBs high and two slices deep
+    data = noise(width * height * depth, seed=11)
+    desc = surfaces.SurfaceDesc(BASE + SURFACE, width, height, BYTE, depth, block_height_log2=bh, block_depth_log2=bd)
+    slice_bytes = width * height
+    parts = []
+    for z in range(depth):
+        parts += block_regs(gpucopy.SET_DST_BLOCK_SIZE, bh, width, height, depth, layer=z, bd=bd)
+        parts += copy(z * slice_bytes, SURFACE, width, PITCH_TO_BL, lines=height, pitch_in=width)
+    _, memory, _ = run(inline(INLINE, 0, data), parts)
+    assert memory.at(SURFACE, surfaces.surface_size(desc)) == bytes(surfaces.swizzle(data, desc))
+
+
+def test_a_remapped_copy_counts_the_surface_in_elements():
+    remap = 0 | 3 << 16  # x <- x, four-byte components, one source and one destination component
+    elements = noise(8 * 4, seed=13)  # eight four-byte elements written at element (3, 9)
+    _, memory, _ = run(
+        inline(INLINE, 0, elements),
+        write(COPY, gpucopy.SET_REMAP_COMPONENTS, remap),
+        block_regs(gpucopy.SET_DST_BLOCK_SIZE, 0, 32, 16, origin=9 << 16 | 3),  # 32 elements wide
+        copy(0, SURFACE, 8, 1 | 1 << 7 | 1 << 10),
+    )
+    expected = bytearray(128 * 16)
+    for i in range(32):
+        expected[bl_offset(128, 0, 12 + i, 9)] = elements[i]
+    assert memory.at(SURFACE, len(expected)) == bytes(expected)
+
+
+def test_an_inline_upload_into_a_block_linear_surface():
+    width, height, bh = 64, 16, 1
+    data = noise(16 * 3, seed=17)  # 16 bytes by 3 rows at (40, 6)
+    regs = write(INLINE, gpucopy.DST_BLOCK_SIZE, bh << 4, width, height, 1, 0, 40, 6)
+    executor, memory, _ = run(regs, inline(INLINE, SURFACE, data, lines=3, launch=0))
+    expected = bytearray(width * height)
+    for j in range(3):
+        for i in range(16):
+            expected[bl_offset(width, bh, 40 + i, 6 + j)] = data[j * 16 + i]
+    assert memory.at(SURFACE, len(expected)) == bytes(expected)
+    assert executor.counts["inline upload block-linear"] == 1
 
 
 def test_the_copy_engine_copies_a_buffer():
@@ -135,14 +251,18 @@ def test_the_copy_engine_swaps_components_with_the_remap():
 
 def test_the_copy_engine_counts_what_it_skips():
     executor, memory, releases = run(
-        copy(0, 0x100, 16, 1 | 1 << 8),  # block-linear source
+        write(COPY, gpucopy.SET_SRC_BLOCK_SIZE, 1, 64, 8, 1),
+        copy(0, 0x100, 16, 1 | 1 << 8),  # block-linear source with blocks two GOBs wide
+        write(COPY, gpucopy.SET_SRC_BLOCK_SIZE, 0, 64, 8, 1, 0, 64),
+        copy(0, 0x100, 16, 1 | 1 << 8),  # wider than the 64-byte surface at origin x 64
         copy(SIZE, 0x100, 16, PITCH_COPY),  # unmapped source
         write(COPY, gpucopy.SET_REMAP_CONST_A + 0x8, gpucopy.REMAP_NO_WRITE),
         copy(0, 0x100, 16, PITCH_COPY | 1 << 10),
         write(COPY, 0x600, 1),  # a method the copy engine does not know
     )
     assert memory.at(0x100, 16) == bytes(16)
-    assert executor.counts["copy block-linear source (skipped)"] == 1
+    assert executor.counts["copy block-linear source with blocks wider than a GOB (skipped)"] == 1
+    assert executor.counts["copy block-linear source wider than the surface (skipped)"] == 1
     assert executor.counts["copy source not mapped"] == 1
     assert executor.counts["copy remap with unwritten components (skipped)"] == 1
     assert executor.counts["copy"] == 0

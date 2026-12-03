@@ -583,6 +583,34 @@ def _blocklinear(tiled: memoryview, padded: memoryview, lv: Level, to_linear: bo
                     tiled[t : t + span : block_q] = padded[lin : lin + lspan : 8]
 
 
+def _span(gobs_x: int, blocks_y: int, bh: int, bd: int) -> Level:
+    rows = (blocks_y * GOB_HEIGHT) << bh
+    size = gobs_x * blocks_y * (GOB_SIZE << (bh + bd))
+    return Level(gobs_x * GOB_WIDTH, rows, 1 << bd, rows, gobs_x * GOB_WIDTH, bh, bd, gobs_x, blocks_y, 1, size)
+
+
+def untile(tiled: bytes, gobs_x: int, blocks_y: int, bh: int, bd: int) -> bytearray:
+    """`blocks_y` rows of whole blocks (`gobs_x` blocks wide, `1 << bh` GOBs high and `1 << bd`
+    deep) as a linear image `gobs_x * 64` bytes wide and `blocks_y * 8 << bh` rows high per depth
+    slice, slice after slice: the bytes a sub-rectangle copy reads or modifies."""
+    lv = _span(gobs_x, blocks_y, bh, bd)
+    if len(tiled) != lv.size:
+        raise ValueError(f"{len(tiled)} block-linear bytes, {blocks_y} rows of blocks need {lv.size}")
+    padded = bytearray(lv.size)
+    _blocklinear(memoryview(bytes(tiled)).cast("Q"), memoryview(padded).cast("Q"), lv, True)
+    return padded
+
+
+def tile(padded: bytes, gobs_x: int, blocks_y: int, bh: int, bd: int) -> bytearray:
+    """The reverse of `untile`: the linear image back as rows of blocks."""
+    lv = _span(gobs_x, blocks_y, bh, bd)
+    if len(padded) != lv.size:
+        raise ValueError(f"{len(padded)} linear bytes, {blocks_y} rows of blocks need {lv.size}")
+    tiled = bytearray(lv.size)
+    _blocklinear(memoryview(tiled).cast("Q"), memoryview(bytes(padded)).cast("Q"), lv, False)
+    return tiled
+
+
 def _padded_pitch(lv: Level) -> tuple[int, int]:
     return lv.gobs_x * GOB_WIDTH, (lv.blocks_y * GOB_HEIGHT) << lv.block_height_log2
 
