@@ -1495,8 +1495,11 @@ fn bytes_text(n: Option<usize>) -> String {
 
 /// Makes room in `buffer` for `len` bytes in all, or Err where Python raises MemoryError.
 fn reserve(buffer: &mut Vec<u8>, len: usize) -> Result<(), String> {
+    let more = len.saturating_sub(buffer.len());
+    // Room to grow into first; just what is needed when that much isn't there.
     buffer
-        .try_reserve(len.saturating_sub(buffer.len()))
+        .try_reserve(more)
+        .or_else(|_| buffer.try_reserve_exact(more))
         .map_err(|_| format!("cannot allocate {len} bytes"))
 }
 
