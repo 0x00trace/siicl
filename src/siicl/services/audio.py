@@ -276,6 +276,7 @@ class SystemMixerStream(Service):
         super().__init__(process)
         self.data_event = Event("audsmx stream data event")
         self.gain = 1.0
+        self.closed = False
 
     @command(0)
     def OpenStream(self, call: Call) -> int:
@@ -283,6 +284,13 @@ class SystemMixerStream(Service):
         a second count (zero in the sample) and open flags. The answer is the result alone."""
         sample_format, channels, rate, frames, count, flags = call.args("IIIiiI")
         call.note(f"format {sample_format}, {channels} channels, {rate} Hz, {frames} frames, {count}, flags {flags:#x}")
+        return 0
+
+    @command(1)
+    def CloseStream(self, call: Call) -> int:
+        """Closes the stream (sysmix::CloseStream, reached from OutputStreamImpl::Close). The request is
+        empty and the answer the result alone. siicl marks the stream closed."""
+        self.closed = True
         return 0
 
     @command(4)

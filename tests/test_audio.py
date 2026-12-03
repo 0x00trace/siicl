@@ -154,3 +154,6 @@ def test_audsmx_u_opens_an_output_stream_whose_data_event_is_signaled():
     assert text.endswith("PurgeStream(0 frames)")
     _, msg = send(p, stream, cmif(8))
     assert response(msg)[0] == 0
+    text, msg = send(p, stream, cmif(1))
+    assert response(msg)[0] == 0
+    assert text.endswith("CloseStream")
