@@ -60,6 +60,7 @@
 //! - The RTX 5080 flushes 32-bit subnormal numbers in shader arithmetic and comparisons, and Vulkan can't ask it not to (`shaderDenormPreserveFloat32` is false). The comparisons and rounding above avoid it, but on such a GPU `FADD`, `FMUL` and `FFMA` without `.FTZ` flush too. Every such instruction in the sample's compute programs has `.FTZ`.
 //! - The translation of `FFMA` relies on the driver fusing `Fma`, which Vulkan doesn't require.
 //! - The loop costs speed. The aim of this first translation is correct results that can be checked, not performance.
+//! - An `OpSwitch` holds at most 32,766 cases, so a program of more basic blocks raises `Unsupported`.
 
 use std::fmt::Write as _;
 
@@ -81,6 +82,9 @@ pub use memory::fswzadd_lanes;
 pub const EXIT_BLOCK: u32 = 0xFFFF_FFFF;
 /// Basic blocks per thread.
 pub const DEFAULT_STEP_LIMIT: u32 = 1_000_000;
+/// The most basic blocks the dispatch switch can hold: an `OpSwitch` has a word for its selector,
+/// one for its default and two for each case, and at most 0xFFFF words with its first.
+pub const MAX_BLOCKS: usize = (0xFFFF - 3) / 2;
 /// Status bit: a thread stopped at the step limit.
 pub const STATUS_STEP_LIMIT: u32 = 1;
 /// Status bit: a value traced at translation (texture handle, offset) differed.
@@ -513,6 +517,9 @@ pub fn texture_handle(instructions: &[Instruction], index: usize) -> Result<Text
             )));
         }
         ops[4]
+    } else if ops[4].kind != Kind::Imm {
+        // A bindless TXD has no B modifier, and no operand of it names its handle.
+        return Err(Error::unsupported(format!("bindless {}", dotted(ins))));
     } else {
         return Ok(TextureHandle {
             bank: ops[4].value,
@@ -1857,6 +1864,12 @@ impl Translator<'_> {
             .enumerate()
             .map(|(k, &start)| (start, leaders.get(k + 1).copied().unwrap_or(n)))
             .collect();
+        if blocks.len() > MAX_BLOCKS {
+            return Err(Error::unsupported(format!(
+                "{} basic blocks, more than one SPIR-V switch holds ({MAX_BLOCKS})",
+                blocks.len()
+            )));
+        }
         drop(std::mem::take(&mut self.m.code));
         if self.stage == "vertex" {
             // The hardware gives (0, 0, 0, 1) to the components a vertex program does not write.

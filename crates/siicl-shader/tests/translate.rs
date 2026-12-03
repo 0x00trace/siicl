@@ -402,6 +402,17 @@ fn untranslatable_instruction() {
     );
 }
 
+#[test]
+fn too_many_blocks_for_one_switch() {
+    // Each EXIT but the last ends a basic block, and the dispatch switch holds at most 32,766 cases.
+    let lines = vec![exit(); 32767];
+    assert_err(
+        translate::translate(&instructions(&lines), &INFO, DEFAULT_STEP_LIMIT, false),
+        "Unsupported",
+        "32767 basic blocks, more than one SPIR-V switch holds (32766)",
+    );
+}
+
 /// A jump table as the compiler builds one: lanes take case tid % 4, whose address BRX reads from
 /// constant buffer 1, the program's own constant data. Case 3 shares case 1's code, and the word
 /// after the table is not an instruction's address. Each case leaves a different value.

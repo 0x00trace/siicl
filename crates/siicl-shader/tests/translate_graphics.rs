@@ -363,9 +363,16 @@ impl Tex {
             "TXQ" => 0xB6F,
             name => panic!("texture instruction {name}"),
         };
+        // The opcode of each with its handle in a register (`_BINDLESS`).
+        let bindless_opcode = match self.name {
+            "TEX" => 0x361,
+            "TLD" => 0x366,
+            "TXD" => 0x36D,
+            _ => 0x370,
+        };
         let opcode = match self.handle {
             "cbuf" => opcode,
-            "bindless" => 0x361,
+            "bindless" => bindless_opcode,
             "ureg" => opcode | 0xF00,
             handle => panic!("texture handle {handle}"),
         };
@@ -403,7 +410,12 @@ impl Tex {
                 format!("R{n}")
             }
         };
-        let bindless = if self.handle == "bindless" { "B" } else { "" };
+        // TXD and TXQ have no B.
+        let bindless = if self.handle == "bindless" && matches!(self.name, "TEX" | "TLD") {
+            "B"
+        } else {
+            ""
+        };
         let mut shown: Vec<&str> = Vec::new();
         for m in [bindless, lod].into_iter().chain(self.mods.iter().copied()) {
             let keep = (!m.is_empty() && lod_code(m).is_none()) || (m == lod && !m.is_empty());
@@ -1041,6 +1053,15 @@ fn unsupported_texture_forms_bindless_bias() {
         tex("TEX", 0, 4, 5, 255, 0).mods(&["LB"]).handle("bindless"),
         "fragment",
         "bindless TEX.B.LB",
+    );
+}
+
+#[test]
+fn unsupported_texture_forms_bindless_gradient() {
+    unsupported_texture_forms(
+        tex("TXD", 0, 4, 6, 255, 0).handle("bindless"),
+        "fragment",
+        "bindless TXD",
     );
 }
 

@@ -22,6 +22,9 @@ from siicl.nvshader import ComputeInfo, GraphicsHeader
 
 EXIT_BLOCK = 0xFFFFFFFF
 DEFAULT_STEP_LIMIT = 1_000_000  # basic blocks per thread
+# An OpSwitch has a word for its selector, one for its default and two for each case, and at most 0xFFFF
+# words with its first: the most basic blocks the dispatch switch can hold.
+MAX_BLOCKS = (0xFFFF - 3) // 2
 STATUS_STEP_LIMIT = 1  # status bit: a thread stopped at the step limit
 STATUS_TRACED = 2  # status bit: a value traced at translation (texture handle, offset) differed
 STATUS_BRX = 4  # status bit: a BRX went to an address that is not one of its jump table's targets
@@ -246,6 +249,9 @@ def texture_handle(instructions: list[sass.Instruction], index: int) -> TextureH
         if ops[5].value != 0:
             raise Unsupported(f"{ins.name} with its handle in a uniform register and {ops[5].value:#x}")
         traced = ops[4]
+    elif ops[4].kind != "imm":
+        # A bindless TXD has no B modifier, and no operand of it names its handle.
+        raise Unsupported(f"bindless {'.'.join(m for m in (ins.name, *ins.mods) if m)}")
     else:
         return TextureHandle(ops[4].value, ops[5].value * 4)
     words = _trace(instructions, index, traced, index)
@@ -781,6 +787,8 @@ class _Translator:
                 leaders.add(i + 1)
         starts = sorted(leaders)
         blocks = list(zip(starts, starts[1:] + [n], strict=True))
+        if len(blocks) > MAX_BLOCKS:
+            raise Unsupported(f"{len(blocks)} basic blocks, more than one SPIR-V switch holds ({MAX_BLOCKS})")
         body: list[int] = []
         m.code = body
         if self.stage == "vertex":
