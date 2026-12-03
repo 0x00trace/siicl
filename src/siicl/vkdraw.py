@@ -713,13 +713,22 @@ class Renderer:
         return handle
 
     def _texture_view(
-        self, desc: SurfaceDesc, components: tuple[int, int, int, int] = (0, 0, 0, 0), kind: int | None = None
+        self,
+        desc: SurfaceDesc,
+        components: tuple[int, int, int, int] = (0, 0, 0, 0),
+        kind: int | None = None,
+        stencil: bool = False,
     ) -> int:
-        """A view of every level of a surface for sampling (depth only for depth-stencil): of every layer
-        by default, of layer 0 for a 2D view, and of the first six layers for a cube view. `components`
-        are the view's VkComponentSwizzle values, identity by default."""
+        """A view of every level of a surface for sampling (depth only for depth-stencil, or stencil only
+        when `stencil` is set, whose texels are unsigned integers in R): of every layer by default, of layer
+        0 for a 2D view, and of the first six layers for a cube view. `components` are the view's
+        VkComponentSwizzle values, identity by default."""
         aspect = _aspect(desc.format.vk)
-        if aspect & vk.ASPECT_DEPTH:
+        if stencil:
+            if not aspect & vk.ASPECT_STENCIL:
+                raise ValueError(f"a stencil view of format {desc.format.vk}, which has no stencil")
+            aspect = vk.ASPECT_STENCIL
+        elif aspect & vk.ASPECT_DEPTH:
             aspect = vk.ASPECT_DEPTH
         if kind is None:
             if desc.is_3d:

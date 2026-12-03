@@ -228,6 +228,9 @@ def copy(engine: Engine, launch: int) -> None:
     source, target = address_of(engine, OFFSET_IN_UPPER), address_of(engine, COPY_OFFSET_OUT_UPPER)
     count = state(COPY_LINE_LENGTH_IN)
     lines = state(COPY_LINE_COUNT) if launch >> 9 & 1 else 1
+    launched = getattr(executor.backend, "copy_launched", None)  # a backend that traces copies
+    if launched is not None:
+        launched(source, target, count, lines, launch)
     pitch_in, pitch_out = state(PITCH_IN), state(COPY_PITCH_OUT)
     remap = state(SET_REMAP_COMPONENTS) if launch >> 10 & 1 else None
     if remap is None:

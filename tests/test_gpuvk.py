@@ -7,8 +7,9 @@ from array import array
 import pytest
 
 from siicl import drawstate as ds
-from siicl import gpu, gpuvk, png, surfaces, translate, vk, vkdraw
+from siicl import gpu, gpucopy, gpuvk, png, surfaces, translate, vk, vkdraw
 from siicl import surfaces as s
+from siicl.gpfifo import INCREASING, header
 from tests.sassasm import bra_self, exit_, mov_imm, program, s2r, word
 from tests.test_drawstate import attribute, f
 from tests.test_gpu import COMPUTE, THREE_D, bind, qmd_words, write
@@ -393,10 +394,12 @@ TIC, TSC, CBUF, TEXEL = MEMORY + 0x6000, MEMORY + 0x6200, MEMORY + 0x6400, MEMOR
 QUADRANTS = [(255, 0, 0, 128), (0, 255, 0, 128), (0, 0, 255, 128), (255, 255, 0, 128)]
 
 
-def texture_header(address, width, height, block_height_log2, swizzle, kind=s.TEX_2D, layers=1):
-    """A version 3 (block-linear) header of an A8B8G8R8 UNORM texture, 2D unless kind says otherwise."""
+def texture_header(
+    address, width, height, block_height_log2, swizzle, kind=s.TEX_2D, layers=1, fmt=0x08, types=(s.UNORM,) * 4
+):
+    """A version 3 (block-linear) header of a texture, A8B8G8R8 UNORM and 2D unless told otherwise."""
     fields = {
-        (6, 0): 0x08, (9, 7): s.UNORM, (12, 10): s.UNORM, (15, 13): s.UNORM, (18, 16): s.UNORM,
+        (6, 0): fmt, (9, 7): types[0], (12, 10): types[1], (15, 13): types[2], (18, 16): types[3],
         (21, 19): swizzle[0], (24, 22): swizzle[1], (27, 25): swizzle[2], (30, 28): swizzle[3],
         (63, 41): address >> 9 & 0x7FFFFF, (79, 64): address >> 32, (87, 85): s.HEADER_BLOCKLINEAR,
         (101, 99): block_height_log2, (143, 128): width - 1, (154, 151): kind, (175, 160): height - 1,
@@ -562,11 +565,325 @@ def test_a_rendered_surface_is_sampled_and_noted_only_when_its_size_or_format_di
         assert (tmp_path / str(width) / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
 
 
+def stencil_program(lane=0):
+    """A pixel program that samples the texture whose handle is at c[2][0x20] and writes the unsigned
+    integer in `lane` over 255, and alpha one."""
+    one_255 = struct.unpack("<I", struct.pack("<f", 1 / 255))[0]
+    return [
+        ipa(4, 0x80),
+        ipa(5, 0x84),
+        tex("TEX", 0, 4, 5, 2, 0x20),
+        (f"I2FP.F32.U32 R{lane}, R{lane}", 0x245, {16: lane, 32: lane, 75: 2, 84: 2}),
+        (f"FMUL R{lane}, R{lane}, 0.0039215688593685626984", 0x820, {16: lane, 24: lane, 32: one_255, 84: 4}),
+        ("I2FP.F32.U32 R3, R3", 0x245, {16: 3, 32: 3, 75: 2, 84: 2}),
+        exit_(),
+        bra_self(7),
+    ]
+
+
+STENCIL_PROGRAM = stencil_program()
+
+
+@pytest.mark.parametrize(
+    ("lane", "compare", "border"),
+    [(0, False, False), (0, True, False), (0, False, True), (1, False, False)],
+    ids=["x", "x-compare", "x-border", "y"],
+)
+def test_the_stencil_of_a_depth_stencil_surface_is_sampled_as_an_unsigned_integer(
+    drawer, tmp_path, monkeypatch, lane, compare, border
+):
+    """A header of the D32 float and S8 layout whose swizzle names its UINT component, in any lane,
+    samples the stencil a clear wrote, as an integer the program converts to a colour. A sampler
+    that compares changes nothing: the program's sample doesn't compare. The border colour of a
+    stencil view is integers, as the sampler's border words are then."""
+    renderer = drawer
+    if not renderer.gpu.format_features(s.VK_D32_SFLOAT_S8_UINT):
+        pytest.skip(f"{renderer.gpu.name} has no D32_SFLOAT_S8_UINT")
+    source = ADDRESS + 0x100_0000
+    memory, read = texture_memory()
+    pixel = pixel_header({0: 0xAA}, 0xF, 0) + program(*stencil_program(lane))
+    memory[PIXEL_PROGRAM - MEMORY : PIXEL_PROGRAM - MEMORY + len(pixel)] = pixel
+    swizzle = [s.SOURCE_ZERO, s.SOURCE_ZERO, s.SOURCE_ZERO, s.SOURCE_ONE_INT]
+    swizzle[lane] = s.SOURCE_G
+    types = (s.FLOAT, s.UINT, s.UNORM, s.UNORM)
+    if compare:  # a depth comparison that never passes
+        memory[TSC + 32 * 5 - MEMORY : TSC + 32 * 5 + 4 - MEMORY] = struct.pack("<I", 2 | 2 << 3 | 2 << 6 | 1 << 9)
+    if border:  # clamped to a border of integer opaque white
+        memory[TSC + 32 * 5 - MEMORY : TSC + 32 * 5 + 4 - MEMORY] = struct.pack("<I", 3 | 3 << 3 | 3 << 6)
+        memory[TSC + 32 * 5 + 16 - MEMORY : TSC + 32 * 5 + 32 - MEMORY] = struct.pack("<4I", 1, 1, 1, 1)
+    header = texture_header(source, 64, 32, 0, swizzle, fmt=0x05, types=types)
+    memory[TIC + 32 * 3 - MEMORY : TIC + 32 * 4 - MEMORY] = header
+    stencil_clear = [
+        write(THREE_D, gpu.SET_ZT_A, source >> 32, source & 0xFFFFFFFF, 0x19, 0),  # ZF32_X24S8
+        write(THREE_D, surfaces.ZT_SIZE_A, 64, 32, 1 << 16),
+        write(THREE_D, gpu.SET_STENCIL_CLEAR_VALUE, 0x80),
+        write(THREE_D, gpu.CLEAR_SURFACE, 0x2),
+    ]
+    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=1, read=read)
+    bound, texture_bindings = [], backend.texture_bindings
+    monkeypatch.setattr(
+        backend, "texture_bindings", lambda *args: bound.append(found := texture_bindings(*args)) or found
+    )
+    executor = run(backend, *stencil_clear, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
+    assert backend.counts == {"clears": 2, "draws": 1}, backend.summary()
+    [(_, how, _, _, stencil)] = bound[0].values()
+    assert stencil and how.compare is None
+    assert how.border == (vkdraw.BORDER_INT_OPAQUE_WHITE if border else vkdraw.BORDER_INT_TRANSPARENT_BLACK)
+    assert backend.texture_counts == {"rendered surfaces sampled": 1}
+    assert backend.shader_counts["pixel programs translated, sampling textures, integer texture variant"] == 1
+    executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
+    black, inside = bytes((0, 0, 0, 255)), bytearray((0, 0, 0, 255))
+    inside[lane] = 0x80
+    rows = [black * 64] * 8 + [black * 16 + inside * 32 + black * 16] * 16 + [black * 64] * 8
+    assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
+
+
+Z24S8_WORD, S8Z24_WORD = 0x3F1234 << 8 | 0x80, 0x80 << 24 | 0x3F1234  # depth 0x3F1234, stencil 0x80
+
+
+D24_CASES = {  # format, word, types of R and G, swizzle, colour
+    "z24s8-stencil": (0x29, Z24S8_WORD, (s.UINT, s.UNORM), (s.SOURCE_R, 0, 0, s.SOURCE_ONE_INT), (0x80, 0, 0)),
+    "z24s8-depth": (0x29, Z24S8_WORD, (s.UINT, s.UNORM), (s.SOURCE_G,) * 3 + (s.SOURCE_ONE_FLOAT,), (0x3F,) * 3),
+    "s8z24-depth-then-stencil": (0x2B, S8Z24_WORD, (s.UNORM, s.UINT), (s.SOURCE_R, s.SOURCE_G, 0, s.SOURCE_ONE_FLOAT),
+                                 (0x3F, 0, 0)),
+    "s8z24-stencil-then-depth": (0x2B, S8Z24_WORD, (s.UNORM, s.UINT), (s.SOURCE_G, s.SOURCE_R, 0, s.SOURCE_ONE_FLOAT),
+                                 (0, 0x3F, 0)),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize(("fmt", "word", "types", "swizzle", "colour"), D24_CASES.values(), ids=D24_CASES.keys())
+def test_a_depth_stencil_texture_in_guest_memory_samples_the_aspect_its_swizzle_names(
+    drawer, tmp_path, fmt, word, types, swizzle, colour
+):
+    """Z24S8 keeps the stencil in the low byte of each word and the depth in the 24 bits above it,
+    the other way round from S8Z24 and D24_UNORM_S8_UINT. A header whose swizzle names the stencil
+    (the UINT component) and not the depth samples the stencil, as an integer; one that names the
+    depth samples it, and reads zero in the lanes that name the stencil."""
+    renderer = drawer
+    if not renderer.gpu.format_features(s.VK_D24_UNORM_S8_UINT):
+        pytest.skip(f"{renderer.gpu.name} has no D24_UNORM_S8_UINT")
+    memory, read = texture_memory()
+    if swizzle[3] == s.SOURCE_ONE_INT:  # the stencil: texture_memory's program would write its bits
+        pixel = pixel_header({0: 0xAA}, 0xF, 0) + program(*stencil_program())
+        memory[PIXEL_PROGRAM - MEMORY : PIXEL_PROGRAM - MEMORY + len(pixel)] = pixel
+    header = texture_header(TEXEL, 16, 16, 1, swizzle, fmt=fmt, types=(*types, s.UNORM, s.UNORM))
+    memory[TIC + 32 * 3 - MEMORY : TIC + 32 * 4 - MEMORY] = header
+    texels = s.swizzle(struct.pack("<I", word) * 256, s.TextureHeader.parse(header).desc())
+    memory[TEXEL - MEMORY : TEXEL - MEMORY + len(texels)] = texels
+    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=1, read=read)
+    executor = run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
+    assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
+    executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
+    black, inside = bytes((0, 0, 0, 255)), bytes((*colour, 255))
+    rows = [black * 64] * 8 + [black * 16 + inside * 32 + black * 16] * 16 + [black * 64] * 8
+    assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
+
+
+def test_a_texture_read_in_the_other_d24_byte_order_is_uploaded_again(renderer):
+    """Z24S8 and S8Z24 headers of the same memory give the same image, which holds the bytes of the
+    header uploaded last, in its byte order: a bind of the other uploads them again."""
+    if not renderer.gpu.format_features(s.VK_D24_UNORM_S8_UINT):
+        pytest.skip(f"{renderer.gpu.name} has no D24_UNORM_S8_UINT")
+    _, read = texture_memory()
+    backend = gpuvk.VulkanBackend(renderer, read=read)
+    binding = translate.Binding(1, "texture", bank=2, offset=0x20, dim="2D")
+    z24s8 = texture_header(TEXEL, 16, 16, 1, (s.SOURCE_G,) * 3 + (s.SOURCE_ONE_FLOAT,), fmt=0x29,
+                           types=(s.UINT, s.UNORM, s.UNORM, s.UNORM))  # fmt: skip
+    s8z24 = texture_header(TEXEL, 16, 16, 1, (s.SOURCE_R,) * 3 + (s.SOURCE_ONE_FLOAT,), fmt=0x2B,
+                           types=(s.UNORM, s.UINT, s.UNORM, s.UNORM))  # fmt: skip
+    for raw in (z24s8, s8z24, z24s8, z24s8):
+        assert not isinstance(backend._texture(raw, binding), str)
+    assert sum(n for text, n in backend.texture_counts.items() if text.startswith("uploads of ")) == 3
+
+
+def test_a_texture_over_the_size_limit_skips_its_draws_and_is_named_in_the_summary(drawer, monkeypatch):
+    """The limit is on the bytes of all the layers and levels. A texture over it is counted with its
+    shape and size, so the log shows which limit would let it through."""
+    renderer = drawer
+    _, read = texture_memory()
+    backend = gpuvk.VulkanBackend(renderer, read=read)
+    monkeypatch.setattr(gpuvk, "MAX_TEXTURE_BYTES", 1)
+    run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
+    assert backend.counts == {"clears": 1, "draws skipped: texture too large": 1}, backend.summary()
+    [(text, count)] = backend.texture_counts.items()
+    assert text == f"too large: {TEXEL:#x} A8B8G8R8_UNORM 16x16x1 layers 1 levels 1 of 1024 bytes" and count == 1
+    assert text in backend.summary()
+    monkeypatch.undo()
+    run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
+    assert backend.counts["draws"] == 1, backend.summary()
+
+    # The limit itself holds an array of a dozen uncompressed 2048x2048 layers, and not a hundred.
+    swizzle = (s.SOURCE_R, s.SOURCE_G, s.SOURCE_B, s.SOURCE_A)
+    size = lambda layers: s.surface_size(  # noqa: E731
+        s.TextureHeader.parse(texture_header(TEXEL, 2048, 2048, 4, swizzle, s.TEX_2D_ARRAY, layers)).desc()
+    )
+    assert size(12) >= 12 * 2048 * 2048 * 4
+    assert size(12) <= gpuvk.MAX_TEXTURE_BYTES < size(100)
+
+
 def test_a_draw_whose_texture_pool_is_not_set_is_skipped(renderer):
     memory, read = texture_memory()
     backend = gpuvk.VulkanBackend(renderer, read=read)
     run(backend, *black_clear(), *quad_state(), *texture_state()[2:], *indexed_quad())
     assert backend.counts["draws skipped: texture outside its pool"] == 1
+
+
+def test_the_trace_gives_the_state_of_a_draw_skipped(renderer, tmp_path, monkeypatch):
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
+    memory, read = texture_memory()
+    backend = gpuvk.VulkanBackend(renderer, read=read)
+    run(backend, *black_clear(), *quad_state(), *texture_state()[2:], *indexed_quad())
+    backend.trace.close()
+    assert (tmp_path / "trace.log").read_text(encoding="utf-8").splitlines()[1:] == [
+        "000002 f1 draws skipped: texture outside its pool count 6 x1",
+        f"       colors ['{ADDRESS:#x} A8B8G8R8 64x32 at {ADDRESS:#x}'] depth None "
+        "viewport (0.0, 0.0, 64.0, 32.0, 0.0, 1.0) scissor (0, 0, 64, 32) "
+        f"programs [('vertex', '{VERTEX_PROGRAM:#x}'), ('pixel', '{PIXEL_PROGRAM:#x}')]",
+    ]
+
+
+def test_lines_before_the_first_present_traced_are_numbered_all_the_same(tmp_path, monkeypatch):
+    """The lines before SIICL_GPU_TRACE_FROM's present aren't written but are numbered, copies and
+    dispatches as well, so that a line has the same number whichever present the log starts at."""
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
+    logs = []
+    for start in ("1", "2"):
+        monkeypatch.setenv("SIICL_GPU_TRACE_FROM", start)
+        backend = gpuvk.VulkanBackend(object(), read=lambda address, size: None)
+        backend.copy_launched(0x1000, 0x2000, 4, 1, 0x181)
+        backend.dispatch(gpu.Dispatch(0x3000, ()))  # a QMD in memory, not mapped
+        backend.trace.presented("1")
+        backend.copy_launched(0x1000, 0x2000, 4, 1, 0x181)
+        backend.trace.close()
+        logs.append((tmp_path / "trace.log").read_text(encoding="utf-8").splitlines())
+    assert [line.split(" f")[0] for line in logs[0]] == ["000001", "000002", "000003", "000004"]
+    assert logs[1] == logs[0][3:]
+
+
+def test_a_trace_that_cannot_write_stops_without_stopping_the_gpu(tmp_path, monkeypatch):
+    """A full disk under the trace: it stops writing and says why once, and copies and dispatches go
+    on as without it."""
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
+
+    class Full:
+        def write(self, text):
+            raise OSError(28, "No space left on device")
+
+        def flush(self):
+            raise OSError(28, "No space left on device")
+
+        def close(self):
+            pass
+
+    backend = gpuvk.VulkanBackend(object(), read=lambda address, size: None)
+    log, backend.trace.log = backend.trace.log, Full()
+    backend.copy_launched(0x1000, 0x2000, 4, 1, 0x181)
+    backend.dispatch(gpu.Dispatch(0x3000, ()))
+    backend.trace.presented("1")
+    backend.copy_launched(0x1000, 0x2000, 4, 1, 0x181)
+    backend.trace.close()
+    log.close()
+    assert backend.counts == {"dispatches not carried out: QMD in memory": 1}
+    assert {text: n for text, n in backend.notes.items() if "trace" in text} == {
+        "the GPU trace stopped: [Errno 28] No space left on device": 1
+    }
+
+
+def test_the_trace_gives_the_bindings_a_dispatch_read_before_it_wrote(renderer, tmp_path, monkeypatch):
+    """A launch whose constant buffer is in the surface it stores to: the trace names the texture
+    header the handle named when the launch read it, not the texels stored over the handle."""
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
+    memory, read, put = store_texels_memory()
+    put(LUT + 0x20, struct.pack("<I", 2))
+    words = qmd_words(COMPUTE_PROGRAM, (2, 1, 1), (2, 4, 4), 0, 16, {0: (LUT, 0x100), 3: (CONSTANTS, 0x10)})
+    backend = gpuvk.VulkanBackend(renderer, read=read, write=put)
+    run(backend, *inline_launch(words))
+    assert backend.counts["dispatches carried out"] == 1, backend.counts
+    assert memory[LUT + 0x20 - MEMORY : LUT + 0x24 - MEMORY] != struct.pack("<I", 2)  # stored over
+    backend.trace.close()
+    lines = (tmp_path / "trace.log").read_text(encoding="utf-8").splitlines()
+    assert any(line.startswith("       image c[0][0x20] 3D channels 4: tic 2 ") for line in lines), lines
+
+
+def test_a_dispatch_the_trace_cannot_describe_keeps_its_line(renderer, tmp_path, monkeypatch):
+    """Its line says why there is nothing more, so the lines after it keep the numbers they have
+    whichever present the log starts at."""
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
+    memory, read, put = store_texels_memory()
+    backend = gpuvk.VulkanBackend(renderer, read=read, write=put)
+
+    def fail(code):
+        raise ValueError("summary failed")
+
+    monkeypatch.setattr(backend, "_program_summary", fail)
+    run(backend, *inline_launch(STORE_TEXELS_QMD))
+    backend.copy_launched(0x1000, 0x2000, 4, 1, 0x181)
+    backend.trace.close()
+    assert backend.counts["dispatches carried out"] == 1, backend.counts
+    lines = (tmp_path / "trace.log").read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "000001 f1 dispatch: dispatches carried out, not described: summary failed", lines
+    assert lines[1].startswith("000002 f1 copy "), lines
+
+
+def test_the_summary_says_when_the_end_of_the_trace_cannot_be_written(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
+
+    class Buffered:
+        def write(self, text):
+            pass
+
+        def flush(self):
+            raise OSError(28, "No space left on device")
+
+        def close(self):
+            self.flush()
+
+    backend = gpuvk.VulkanBackend(object(), read=lambda address, size: None)
+    log, backend.trace.log = backend.trace.log, Buffered()
+    backend.copy_launched(0x1000, 0x2000, 4, 1, 0x181)  # a line after the last present
+    assert "vulkan note (1x): the GPU trace stopped: [Errno 28] No space left on device" in backend.summary()
+    backend.trace.close()
+    log.close()
+
+
+def test_the_trace_says_when_a_texture_handle_is_not_read(tmp_path, monkeypatch):
+    """A dispatch whose program samples a texture through a constant buffer the QMD doesn't bind:
+    the trace says the handle is not read, rather than naming the texture header at index 0."""
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
+    memory, read = guest(0x4000)
+    code = upscale_program(SAMPLE, STORE_2D)
+    memory[COMPUTE_PROGRAM - MEMORY : COMPUTE_PROGRAM - MEMORY + len(code)] = code
+    memory[PARAMS + 0x20 - MEMORY : PARAMS + 0x24 - MEMORY] = struct.pack("<I", 2)
+    words = qmd_words(COMPUTE_PROGRAM, (1, 1, 1), (8, 4, 1), 0, 16, {0: (PARAMS, 0x100)})  # no bank 2
+    regs = {gpuvk.TIC_POOL: LUT_TIC >> 32, gpuvk.TIC_POOL + 4: LUT_TIC & 0xFFFF_FFFF, gpuvk.TIC_POOL + 8: 7}
+    backend = gpuvk.VulkanBackend(object(), read=read)
+    backend.dispatch(gpu.Dispatch(PARAMS, tuple(words), inline=True, regs=regs))
+    backend.trace.close()
+    lines = (tmp_path / "trace.log").read_text(encoding="utf-8").splitlines()
+    assert "       texture c[2][0x20] 2D: handle not read: constant buffer 2 not bound" in lines, lines
+    assert "       image c[0][0x20] 2D channels 4: tic 2: texture format 0x0/0 unknown" in lines, lines
+
+
+def test_the_trace_names_the_rendered_surface_a_copy_reads(renderer, tmp_path, monkeypatch):
+    """The guest memory of a surface the backend rendered doesn't hold what the GPU drew, so a copy
+    from it copies something else: the trace says which rendered surface a copy's ends are in."""
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
+    backend = gpuvk.VulkanBackend(renderer)
+    source, destination, pitch_copy = ADDRESS + 0x100, ADDRESS + 0x100_0000, 1 | 1 << 7 | 1 << 8
+    run(
+        backend,
+        *black_clear(),
+        [header(INCREASING, 2, 0, 1), gpucopy.COPY],
+        write(2, gpucopy.OFFSET_IN_UPPER, source >> 32, source & 0xFFFF_FFFF),
+        write(2, gpucopy.COPY_OFFSET_OUT_UPPER, destination >> 32, destination & 0xFFFF_FFFF),
+        write(2, gpucopy.COPY_LINE_LENGTH_IN, 64),
+        write(2, gpucopy.COPY_LAUNCH_DMA, pitch_copy),
+    )
+    backend.trace.close()
+    assert (tmp_path / "trace.log").read_text(encoding="utf-8").splitlines()[1:] == [
+        f"000002 f1 copy {source:#x} -> {destination:#x} length 64 lines 1 launch {pitch_copy:#x}: "
+        f"from {source:#x} in rendered {ADDRESS:#x} A8B8G8R8 64x32, to {destination:#x}"
+    ]
 
 
 def test_guest_transfers_follow_every_page_between_their_ends():
@@ -753,53 +1070,101 @@ COMPUTE_PROGRAM, PARAMS, CONSTANTS, LUT_TIC, LUT = (
 )
 
 
-def test_an_inline_qmd_launch_writes_a_3d_surface_into_guest_memory(renderer):
-    """A 4x4x4 RGBA16F surface (TIC entry 2) gets (x, y, z, c[3][0]) at each texel from a program
-    whose thread (x, y, z) stores there, launched as 2x1x1 blocks of 2x4x4 threads."""
+STORE_TEXELS = (
+    s2r(8, "SR_CTAID.X"),
+    s2r(0, "SR_TID.X"),
+    ("IMAD R0, R8, 0x2, R0", 0x824, {16: 0, 24: 8, 32: 2, 64: 0, 73: 1}),
+    s2r(1, "SR_TID.Y"),
+    s2r(2, "SR_TID.Z"),
+    *[(f"I2FP.F32.U32 R{4 + i}, R{i}", 0x245, {16: 4 + i, 32: i, 75: 2, 84: 2}) for i in range(3)],
+    ("MOV R7, c[0x3][0x0]", 0xA02, {16: 7, 38: 0, 54: 3, 72: 0xF}),
+    ("SUST.P.3D.IGN [R0], R4, 0x0, 0x8", 0xB9B, {24: 0, 32: 4, 40: 8, 61: 5, 72: 15}),
+    exit_(),
+    bra_self(11),
+)  # thread (x, y, z) stores (x, y, z, c[3][0]) at (x, y, z) of the surface whose handle is at c[0][0x20]
+STORE_TEXELS_FIELDS = {
+    (6, 0): 0x03, (9, 7): s.FLOAT, (12, 10): s.FLOAT, (15, 13): s.FLOAT, (18, 16): s.FLOAT,
+    (21, 19): s.SOURCE_R, (24, 22): s.SOURCE_G, (27, 25): s.SOURCE_B, (30, 28): s.SOURCE_A,
+    (63, 41): LUT >> 9 & 0x7FFFFF, (79, 64): LUT >> 32, (87, 85): s.HEADER_BLOCKLINEAR,
+    (143, 128): 3, (154, 151): s.TEX_3D, (175, 160): 3, (189, 176): 3, (191, 191): 1,
+}  # fmt: skip
+STORE_TEXELS_QMD = qmd_words(COMPUTE_PROGRAM, (2, 1, 1), (2, 4, 4), 0, 16, {0: (PARAMS, 0x100), 3: (CONSTANTS, 0x10)})
+
+
+def store_texels_memory(code=STORE_TEXELS):
+    """Guest memory for the launch of STORE_TEXELS (or other code at its address), its reader and a writer."""
     memory, read = guest(0x3000)
 
     def put(address, data):
         memory[address - MEMORY : address - MEMORY + len(data)] = data
 
-    def write_memory(address, data):
-        put(address, data)
-
-    put(COMPUTE_PROGRAM, program(
-        s2r(8, "SR_CTAID.X"),
-        s2r(0, "SR_TID.X"),
-        ("IMAD R0, R8, 0x2, R0", 0x824, {16: 0, 24: 8, 32: 2, 64: 0, 73: 1}),
-        s2r(1, "SR_TID.Y"),
-        s2r(2, "SR_TID.Z"),
-        *[(f"I2FP.F32.U32 R{4 + i}, R{i}", 0x245, {16: 4 + i, 32: i, 75: 2, 84: 2}) for i in range(3)],
-        ("MOV R7, c[0x3][0x0]", 0xA02, {16: 7, 38: 0, 54: 3, 72: 0xF}),
-        ("SUST.P.3D.IGN [R0], R4, 0x0, 0x8", 0xB9B, {24: 0, 32: 4, 40: 8, 61: 5, 72: 15}),
-        exit_(),
-        bra_self(11),
-    ))  # fmt: skip
+    put(COMPUTE_PROGRAM, program(*code))
     put(PARAMS + 0x20, struct.pack("<I", 2))
     put(CONSTANTS, struct.pack("<f", 0.25))
-    fields = {
-        (6, 0): 0x03, (9, 7): s.FLOAT, (12, 10): s.FLOAT, (15, 13): s.FLOAT, (18, 16): s.FLOAT,
-        (21, 19): s.SOURCE_R, (24, 22): s.SOURCE_G, (27, 25): s.SOURCE_B, (30, 28): s.SOURCE_A,
-        (63, 41): LUT >> 9 & 0x7FFFFF, (79, 64): LUT >> 32, (87, 85): s.HEADER_BLOCKLINEAR,
-        (143, 128): 3, (154, 151): s.TEX_3D, (175, 160): 3, (189, 176): 3, (191, 191): 1,
-    }  # fmt: skip
-    put(LUT_TIC + 32 * 2, bits(fields))
-    words = qmd_words(COMPUTE_PROGRAM, (2, 1, 1), (2, 4, 4), 0, 16, {0: (PARAMS, 0x100), 3: (CONSTANTS, 0x10)})
-    backend = gpuvk.VulkanBackend(renderer, read=read, write=write_memory)
-    run(
-        backend,
+    put(LUT_TIC + 32 * 2, bits(STORE_TEXELS_FIELDS))
+    return memory, read, put
+
+
+def inline_launch(words):
+    return [
         write(COMPUTE, gpuvk.TIC_POOL, LUT_TIC >> 32, LUT_TIC & 0xFFFF_FFFF, 7),
         write(COMPUTE, gpu.SET_INLINE_QMD_ADDRESS_A, PARAMS >> 40),
         write(COMPUTE, gpu.SET_INLINE_QMD_ADDRESS_B, PARAMS >> 8 & 0xFFFF_FFFF),
         write(COMPUTE, gpu.LOAD_INLINE_QMD_DATA, *words),
-    )
-    assert backend.counts["dispatches carried out"] == 1, backend.counts
-    desc = s.TextureHeader.parse(bits(fields)).desc()
+    ]
+
+
+def stored_texels(memory):
+    """The texels STORE_TEXELS's launch left in the surface, and the ones it stores."""
+    desc = s.TextureHeader.parse(bits(STORE_TEXELS_FIELDS)).desc()
     linear = s.deswizzle(bytes(memory[LUT - MEMORY :]), desc)
-    texels = struct.unpack(f"<{4 * 64}e", linear[: 8 * 64])
     expected = [v for z in range(4) for y in range(4) for x in range(4) for v in (x, y, z, 0.25)]
-    assert list(texels) == expected
+    return list(struct.unpack(f"<{4 * 64}e", linear[: 8 * 64])), expected
+
+
+@pytest.mark.parametrize("traced", [False, True])
+def test_an_inline_qmd_launch_writes_a_3d_surface_into_guest_memory(renderer, traced, tmp_path, monkeypatch):
+    """A 4x4x4 RGBA16F surface (TIC entry 2) gets (x, y, z, c[3][0]) at each texel from a program
+    whose thread (x, y, z) stores there, launched as 2x1x1 blocks of 2x4x4 threads. The trace gives
+    the launch, the program and the surface it stores to."""
+    if traced:
+        monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
+    memory, read, put = store_texels_memory()
+    backend = gpuvk.VulkanBackend(renderer, read=read, write=put)
+    run(backend, *inline_launch(STORE_TEXELS_QMD))
+    assert backend.counts["dispatches carried out"] == 1, backend.counts
+    got, expected = stored_texels(memory)
+    assert got == expected
+    if traced:
+        backend.trace.close()
+        assert (tmp_path / "trace.log").read_text(encoding="utf-8").splitlines() == [
+            f"000001 f1 dispatch: dispatches carried out, QMD at {PARAMS:#x} inline, program {COMPUTE_PROGRAM:#x} "
+            f"grid (2, 1, 1) block (2, 4, 4) constant buffers {{0: '256 bytes at {PARAMS:#x}', "
+            f"3: '16 bytes at {CONSTANTS:#x}'}}",
+            "       12 instructions, 0 not decoded; memory instructions {'SUST': 1}",
+            f"       image c[0][0x20] 3D channels 4: tic 2 {LUT:#x} R16_G16_B16_A16_FLOAT 4x4 depth 4 layers 1 "
+            "levels 1 type 2, 208/2048 bytes not zero",
+        ]
+
+
+@pytest.mark.parametrize("traced", [False, True])
+def test_the_trace_of_a_qmd_in_memory_leaves_later_launches_alone(renderer, traced, tmp_path, monkeypatch):
+    """The trace of a launch whose QMD is in memory, which siicl doesn't carry out, reads the program
+    the QMD names, a short one. The program at that address then grows and is launched inline: it
+    runs whole, as it does without the trace."""
+    if traced:
+        monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
+    memory, read, put = store_texels_memory((exit_(), bra_self(1)))
+    qmd_at = MEMORY + 0x1800
+    put(qmd_at, struct.pack(f"<{len(STORE_TEXELS_QMD)}I", *STORE_TEXELS_QMD))
+    backend = gpuvk.VulkanBackend(renderer, read=read, write=put)
+    backend.dispatch(gpu.Dispatch(qmd_at, ()))
+    assert backend.counts["dispatches not carried out: QMD in memory"] == 1, backend.counts
+    put(COMPUTE_PROGRAM, program(*STORE_TEXELS))
+    run(backend, *inline_launch(STORE_TEXELS_QMD))
+    assert backend.counts["dispatches carried out"] == 1, backend.counts
+    got, expected = stored_texels(memory)
+    assert got == expected
 
 
 TENSOR = struct.pack("<QQ", *word(0x83B, {}))  # an instruction siicl does not decode
@@ -846,9 +1211,12 @@ def _half_header(address, width, height):
 
 
 @pytest.mark.parametrize("srgb", [False, True])
-def test_a_program_taken_for_an_upscale_is_carried_out_as_a_filtered_scaled_copy(renderer, srgb):
+def test_a_program_taken_for_an_upscale_is_carried_out_as_a_filtered_scaled_copy(renderer, srgb, tmp_path, monkeypatch):
     """A 4x2 RGBA16F texture (TIC entry 1) is copied into an 8x4 A8B8G8R8 image (TIC entry 2) with
-    bilinear filtering at each texel centre, and an sRGB image gets the values without encoding."""
+    bilinear filtering at each texel centre, and an sRGB image gets the values without encoding. With
+    the sRGB image the trace is on, and writes the copy's two images."""
+    if srgb:
+        monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
     memory, read = guest(0x4000)
     source_at, target_at = LUT, LUT + 0x1000
 
@@ -872,13 +1240,7 @@ def test_a_program_taken_for_an_upscale_is_carried_out_as_a_filtered_scaled_copy
     words = qmd_words(COMPUTE_PROGRAM, (1, 1, 1), (8, 4, 1), 0, 16, {0: (PARAMS, 0x100), 2: (CONSTANTS, 0x100)})
     backend = gpuvk.VulkanBackend(renderer, read=read, write=lambda address, data: put(address, data))
     for _ in range(2):
-        run(
-            backend,
-            write(COMPUTE, gpuvk.TIC_POOL, LUT_TIC >> 32, LUT_TIC & 0xFFFF_FFFF, 7),
-            write(COMPUTE, gpu.SET_INLINE_QMD_ADDRESS_A, PARAMS >> 40),
-            write(COMPUTE, gpu.SET_INLINE_QMD_ADDRESS_B, PARAMS >> 8 & 0xFFFF_FFFF),
-            write(COMPUTE, gpu.LOAD_INLINE_QMD_DATA, *words),
-        )
+        run(backend, *inline_launch(words))
     assert backend.counts["dispatches substituted: scaled copy"] == 2, backend.counts
     assert backend.shader_counts["compute programs substituted by a scaled copy"] == 1
     assert sum("substituted: scaled copy" in text for text in backend.notes) == 1
@@ -901,3 +1263,25 @@ def test_a_program_taken_for_an_upscale_is_carried_out_as_a_filtered_scaled_copy
 
     expected = [bilinear(x, y, c) for y in range(4) for x in range(8) for c in range(4)]
     assert max(abs(a - b) for a, b in zip(got, expected, strict=True)) <= 1, (list(got), expected)
+    if srgb:
+        # A trace that can't read an image back changes nothing the dispatch did.
+        def fail(desc, what):
+            raise vk.VulkanError("read back failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(backend.trace, "dump", fail)
+            backend.cache = gpuvk.SurfaceCache()
+            run(backend, *inline_launch(words))
+        assert backend.counts["dispatches substituted: scaled copy"] == 3, backend.counts
+        assert backend.cache.find(target_at)[1] == target
+        assert backend.notes.get("the trace of a dispatch failed: read back failed") == 1, backend.notes
+        backend.trace.close()
+        log = (tmp_path / "trace.log").read_text(encoding="utf-8")
+        assert f"\n       texture c[2][0x20] 2D: tic 1 {source_at:#x} R16_G16_B16_A16_FLOAT 4x2 depth 1 " in log
+        assert log.count(f"\n       scaled copy {source_at:#x} R16_G16_B16_A16_FLOAT 4x2 -> {target_at:#x} ") == 3
+        # The images of each copy are numbered as the line of its dispatch, which they follow.
+        names = sorted(path.name for path in tmp_path.glob("*-copy-*.png"))
+        assert [name.split("-f1-")[0] + " " + name.split("-")[3] for name in names] == [
+            "000001 source", "000001 target", "000002 source", "000002 target"
+        ]  # fmt: skip
+        assert log.index("000001 f1 dispatch") < log.index("000001-f1-copy-source") < log.index("000002 f1 dispatch")

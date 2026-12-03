@@ -320,6 +320,7 @@ def translate_graphics(
     step_limit: int = DEFAULT_STEP_LIMIT,
     clip_enable: int = 0xFF,
     constants: bytes = b"",
+    unsigned_textures: frozenset[int] = frozenset(),
 ) -> Translation:
     """Translate a vertex or pixel program to a SPIR-V module of its stage.
 
@@ -347,6 +348,10 @@ def translate_graphics(
 
     `constants` is the program's constant buffer 1, the constant data that ships with the program. A
     BRX's possible targets are the words of its jump tables there (see `_Translator.brx_targets`).
+
+    The texture bindings numbered in `unsigned_textures` are images of unsigned integers, whose texels
+    the program's registers receive as they are, not as floats: the runner binds such a view when the
+    texture is an integer one, such as the stencil of a depth-stencil surface.
     """
     if stage not in ("vertex", "fragment"):
         raise Unsupported(f"{stage} programs are not translated")
@@ -354,7 +359,16 @@ def translate_graphics(
         raise Unsupported(f"the header is of a {header.stage} program, not a {stage} program")
     if stage == "fragment" and header.sample_mask:
         raise Unsupported("a pixel program that writes the sample mask")
-    tr = _Translator(instructions, None, step_limit, False, header=header, stage=stage, constants=constants)
+    tr = _Translator(
+        instructions,
+        None,
+        step_limit,
+        False,
+        header=header,
+        stage=stage,
+        constants=constants,
+        unsigned_textures=unsigned_textures,
+    )
     tr.clips = header.clip_distances & clip_enable
     return tr.run()
 
@@ -370,8 +384,11 @@ class _Translator:
         header: GraphicsHeader | None = None,
         stage: str = "compute",
         constants: bytes = b"",
+        unsigned_textures: frozenset[int] = frozenset(),
     ) -> None:
         self.ins = instructions
+        self.unsigned_textures = unsigned_textures  # texture binding numbers sampled as unsigned integers
+        self.unsigned_images: set[int] = set()  # their image types
         self.info = info
         self.constants = info.constants if info is not None else constants  # constant buffer 1
         self.header = header
@@ -437,14 +454,17 @@ class _Translator:
             image_dim, arrayed = TEX_IMAGE[dim]
             if image_dim == "1D":
                 m.capability("Sampled1D")
+            unsigned = not shadow and len(self.bindings) in self.unsigned_textures
             image = m.image(
-                self.f32,
+                self.u32 if unsigned else self.f32,
                 image_dim,
                 arrayed=arrayed,
                 fmt="Unknown",
                 depth=shadow,
                 with_sampler=True,
             )
+            if unsigned:
+                self.unsigned_images.add(image)
             ty = m.sampled_image(image)
             var = m.variable(m.pointer("UniformConstant", ty), "UniformConstant")
             b = Binding(
@@ -2116,6 +2136,16 @@ def _tex_offset(t: _Translator, ins: sass.Instruction, n: int) -> int:
     return parts[0] if n == 1 else t.m.composite(t.m.vector(t.i32, n), *parts)
 
 
+def _texel(t: _Translator, image_ty: int, op: str, *args: int) -> list[int]:
+    """The four components of a texel that `op` reads, as register values: the bits of the floats, or
+    the integers of an image of unsigned integers."""
+    if image_ty in t.unsigned_images:
+        texel = t.v(op, t.uvec4, *args)
+        return [t.v("OpCompositeExtract", t.u32, texel, k) for k in range(4)]
+    texel = t.v(op, t.vec4f, *args)
+    return [t.as_u(t.v("OpCompositeExtract", t.f32, texel, k)) for k in range(4)]
+
+
 def _f32s(t: _Translator, values: list[int]) -> list[int]:
     return [t.as_f(x) for x in values]
 
@@ -2130,7 +2160,7 @@ def _tex_layer(t: _Translator, value: int, *, fp: bool) -> int:
 @_rule("TEX")
 def _tex(t: _Translator, ins: sass.Instruction) -> None:
     mods = _mods(ins, {"SCR", "LZ", "LB", "LL", "DC", "NODEP", "AOFFI", "B"})
-    dim, _, sampled, _ = _tex_lookup(t, ins)
+    dim, _, sampled, image_ty = _tex_lookup(t, ins)
     lod = next((x for x in ("LZ", "LB", "LL") if x in mods), "")
     shadow = "DC" in mods
     if lod in ("", "LB") and t.stage != "fragment":
@@ -2158,8 +2188,7 @@ def _tex(t: _Translator, ins: sass.Instruction) -> None:
         components = [result] * 3 + [t.u(0x3F800000)]
     else:
         op = "OpImageSampleImplicitLod" if lod in ("", "LB") else "OpImageSampleExplicitLod"
-        texel = t.v(op, t.vec4f, sampled, coords, *operands)
-        components = [t.as_u(t.v("OpCompositeExtract", t.f32, texel, k)) for k in range(4)]
+        components = _texel(t, image_ty, op, sampled, coords, *operands)
     _tex_write(t, ins, components)
 
 
@@ -2178,14 +2207,14 @@ def _tld(t: _Translator, ins: sass.Instruction) -> None:
     values = [t.v("OpBitcast", t.i32, x) for x in sources]
     lod = values[n] if "LL" in mods else t.m.const(t.i32, 0)
     image = t.v("OpImage", image_ty, sampled)
-    texel = t.v("OpImageFetch", t.vec4f, image, _tex_vector(t, t.i32, values[:n] + layer), 0x2, lod)
-    _tex_write(t, ins, [t.as_u(t.v("OpCompositeExtract", t.f32, texel, k)) for k in range(4)])
+    coords = _tex_vector(t, t.i32, values[:n] + layer)
+    _tex_write(t, ins, _texel(t, image_ty, "OpImageFetch", image, coords, 0x2, lod))
 
 
 @_rule("TXD")
 def _txd(t: _Translator, ins: sass.Instruction) -> None:
     _mods(ins, {"NODEP"})
-    dim, _, sampled, _ = _tex_lookup(t, ins)
+    dim, _, sampled, image_ty = _tex_lookup(t, ins)
     if dim not in ("1D", "2D", "ARRAY_1D", "ARRAY_2D"):
         raise Unsupported(f"TXD of a {dim} texture")
     n = TEX_COORDS[dim]
@@ -2197,8 +2226,8 @@ def _txd(t: _Translator, ins: sass.Instruction) -> None:
     derivs = _f32s(t, [_tex_reg(t, b + k if b < 255 else b) for k in range(2 * n)])
     dx = _tex_vector(t, t.f32, derivs[0::2])
     dy = _tex_vector(t, t.f32, derivs[1::2])
-    texel = t.v("OpImageSampleExplicitLod", t.vec4f, sampled, _tex_vector(t, t.f32, coords), 0x4, dx, dy)
-    _tex_write(t, ins, [t.as_u(t.v("OpCompositeExtract", t.f32, texel, k)) for k in range(4)])
+    op, coords = "OpImageSampleExplicitLod", _tex_vector(t, t.f32, coords)
+    _tex_write(t, ins, _texel(t, image_ty, op, sampled, coords, 0x4, dx, dy))
 
 
 @_rule("TXQ")

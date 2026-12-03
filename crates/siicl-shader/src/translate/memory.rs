@@ -574,12 +574,19 @@ impl Translator<'_> {
         }
     }
 
-    /// The four components of a float texel, as words.
-    fn texel_words(&mut self, texel: u32) -> [u32; 4] {
+    /// The four components of a texel that `op` reads, as register values: the bits of the
+    /// floats, or the integers of an image of unsigned integers (`_texel`).
+    fn texel(&mut self, image_ty: u32, op: Op, args: &[u32]) -> [u32; 4] {
+        let unsigned = self.unsigned_images.contains(&image_ty);
+        let texel = self.v(op, if unsigned { self.uvec4 } else { self.vec4f }, args);
         let mut out = [0; 4];
         for (k, slot) in (0..).zip(out.iter_mut()) {
-            let x = self.v(Op::CompositeExtract, self.f32, &[texel, k]);
-            *slot = self.as_u(x);
+            *slot = if unsigned {
+                self.v(Op::CompositeExtract, self.u32, &[texel, k])
+            } else {
+                let x = self.v(Op::CompositeExtract, self.f32, &[texel, k]);
+                self.as_u(x)
+            };
         }
         out
     }
@@ -602,7 +609,7 @@ fn tex_coords(dim: &str) -> Result<u32> {
 /// explicit one (LL) or a bias (LB), a compare (DC) and a constant offset (AOFFI).
 pub(super) fn tex(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     let mods = mods(ins, &["SCR", "LZ", "LB", "LL", "DC", "NODEP", "AOFFI", "B"])?;
-    let (dim, sampled, _) = t.tex_lookup(ins)?;
+    let (dim, sampled, image_ty) = t.tex_lookup(ins)?;
     let lod = ["LZ", "LB", "LL"]
         .into_iter()
         .find(|x| mods.has(x))
@@ -687,8 +694,7 @@ pub(super) fn tex(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
         };
         let mut args = vec![sampled, coords];
         args.extend(&operands);
-        let texel = t.v(op, t.vec4f, &args);
-        t.texel_words(texel)
+        t.texel(image_ty, op, &args)
     };
     t.tex_write(ins, &components)
 }
@@ -727,19 +733,18 @@ pub(super) fn tld(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     let mut parts: Vec<u32> = values.iter().take(n as usize).copied().collect();
     parts.extend(layer);
     let coords = t.tex_vector(t.i32, &parts);
-    let texel = t.v(
+    let components = t.texel(
+        image_ty,
         Op::ImageFetch,
-        t.vec4f,
         &[image, coords, image_operands::Lod, lod],
     );
-    let components = t.texel_words(texel);
     t.tex_write(ins, &components)
 }
 
 /// TXD: a sample of a 1D or 2D texture, or an array of them, with explicit derivatives.
 pub(super) fn txd(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     mods(ins, &["NODEP"])?;
-    let (dim, sampled, _) = t.tex_lookup(ins)?;
+    let (dim, sampled, image_ty) = t.tex_lookup(ins)?;
     if !matches!(dim, "1D" | "2D" | "ARRAY_1D" | "ARRAY_2D") {
         return Err(Error::unsupported(format!("TXD of a {dim} texture")));
     }
@@ -766,12 +771,11 @@ pub(super) fn txd(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
     let dx = t.tex_vector(t.f32, &by_x);
     let dy = t.tex_vector(t.f32, &by_y);
     let coords = t.tex_vector(t.f32, &coords);
-    let texel = t.v(
+    let components = t.texel(
+        image_ty,
         Op::ImageSampleExplicitLod,
-        t.vec4f,
         &[sampled, coords, image_operands::Grad, dx, dy],
     );
-    let components = t.texel_words(texel);
     t.tex_write(ins, &components)
 }
 

@@ -151,6 +151,7 @@ fn translate_graphics_program(
     stage: &str,
     clip_enable: u32,
     constants: &[u8],
+    unsigned: &[u32],
 ) -> Result<(GraphicsHeader, Translation)> {
     let header = GraphicsHeader::parse(&data[..data.len().min(SPH_SIZE)])?;
     let instructions = decode_all(data.get(SPH_SIZE..).unwrap_or_default())?;
@@ -161,6 +162,7 @@ fn translate_graphics_program(
         DEFAULT_STEP_LIMIT,
         clip_enable,
         constants,
+        unsigned,
     )?;
     Ok((header, tr))
 }
@@ -169,8 +171,9 @@ fn translate_graphics_program(
 /// clip distances `clip_enable` enables.
 ///
 /// `kind` is "vertex" or "pixel". `constants` is its constant buffer 1, where the compiler puts
-/// the program's own constant data, such as BRX's jump tables. Python's defaults are a clip_enable
-/// of 0xFF and no constants.
+/// the program's own constant data, such as BRX's jump tables. The texture bindings numbered in
+/// `unsigned` sample views of unsigned integers, such as the stencil of a depth-stencil surface.
+/// Python's defaults are a clip_enable of 0xFF, no constants and no unsigned textures.
 ///
 /// A program the translator fails on is a [`Shader`] with an error, not an [`Err`]. As in Python,
 /// an [`Err`] is a `KeyError` for a kind not in [`STAGES`], or an error of
@@ -180,19 +183,21 @@ pub fn translate_program(
     kind: &str,
     clip_enable: u32,
     constants: &[u8],
+    unsigned: &[u32],
 ) -> Result<Shader> {
     let Some(&(kind, stage, number)) = STAGES.iter().find(|stage| stage.0 == kind) else {
         return Err(Error::new("KeyError", py_repr(kind)));
     };
-    let (header, mut tr) = match translate_graphics_program(data, stage, clip_enable, constants) {
-        Ok(translated) => translated,
-        Err(err) => {
-            return Ok(Shader {
-                error: err.described(),
-                ..Shader::new(kind)
-            });
-        }
-    };
+    let (header, mut tr) =
+        match translate_graphics_program(data, stage, clip_enable, constants, unsigned) {
+            Ok(translated) => translated,
+            Err(err) => {
+                return Ok(Shader {
+                    error: err.described(),
+                    ..Shader::new(kind)
+                });
+            }
+        };
     // Python reads the capabilities of the unchanged module. The change can't reach them: it only
     // rewrites operands of OpDecorate instructions, which come after the OpCapability ones.
     with_descriptor_set(&mut tr.spirv, number)?;

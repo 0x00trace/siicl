@@ -243,7 +243,7 @@ fn not_ported(shader: &Shader) -> bool {
 #[test]
 fn descriptor_sets_are_moved_to_the_stage_set() {
     let data = [pixel_header(&[(0, 0xAA)], 0xF, 0), code(&varying())].concat();
-    let shader = program::translate_program(&data, "pixel", 0xFF, &[]).unwrap();
+    let shader = program::translate_program(&data, "pixel", 0xFF, &[], &[]).unwrap();
     if not_ported(&shader) {
         return;
     }
@@ -276,8 +276,8 @@ fn a_program_that_writes_clip_distances_needs_shader_clip_distance() {
         bra_self(7),
     ]);
     let data = [header, code(&lines)].concat();
-    let enabled = program::translate_program(&data, "vertex", 1, &[]).unwrap();
-    let disabled = program::translate_program(&data, "vertex", 0, &[]).unwrap();
+    let enabled = program::translate_program(&data, "vertex", 1, &[], &[]).unwrap();
+    let disabled = program::translate_program(&data, "vertex", 0, &[], &[]).unwrap();
     if not_ported(&enabled) {
         return;
     }
@@ -375,7 +375,7 @@ fn a_program_that_cannot_be_translated_has_the_error_python_gives() {
         ),
     ];
     for (data, kind, error) in cases {
-        let shader = program::translate_program(&data, kind, 0xFF, &[]).unwrap();
+        let shader = program::translate_program(&data, kind, 0xFF, &[], &[]).unwrap();
         assert_eq!(shader.error, error);
         assert_eq!(shader.kind, kind);
         assert!(shader.spirv.is_empty() && shader.bindings.is_empty() && !shader.clips);
@@ -390,7 +390,7 @@ fn an_unknown_kind_is_a_key_error_with_the_repr_of_the_kind() {
         ("a'b\"c", r#"'a\'b"c'"#),
         ("a\tb\x01\x7f\\", r"'a\tb\x01\x7f\\'"),
     ] {
-        let err = program::translate_program(&[], kind, 0xFF, &[]).unwrap_err();
+        let err = program::translate_program(&[], kind, 0xFF, &[], &[]).unwrap_err();
         assert_eq!((err.type_name, err.message.as_str()), ("KeyError", message));
     }
 }

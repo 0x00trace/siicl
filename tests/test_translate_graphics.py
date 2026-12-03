@@ -360,6 +360,21 @@ def test_array_texture_is_an_arrayed_image(form, dim):
     assert [b.arrayed for b in tr.bindings if b.kind == "texture"] == [True]
 
 
+@pytest.mark.parametrize("form", ["implicit-2d", "explicit-lod", "fetch", "gradient", "array-fetch", "query"])
+def test_unsigned_texture_is_an_image_of_unsigned_integers(form, tmp_path):
+    # A binding named unsigned is an image of u32, whose texels the registers take as they are.
+    header = GraphicsHeader.parse(pixel_header({}, 0xF, 0))
+    program = texture_program(*PIXEL_TEXTURE_FORMS[form])
+    plain = translate.translate_graphics(program, header, "fragment")
+    numbers = frozenset(b.binding for b in plain.bindings if b.kind == "texture")
+    tr = translate.translate_graphics(program, header, "fragment", unsigned_textures=numbers)
+    validate(tr, tmp_path)
+    ops = spirv_ops(tr.spirv)
+    u32 = next(w[0] for opcode, w in ops if opcode == 21 and w[1:] == (32, 0))  # OpTypeInt 32, unsigned
+    assert [w[1] == u32 for opcode, w in ops if opcode == 25] == [True]  # OpTypeImage's sampled type
+    assert texture_bindings(tr) == PIXEL_TEXTURE_BINDINGS[form]
+
+
 def test_texture_binding_numbers():
     # The handle at 0x20 is sampled as 2D and 3D, and the one at 0x24 is queried, so TXQ takes its 3D.
     lines = [

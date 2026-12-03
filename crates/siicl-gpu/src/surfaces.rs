@@ -348,6 +348,19 @@ pub const TEXTURE_FORMATS: &[(u32, TextureFormat)] = &[
         },
     ),
     (
+        0x05,
+        TextureFormat {
+            name: "R32_B24G8",
+            bytes: 8,
+            types: &[(FLOAT, VK_D32_SFLOAT_S8_UINT, "R32_B24G8_FLOAT")],
+            srgb: 0,
+            srgb_name: "R32_B24G8_SRGB",
+            block_w: 1,
+            block_h: 1,
+            depth: true,
+        },
+    ),
+    (
         0x08,
         TextureFormat {
             name: "A8B8G8R8",
@@ -2198,6 +2211,9 @@ mod tests {
         assert_eq!(vk(0x46, UNORM, false), 183);
         let depth = texture_format(0x2F, UNORM, false).unwrap();
         assert!(depth.vk == VK_D32_SFLOAT && depth.depth);
+        // The other D32 + S8 layout: the depth is FLOAT and the stencil UINT, the same Vulkan format.
+        let stencil = texture_format(0x05, FLOAT, false).unwrap();
+        assert!(stencil.vk == VK_D32_SFLOAT_S8_UINT && stencil.depth && stencil.bytes == 8);
         assert_eq!(texture_format(0x7F, UNORM, false), None);
         assert_eq!(texture_format(0x09, FLOAT, false), None);
     }

@@ -17,7 +17,8 @@
 //! `-` for none, and the five fields become its `ComputeInfo`. A compute case without such options
 //! stops the check: the manifest is from an older script. The options of a `graphics` case are the
 //! program's constant data in hex, the jump tables the runtime passes to a program with `BRX`, or `-`
-//! for none.
+//! for none. A `graphics` call that ends in `unsigned=N,...` samples the texture bindings N, ... as
+//! unsigned integers.
 //!
 //! ```text
 //! cargo run --release --example shader_check -- [DIR] [--call NAME] [--only N] [--validate] [--write]
@@ -367,7 +368,20 @@ fn run(case: &Case, code: &[u8]) -> Result<Outcome, String> {
                 .unwrap_or(0xFF);
             let constants = hex_bytes(case.options)
                 .ok_or_else(|| bad_options(case, "the program's constant data in hex, or `-`"))?;
-            match program::translate_program(code, kind, clip, &constants) {
+            let unsigned = match args.next() {
+                None => Vec::new(),
+                Some(arg) => arg
+                    .strip_prefix("unsigned=")
+                    .and_then(|list| list.split(',').map(|n| n.parse().ok()).collect())
+                    .ok_or_else(|| {
+                        format!(
+                            "case {}: {arg:?} is not `unsigned=N,...`; write the cases again with \
+                             scripts/shader_check.py",
+                            case.n
+                        )
+                    })?,
+            };
+            match program::translate_program(code, kind, clip, &constants, &unsigned) {
                 Ok(result) => shader(result),
                 // Python raises here, and the script would stop: no manifest has such a line.
                 Err(err) => Outcome {
