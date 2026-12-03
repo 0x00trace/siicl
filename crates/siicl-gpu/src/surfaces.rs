@@ -1496,16 +1496,27 @@ fn bytes_text(n: Option<usize>) -> String {
 /// Makes room in `buffer` for `len` bytes in all, or Err where Python raises MemoryError.
 fn reserve(buffer: &mut Vec<u8>, len: usize) -> Result<(), String> {
     buffer
-        .try_reserve_exact(len.saturating_sub(buffer.len()))
+        .try_reserve(len.saturating_sub(buffer.len()))
         .map_err(|_| format!("cannot allocate {len} bytes"))
 }
 
-/// A buffer of `n` zero bytes, or Err where Python raises MemoryError.
+/// A buffer of `n` zero bytes, or Err where Python raises MemoryError. The allocator hands the
+/// memory over zeroed, so pages nothing writes are never touched.
 fn zeroed(n: usize) -> Result<Vec<u8>, String> {
-    let mut buffer = Vec::new();
-    reserve(&mut buffer, n)?;
-    buffer.resize(n, 0);
-    Ok(buffer)
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let failed = || format!("cannot allocate {n} bytes");
+    let layout = std::alloc::Layout::array::<u8>(n).map_err(|_| failed())?;
+    // SAFETY: the layout is not empty. A pointer alloc_zeroed returns holds n zero bytes, allocated
+    // by the global allocator with the layout a Vec<u8> of capacity n has.
+    unsafe {
+        let ptr = std::alloc::alloc_zeroed(layout);
+        if ptr.is_null() {
+            return Err(failed());
+        }
+        Ok(Vec::from_raw_parts(ptr, n, n))
+    }
 }
 
 /// Mip level `level` of one layer, and the bytes of its packed linear rows for one layer and for
