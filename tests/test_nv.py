@@ -327,7 +327,7 @@ def test_a_submit_advances_the_channel_syncpoint_and_logs_the_methods_it_writes(
 
     text, error, fence = submit(0x104, (0, 3))  # the work increments the syncpoint 3 times
     assert error == 0 and fence == (channel.syncpoint, 3) and nv.state(p)["syncpoints"][channel.syncpoint] == 3
-    assert "2 entries, 5 words; methods host: 0x0 x1; 3D 0xc797: 0x200 x1, 0x204 x1" in text
+    assert "2 entries, 5 words; gpu: 0 clears, 0 draws, 0 dispatches; methods host: 0x0 x1; 3D 0xc797: 0x200 x1" in text
     _, error, fence = submit(0x6, (0, 0))  # the driver adds an increment of 2
     assert error == 0 and fence == (channel.syncpoint, 5)
     _, error, _ = submit(0x101, (1, 1))  # waiting and incrementing by the fence's value can't be combined

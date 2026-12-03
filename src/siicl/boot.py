@@ -38,6 +38,7 @@ def write_setup(process: Process, log: TextIO) -> None:
         file=log,
     )
     print(f"CPU backend: {process.cpu.name}", file=log)
+    print(f"GPU backend: {getattr(process, 'gpu', 'null')}", file=log)
     if process.cpu.native_counter:
         print("system counter reads: answered by the CPU backend", file=log)
     else:

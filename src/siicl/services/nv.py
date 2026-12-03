@@ -15,7 +15,7 @@ import struct
 from collections.abc import Callable
 from typing import ClassVar
 
-from siicl import gpfifo
+from siicl import gpfifo, gpu
 from siicl.kernel import Event, Unimplemented
 from siicl.services.base import Call, Service, command, stub
 
@@ -511,6 +511,7 @@ class NvHostGpu(Device):
         self.decoder = gpfifo.Decoder()  # the channel's pushbuffer state: subchannel bindings
         # The releases the work makes, at the guest's time (its counter runs at 19.2 MHz).
         self.semaphores = gpfifo.Semaphores(self.decoder, lambda: self.process.ticks * 625 // 12)
+        self.executor: gpu.Executor | None = None  # the engines, made at the first submit unless --gpu off
         self.submits = 0
 
     # The runlist the channel runs on, a runlist ID of GetEngineInfo's list. NVN sends it only when the
@@ -650,12 +651,21 @@ class NvHostGpu(Device):
         memory = gpu_memory(self.process)
         self.decoder.counts.clear()
         words, unmapped, releases = 0, [], []
-        for entry, segment in gpfifo.read_segments(entries, lambda a, n: memory.read(self.process.cpu, a, n)):
+
+        def read(address: int, size: int) -> bytes | None:
+            return memory.read(self.process.cpu, address, size)
+
+        if self.executor is None and getattr(self.process, "gpu", "null") != "off":
+            self.executor = gpu.Executor(self.decoder, self.semaphores, read=read)
+        if self.executor is not None:
+            self.executor.read = read
+        for entry, segment in gpfifo.read_segments(entries, read):
             if segment is None:
                 unmapped.append(f"{entry.address:#x}")
                 continue
             words += len(segment)
-            for release in self.semaphores.run(segment):
+            run = self.executor.run if self.executor is not None else self.semaphores.run
+            for release in run(segment):
                 if not memory.write(self.process.cpu, release.address, release.data):
                     release = f"{release} (not mapped)"
                 releases.append(str(release))
@@ -670,4 +680,6 @@ class NvHostGpu(Device):
         if self.decoder.errors:
             text += ", " + "; ".join(self.decoder.errors)
             self.decoder.errors.clear()
+        if self.executor is not None:
+            text += "; " + self.executor.stats()
         return f"{text}; methods {self.decoder.summary() or 'none'}"

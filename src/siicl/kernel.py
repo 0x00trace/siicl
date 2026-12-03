@@ -256,6 +256,7 @@ class Process:
         self.romfs = None  # the game's romfs image (siicl.romfs.RomFsImage), if it has one
         self.save_root = None  # the host folder that holds the game's save data (a pathlib.Path), if any
         self.stub_unknown = False  # answer unknown service commands with success instead of ending the run
+        self.gpu = "null"  # the GPU backend the channels run their work on: "null" records it, "off" skips it
         self.stubbed: list[str] = []
         self.condvar_waiters: list[Thread] = []
         self.arbiter_waiters: list[Thread] = []

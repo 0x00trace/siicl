@@ -207,11 +207,14 @@ class Semaphores:
 
     def run(self, words: list[int] | tuple[int, ...]) -> Iterator[Release]:
         for write in self.decoder.decode(words):
-            klass = self.decoder.target(write.subchannel, write.method)
-            self.registers[(klass, write.method)] = write.value
-            release = self._execute(klass, write.method, write.value)
+            release = self.write(self.decoder.target(write.subchannel, write.method), write.method, write.value)
             if release is not None:
                 yield release
+
+    def write(self, klass: int | None, method: int, value: int) -> Release | None:
+        """One method write that reached its engine (from the pushbuffer or from a macro)."""
+        self.registers[(klass, method)] = value
+        return self._execute(klass, method, value)
 
     def _get(self, klass: int | None, method: int) -> int:
         return self.registers.get((klass, method), 0)

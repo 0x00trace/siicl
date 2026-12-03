@@ -177,6 +177,7 @@ def cmd_boot(args: argparse.Namespace) -> int:
         return 2
     process = kernel.Process(mods, npdm.parse(npdm_raw) if npdm_raw else None, cpu=backend)
     process.stub_unknown = args.stub_unknown
+    process.gpu = args.gpu
     log_path = out_dir / "boot.log"
     reader = nup.NupReader(source) if not source.is_dir() else None
     if reader is not None:
@@ -678,6 +679,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--stub-unknown",
         action="store_true",
         help="answer service commands siicl does not implement with success, and list them, instead of stopping",
+    )
+    bt.add_argument(
+        "--gpu",
+        choices=("null", "off"),
+        default="null",
+        help="run each submit's work through the GPU engines and log its clears, draws and dispatches (null), "
+        "or only write its semaphore releases (off)",
     )
     bt.set_defaults(func=cmd_boot)
 
