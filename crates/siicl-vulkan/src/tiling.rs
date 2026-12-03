@@ -6,11 +6,16 @@
 //! to image copy then reads it with a row length of that pitch, so no step on the CPU touches the
 //! texels.
 
+use std::sync::Arc;
+
 use ash::vk;
 
 use crate::device::{Gpu, Result, VulkanError};
 
 const SPIRV: &[u8] = include_bytes!("../shaders/tiling.spv");
+/// What `glslc --version` said when it built tiling.spv.
+#[cfg(test)]
+const GLSLC_VERSION: &str = include_str!("../shaders/tiling.glslc-version");
 const LOCAL_SIZE: u32 = 64;
 const MAX_GROUPS_X: u32 = 65535;
 pub const GOB_WIDTH: u32 = 64;
@@ -42,7 +47,7 @@ impl Span {
 
     /// Rows of the padded linear image in one depth slice.
     pub fn rows_per_slice(&self) -> u64 {
-        u64::from(self.blocks_y * GOB_HEIGHT) << self.block_height_log2
+        (u64::from(self.blocks_y) * u64::from(GOB_HEIGHT)) << self.block_height_log2
     }
 
     /// Bytes of the padded linear image.
@@ -60,6 +65,41 @@ impl Span {
     }
 }
 
+/// The largest block height and depth, in log2 of GOBs, as `siicl.surfaces` allows.
+const MAX_BLOCK_LOG2: u32 = 5;
+
+/// The 16-byte pieces of the span's linear image, and the workgroups across and down that move
+/// them; None when there is nothing to move. The shader works in 32-bit integers, and counts the
+/// tiled bytes in 16-byte pieces too, so a span whose pieces or invocations don't fit in them is
+/// refused.
+fn dispatch_size(span: &Span) -> Result<Option<(u32, u32, u32)>> {
+    let too_large = || VulkanError(format!("the GPU can't tile a span this large: {span:?}"));
+    if span.block_height_log2 > MAX_BLOCK_LOG2 || span.block_depth_log2 > MAX_BLOCK_LOG2 {
+        return Err(VulkanError(format!(
+            "blocks of a span too high or deep: {span:?}"
+        )));
+    }
+    let fits = |n: u64| u32::try_from(n).is_ok();
+    let per_row = u64::from(span.gobs_x) * 4;
+    let per_slice = per_row * span.rows_per_slice();
+    let pieces = span.linear_size() / 16;
+    if !fits(per_slice) || !fits(span.tiled_size() / 16) || !fits(pieces) {
+        return Err(too_large());
+    }
+    let total = pieces as u32;
+    if total == 0 {
+        return Ok(None);
+    }
+    let groups = total.div_ceil(LOCAL_SIZE);
+    let x = groups.min(MAX_GROUPS_X);
+    let y = groups.div_ceil(x);
+    // The shader's invocation index must not wrap.
+    if u64::from(x) * u64::from(y) * u64::from(LOCAL_SIZE) > 1 << 32 {
+        return Err(too_large());
+    }
+    Ok(Some((total, x, y)))
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Params {
@@ -75,14 +115,14 @@ struct Params {
 
 /// The tiling pipeline of one device.
 pub struct Tiler {
-    device: ash::Device,
+    gpu: Arc<Gpu>,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
 }
 
 impl Tiler {
-    pub fn new(gpu: &Gpu) -> Result<Tiler> {
-        let d = &gpu.device;
+    pub fn new(gpu: &Arc<Gpu>) -> Result<Tiler> {
+        let d = gpu.device();
         let words: Vec<u32> = SPIRV
             .as_chunks::<4>()
             .0
@@ -121,7 +161,7 @@ impl Tiler {
             d.destroy_shader_module(module, None);
             match made {
                 Ok(pipelines) => Ok(Tiler {
-                    device: d.clone(),
+                    gpu: gpu.clone(),
                     layout,
                     pipeline: pipelines[0],
                 }),
@@ -137,19 +177,28 @@ impl Tiler {
 
     /// Record the move of one level between the block-linear bytes at device address `tiled` and
     /// the padded linear image at `linear`: into the linear image when `to_linear`, else back.
-    /// Both addresses must be 16-byte aligned. The caller adds the barriers around it.
-    pub fn record(
+    /// Fails, recording nothing, for a span the shader can't address.
+    ///
+    /// # Safety
+    /// - `cb` is a command buffer of this tiler's device, recording, outside a render pass.
+    /// - `tiled` and `linear` are 16-byte aligned device addresses of this device, with
+    ///   `span.tiled_size()` and `span.linear_size()` bytes of live buffers there, which don't
+    ///   overlap.
+    /// - The tiler and those buffers stay alive, and the CPU neither borrows nor writes the bytes
+    ///   the move writes, nor writes the bytes it reads, until the GPU has run `cb`.
+    /// - The caller orders the move against other work on those bytes with barriers, and adds a
+    ///   barrier to the host before the CPU reads what it wrote.
+    pub unsafe fn record(
         &self,
         cb: vk::CommandBuffer,
         tiled: vk::DeviceAddress,
         linear: vk::DeviceAddress,
         span: &Span,
         to_linear: bool,
-    ) {
-        let total = (span.linear_size() / 16) as u32;
-        if total == 0 {
-            return;
-        }
+    ) -> Result<()> {
+        let Some((total, x, y)) = dispatch_size(span)? else {
+            return Ok(());
+        };
         let params = Params {
             tiled,
             linear,
@@ -160,32 +209,28 @@ impl Tiler {
             total,
             flags: u32::from(to_linear) | u32::from(span.legacy) << 1,
         };
-        let groups = total.div_ceil(LOCAL_SIZE);
-        let x = groups.min(MAX_GROUPS_X);
-        // SAFETY: Params is plain data of the push constant range's size, and cb is recording.
+        let d = self.gpu.device();
+        // SAFETY: Params is plain data of the push constant range's size; the caller promises the
+        // rest.
         unsafe {
             let bytes =
                 std::slice::from_raw_parts((&raw const params).cast::<u8>(), size_of::<Params>());
-            self.device
-                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline);
-            self.device.cmd_push_constants(
-                cb,
-                self.layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                bytes,
-            );
-            self.device.cmd_dispatch(cb, x, groups.div_ceil(x), 1);
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+            d.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
+            d.cmd_dispatch(cb, x, y, 1);
         }
+        Ok(())
     }
 }
 
 impl Drop for Tiler {
     fn drop(&mut self) {
-        // SAFETY: the owner keeps the tiler until the GPU is done with its pipeline.
+        // SAFETY: the Arc keeps the device alive, and whoever recorded a move promised to keep the
+        // tiler until the GPU had run it.
         unsafe {
-            self.device.destroy_pipeline(self.pipeline, None);
-            self.device.destroy_pipeline_layout(self.layout, None);
+            let d = self.gpu.device();
+            d.destroy_pipeline(self.pipeline, None);
+            d.destroy_pipeline_layout(self.layout, None);
         }
     }
 }
@@ -226,7 +271,7 @@ mod tests {
         out
     }
 
-    fn gpu() -> Option<Gpu> {
+    fn gpu() -> Option<Arc<Gpu>> {
         // SIICL_VALIDATION=1 turns the validation layer on, which then fails the test on any message.
         let validation = std::env::var_os("SIICL_VALIDATION").is_some();
         match Gpu::new(GpuOptions {
@@ -251,6 +296,16 @@ mod tests {
             return;
         };
         assert!(out.status.success());
+        // Other versions of glslc compile the same source to other bytes.
+        let version = String::from_utf8_lossy(&out.stdout);
+        if version.trim() != GLSLC_VERSION.trim() {
+            eprintln!(
+                "skipped: this glslc is {:?}, and {:?} built tiling.spv",
+                version.trim(),
+                GLSLC_VERSION.trim()
+            );
+            return;
+        }
         let dir = env!("CARGO_MANIFEST_DIR");
         let path = std::env::temp_dir().join(format!("siicl-tiling-{}.spv", std::process::id()));
         let status = std::process::Command::new("glslc")
@@ -270,6 +325,34 @@ mod tests {
             built == SPIRV,
             "shaders/tiling.spv is older than tiling.comp: rebuild it as the source says"
         );
+    }
+
+    #[test]
+    fn spans_the_shader_cannot_address_are_refused() {
+        let span = |gobs_x, blocks_y, depth| Span {
+            gobs_x,
+            blocks_y,
+            block_height_log2: 4,
+            block_depth_log2: 0,
+            depth,
+            legacy: false,
+        };
+        // 8 GiB tiled: past what a 32-bit byte offset reaches, but not 16-byte pieces
+        let big = span(256, 256, 16);
+        assert_eq!(big.tiled_size(), 8 << 30);
+        let (total, x, y) = dispatch_size(&big).unwrap().unwrap();
+        assert_eq!(u64::from(total), big.linear_size() / 16);
+        assert!(u64::from(x) * u64::from(y) * 64 >= u64::from(total));
+        assert!(dispatch_size(&span(256, 256, 128)).is_err(), "64 GiB");
+        assert!(dispatch_size(&span(1, u32::MAX, 1)).is_err());
+        assert!(
+            dispatch_size(&Span {
+                block_height_log2: 6,
+                ..span(1, 1, 1)
+            })
+            .is_err()
+        );
+        assert_eq!(dispatch_size(&span(0, 1, 1)).unwrap(), None);
     }
 
     #[test]
@@ -317,24 +400,38 @@ mod tests {
             }
             let linear = gpu.buffer(s.linear_size(), Memory::Readback).unwrap();
             let back = gpu.buffer(s.tiled_size(), Memory::Readback).unwrap();
-            gpu.submit(|cb| {
-                tiler.record(cb, tiled.address, linear.address, &s, true);
+            let barrier = |cb, dst_stage, dst_access| {
                 let barrier = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+                    .dst_access_mask(dst_access)];
                 // SAFETY: cb is recording.
                 unsafe {
-                    gpu.device.cmd_pipeline_barrier(
+                    gpu.device().cmd_pipeline_barrier(
                         cb,
                         vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        dst_stage,
                         vk::DependencyFlags::empty(),
                         &barrier,
                         &[],
                         &[],
                     );
                 }
-                tiler.record(cb, back.address, linear.address, &s, false);
+            };
+            gpu.submit(|cb| {
+                // SAFETY: cb is recording; the buffers are this device's, of the span's sizes, and
+                // outlive the submit, which waits for the GPU.
+                unsafe {
+                    let (t, l, b) = (tiled.address(), linear.address(), back.address());
+                    tiler.record(cb, t, l, &s, true).unwrap();
+                    barrier(
+                        cb,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::AccessFlags::SHADER_READ,
+                    );
+                    tiler.record(cb, b, l, &s, false).unwrap();
+                }
+                // the CPU reads both results
+                barrier(cb, vk::PipelineStageFlags::HOST, vk::AccessFlags::HOST_READ);
             })
             .unwrap();
             assert!(
@@ -342,9 +439,6 @@ mod tests {
                 "{s:?}"
             );
             assert!(back.bytes() == tiled.bytes(), "{s:?}");
-            for b in [tiled, linear, back] {
-                gpu.destroy_buffer(b);
-            }
         }
         assert_eq!(crate::validation_errors(), 0);
     }

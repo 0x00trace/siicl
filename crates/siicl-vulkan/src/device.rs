@@ -1,8 +1,12 @@
 //! The Vulkan device: one queue that does graphics and compute, buffers in the three kinds of
 //! memory siicl needs, and one-shot command buffers.
+//!
+//! `Gpu::new` hands the device out in an `Arc`, and each buffer, image, pipeline and presenter made
+//! from it holds one, so the device, its instance and the loader outlive what was made from them.
 
 use std::ffi::{CStr, c_char};
 use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ash::vk;
 
@@ -92,22 +96,40 @@ pub enum Memory {
 }
 
 /// A buffer with its own memory, mapped when the CPU can see it. Every buffer has a device
-/// address, so shaders reach it through push constants with no descriptor sets.
+/// address, so shaders reach it through push constants with no descriptor sets. It is freed when
+/// it is dropped: the GPU must be done with it by then, which the unsafe code that records its use
+/// promises.
 pub struct Buffer {
-    pub handle: vk::Buffer,
-    pub memory: vk::DeviceMemory,
-    pub size: u64,
-    pub address: vk::DeviceAddress,
+    gpu: Arc<Gpu>,
+    handle: vk::Buffer,
+    memory: vk::DeviceMemory,
+    size: u64,
+    address: vk::DeviceAddress,
     mapped: *mut u8,
 }
 
 impl Buffer {
+    pub fn handle(&self) -> vk::Buffer {
+        self.handle
+    }
+
+    /// The bytes asked for (the allocation may be larger).
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// The address shaders reach the buffer at.
+    pub fn address(&self) -> vk::DeviceAddress {
+        self.address
+    }
+
     /// The mapped bytes; empty for device memory.
     pub fn bytes(&self) -> &[u8] {
         if self.mapped.is_null() {
             return &[];
         }
-        // SAFETY: the mapping covers `size` bytes for as long as the buffer lives.
+        // SAFETY: the mapping covers `size` bytes for as long as the buffer lives, and the buffer's
+        // Arc keeps the device, and so the mapping, alive.
         unsafe { std::slice::from_raw_parts(self.mapped, self.size as usize) }
     }
 
@@ -121,23 +143,68 @@ impl Buffer {
     }
 }
 
-/// An image with its own device memory.
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        // SAFETY: the handles came from this device, which the Arc keeps alive; whoever recorded
+        // GPU work on the buffer promised to keep it until the GPU was done.
+        unsafe {
+            self.gpu.device.destroy_buffer(self.handle, None);
+            self.gpu.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// An image with its own device memory, freed when it is dropped (as a `Buffer` is).
 pub struct Image {
-    pub handle: vk::Image,
-    pub memory: vk::DeviceMemory,
-    pub format: vk::Format,
-    pub extent: vk::Extent3D,
-    pub layers: u32,
+    gpu: Arc<Gpu>,
+    handle: vk::Image,
+    memory: vk::DeviceMemory,
+    format: vk::Format,
+    extent: vk::Extent3D,
+    layers: u32,
+}
+
+impl Image {
+    pub fn handle(&self) -> vk::Image {
+        self.handle
+    }
+
+    pub fn format(&self) -> vk::Format {
+        self.format
+    }
+
+    pub fn extent(&self) -> vk::Extent3D {
+        self.extent
+    }
+
+    pub fn layers(&self) -> u32 {
+        self.layers
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        // SAFETY: as for a buffer.
+        unsafe {
+            self.gpu.device.destroy_image(self.handle, None);
+            self.gpu.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// The queue and the command pool of `Gpu::submit`: Vulkan needs each used by one thread at a time.
+struct Queue {
+    handle: vk::Queue,
+    pool: vk::CommandPool,
 }
 
 /// A Vulkan 1.3 device with one queue that does graphics and compute.
 pub struct Gpu {
-    pub entry: ash::Entry,
-    pub instance: ash::Instance,
-    pub physical: vk::PhysicalDevice,
-    pub device: ash::Device,
-    pub queue: vk::Queue,
-    pub family: u32,
+    entry: ash::Entry,
+    instance: ash::Instance,
+    physical: vk::PhysicalDevice,
+    device: ash::Device,
+    family: u32,
     pub name: String,
     /// The PCI vendor ID.
     pub vendor: u32,
@@ -145,16 +212,52 @@ pub struct Gpu {
     /// In the vendor's own encoding.
     pub driver_version: u32,
     pub features: Features,
-    /// Whether the device can present to a window (it was opened with `GpuOptions::window`).
-    pub swapchain: bool,
+    swapchain: bool,
+    /// The instance extensions turned on.
+    extensions: Vec<&'static CStr>,
     memory: vk::PhysicalDeviceMemoryProperties,
-    pool: vk::CommandPool,
+    queue: Mutex<Queue>,
     messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
 }
 
+/// What `Gpu::open` made from the instance.
+struct Opened {
+    physical: vk::PhysicalDevice,
+    props: vk::PhysicalDeviceProperties,
+    family: u32,
+    device: ash::Device,
+    queue: vk::Queue,
+    pool: vk::CommandPool,
+    memory: vk::PhysicalDeviceMemoryProperties,
+    features: Features,
+    swapchain: bool,
+}
+
+/// A physical device that has what siicl needs.
+struct Candidate {
+    physical: vk::PhysicalDevice,
+    props: vk::PhysicalDeviceProperties,
+    family: u32,
+    swapchain: bool,
+}
+
+impl Candidate {
+    /// Better is greater: a device that can present when a window is wanted, then a discrete GPU.
+    fn rank(&self) -> (bool, bool) {
+        (
+            self.swapchain,
+            self.props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU,
+        )
+    }
+}
+
+const NEEDS: &str = "Vulkan 1.3, a queue for graphics and compute, 64-bit integers in shaders, buffer \
+                     device addresses, dynamic rendering and synchronization2";
+
 impl Gpu {
-    /// Open the best device: the first discrete GPU, or else the first device.
-    pub fn new(options: GpuOptions) -> Result<Gpu> {
+    /// Open the best device that has what siicl needs: the first that can present when
+    /// `options.window` asks for that, and among those the first discrete GPU, or else the first.
+    pub fn new(options: GpuOptions) -> Result<Arc<Gpu>> {
         // SAFETY: loading the system's Vulkan loader runs its initialisation, which is sound.
         let entry = unsafe { ash::Entry::load() }
             .map_err(|err| VulkanError(format!("{} not found: {err}", loader_name())))?;
@@ -167,9 +270,9 @@ impl Gpu {
         } else {
             vec![]
         };
-        let mut extensions: Vec<*const c_char> = Vec::new();
+        let mut enabled: Vec<&'static CStr> = Vec::new();
         if options.validation {
-            extensions.push(ash::ext::debug_utils::NAME.as_ptr());
+            enabled.push(ash::ext::debug_utils::NAME);
         }
         if options.window {
             // SAFETY: a plain query of the loader.
@@ -188,10 +291,11 @@ impl Gpu {
                 ash::khr::wayland_surface::NAME,
             ] {
                 if has(name) {
-                    extensions.push(name.as_ptr());
+                    enabled.push(name);
                 }
             }
         }
+        let extensions: Vec<*const c_char> = enabled.iter().map(|name| name.as_ptr()).collect();
         let mut messenger_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
             .message_severity(
                 vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
@@ -227,73 +331,129 @@ impl Gpu {
         } else {
             None
         };
-        match Self::open(entry, instance, options.window) {
-            Ok(mut gpu) => {
-                gpu.messenger = messenger;
-                Ok(gpu)
+        // A window needs the surface extension, besides one for its window system.
+        let window = options.window && enabled.contains(&ash::khr::surface::NAME);
+        // The entry stays alive until the instance is destroyed: on success the Gpu holds both, and
+        // on failure the instance goes below, before the entry.
+        match Self::open(&instance, window) {
+            Ok(o) => {
+                let name = o
+                    .props
+                    .device_name_as_c_str()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                Ok(Arc::new(Gpu {
+                    entry,
+                    instance,
+                    physical: o.physical,
+                    device: o.device,
+                    family: o.family,
+                    name,
+                    vendor: o.props.vendor_id,
+                    api_version: o.props.api_version,
+                    driver_version: o.props.driver_version,
+                    features: o.features,
+                    swapchain: o.swapchain,
+                    extensions: enabled,
+                    memory: o.memory,
+                    queue: Mutex::new(Queue {
+                        handle: o.queue,
+                        pool: o.pool,
+                    }),
+                    messenger,
+                }))
             }
-            Err((instance, err)) => {
-                // SAFETY: nothing made from the instance is alive but the messenger.
+            Err(err) => {
+                // SAFETY: nothing made from the instance is alive but the messenger, and the entry
+                // that loaded their functions is still here.
                 unsafe {
                     if let Some((utils, m)) = messenger {
                         utils.destroy_debug_utils_messenger(m, None);
                     }
                     instance.destroy_instance(None);
                 }
+                drop(entry);
                 Err(err)
             }
         }
     }
 
-    #[allow(clippy::result_large_err)] // the instance comes back to be destroyed, once
-    fn open(
-        entry: ash::Entry,
-        instance: ash::Instance,
+    /// Whether `physical` has what siicl needs, and its queue family for graphics and compute.
+    ///
+    /// # Safety
+    /// `physical` must be a device of `instance`.
+    unsafe fn candidate(
+        instance: &ash::Instance,
+        physical: vk::PhysicalDevice,
         window: bool,
-    ) -> std::result::Result<Gpu, (ash::Instance, VulkanError)> {
-        macro_rules! fail {
-            ($e:expr) => {
-                match $e {
-                    Ok(v) => v,
-                    Err(err) => return Err((instance, err)),
-                }
-            };
+    ) -> Option<Candidate> {
+        // SAFETY: plain queries of a live device; features2 is core in the Vulkan 1.3 checked
+        // before it is called.
+        unsafe {
+            let props = instance.get_physical_device_properties(physical);
+            if props.api_version < vk::API_VERSION_1_3 {
+                return None;
+            }
+            let families = instance.get_physical_device_queue_family_properties(physical);
+            let both = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
+            let family = families.iter().position(|f| f.queue_flags.contains(both))? as u32;
+            let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut all = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut v12)
+                .push_next(&mut v13);
+            instance.get_physical_device_features2(physical, &mut all);
+            let int64 = all.features.shader_int64;
+            let needed = [
+                int64,
+                v12.buffer_device_address,
+                v13.dynamic_rendering,
+                v13.synchronization2,
+            ];
+            if needed.contains(&vk::FALSE) {
+                return None;
+            }
+            let swapchain = window
+                && instance
+                    .enumerate_device_extension_properties(physical)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|e| e.extension_name_as_c_str() == Ok(ash::khr::swapchain::NAME));
+            Some(Candidate {
+                physical,
+                props,
+                family,
+                swapchain,
+            })
         }
+    }
+
+    fn open(instance: &ash::Instance, window: bool) -> Result<Opened> {
         // SAFETY: plain queries of a live instance.
-        let devices = fail!(
-            unsafe { instance.enumerate_physical_devices() }.check("vkEnumeratePhysicalDevices")
-        );
-        let mut best: Option<(vk::PhysicalDevice, vk::PhysicalDeviceProperties)> = None;
+        let devices =
+            unsafe { instance.enumerate_physical_devices() }.check("vkEnumeratePhysicalDevices")?;
+        if devices.is_empty() {
+            return Err(VulkanError("no Vulkan device".into()));
+        }
+        let mut best: Option<Candidate> = None;
         for &dev in &devices {
-            // SAFETY: as above.
-            let props = unsafe { instance.get_physical_device_properties(dev) };
-            if best.is_none() || props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
-                best = Some((dev, props));
+            // SAFETY: the device came from this instance.
+            let Some(c) = (unsafe { Self::candidate(instance, dev, window) }) else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|b| c.rank() > b.rank()) {
+                best = Some(c);
             }
         }
-        let Some((physical, props)) = best else {
-            return Err((instance, VulkanError("no Vulkan device".into())));
+        let Some(Candidate {
+            physical,
+            props,
+            family,
+            swapchain,
+        }) = best
+        else {
+            return Err(VulkanError(format!("no Vulkan device has {NEEDS}")));
         };
-        if props.api_version < vk::API_VERSION_1_3 {
-            return Err((
-                instance,
-                VulkanError("the Vulkan device has no Vulkan 1.3".into()),
-            ));
-        }
-        let name = props
-            .device_name_as_c_str()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        // SAFETY: as above.
-        let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
-        let both = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
-        let Some(family) = families.iter().position(|f| f.queue_flags.contains(both)) else {
-            return Err((
-                instance,
-                VulkanError("the Vulkan device has no queue for graphics and compute".into()),
-            ));
-        };
-        let family = family as u32;
         // SAFETY: as above.
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
         let supported = unsafe { instance.get_physical_device_features(physical) };
@@ -326,13 +486,6 @@ impl Gpu {
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&priority)];
-        // SAFETY: a plain query of a live device.
-        let offered =
-            unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
-        let swapchain = window
-            && offered
-                .iter()
-                .any(|e| e.extension_name_as_c_str() == Ok(ash::khr::swapchain::NAME));
         let device_extensions: Vec<*const c_char> = if swapchain {
             vec![ash::khr::swapchain::NAME.as_ptr()]
         } else {
@@ -346,7 +499,7 @@ impl Gpu {
             .push_next(&mut v13);
         // SAFETY: the create info and its chain outlive the call.
         let device =
-            fail!(unsafe { instance.create_device(physical, &info, None) }.check("vkCreateDevice"));
+            unsafe { instance.create_device(physical, &info, None) }.check("vkCreateDevice")?;
         // SAFETY: family and index 0 were asked for above.
         let queue = unsafe { device.get_device_queue(family, 0) };
         let pool_info = vk::CommandPoolCreateInfo::default()
@@ -360,26 +513,68 @@ impl Gpu {
             Err(err) => {
                 // SAFETY: nothing else was made from the device.
                 unsafe { device.destroy_device(None) };
-                return Err((instance, err));
+                return Err(err);
             }
         };
-        Ok(Gpu {
-            entry,
-            instance,
+        Ok(Opened {
             physical,
+            props,
+            family,
             device,
             queue,
-            family,
-            name,
-            vendor: props.vendor_id,
-            api_version: props.api_version,
-            driver_version: props.driver_version,
+            pool,
+            memory,
             features,
             swapchain,
-            memory,
-            pool,
-            messenger: None,
         })
+    }
+
+    pub fn entry(&self) -> &ash::Entry {
+        &self.entry
+    }
+
+    pub fn instance(&self) -> &ash::Instance {
+        &self.instance
+    }
+
+    pub fn physical(&self) -> vk::PhysicalDevice {
+        self.physical
+    }
+
+    /// The device, to record commands with.
+    pub fn device(&self) -> &ash::Device {
+        &self.device
+    }
+
+    /// The queue family of the device's one queue.
+    pub fn family(&self) -> u32 {
+        self.family
+    }
+
+    /// Whether the device can present to a window (it was opened with `GpuOptions::window`).
+    pub fn swapchain(&self) -> bool {
+        self.swapchain
+    }
+
+    /// Whether the instance was made with the extension `name`.
+    pub fn has_instance_extension(&self, name: &CStr) -> bool {
+        self.extensions.contains(&name)
+    }
+
+    /// Run `f` with the device's queue, which no other thread uses meanwhile: Vulkan needs submits
+    /// and presents to a queue synchronized. `f` must not call `submit`, `with_queue` or
+    /// `wait_idle`, which would wait for the queue it holds.
+    pub fn with_queue<R>(&self, f: impl FnOnce(vk::Queue) -> R) -> R {
+        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        f(queue.handle)
+    }
+
+    /// Wait until the device has finished all its work.
+    pub fn wait_idle(&self) -> Result<()> {
+        // vkDeviceWaitIdle needs every queue of the device synchronized.
+        let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: a live device, with its queue held.
+        unsafe { self.device.device_wait_idle() }.check("vkDeviceWaitIdle")
     }
 
     /// The device's name, the Vulkan version it supports and its driver's version, for logs.
@@ -403,13 +598,13 @@ impl Gpu {
     }
 
     /// A buffer of `size` bytes in `memory`, usable for transfers, as storage and by address.
-    pub fn buffer(&self, size: u64, memory: Memory) -> Result<Buffer> {
+    pub fn buffer(self: &Arc<Self>, size: u64, memory: Memory) -> Result<Buffer> {
         self.buffer_with_usage(size, memory, vk::BufferUsageFlags::empty())
     }
 
     /// A buffer as `buffer` makes, with `usage` besides.
     pub fn buffer_with_usage(
-        &self,
+        self: &Arc<Self>,
         size: u64,
         memory: Memory,
         usage: vk::BufferUsageFlags,
@@ -479,6 +674,7 @@ impl Gpu {
             let address =
                 d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(handle));
             Ok(Buffer {
+                gpu: self.clone(),
                 handle,
                 memory: memory_handle,
                 size,
@@ -488,18 +684,9 @@ impl Gpu {
         }
     }
 
-    /// Free a buffer. The GPU must be done with it.
-    pub fn destroy_buffer(&self, buffer: Buffer) {
-        // SAFETY: the caller says the GPU no longer uses it; the handles came from this device.
-        unsafe {
-            self.device.destroy_buffer(buffer.handle, None);
-            self.device.free_memory(buffer.memory, None);
-        }
-    }
-
     /// A 2D image of `layers` layers in device memory, in the undefined layout.
     pub fn image_2d(
-        &self,
+        self: &Arc<Self>,
         format: vk::Format,
         width: u32,
         height: u32,
@@ -554,6 +741,7 @@ impl Gpu {
                 return Err(err);
             }
             Ok(Image {
+                gpu: self.clone(),
                 handle,
                 memory,
                 format,
@@ -563,20 +751,15 @@ impl Gpu {
         }
     }
 
-    /// Free an image. The GPU must be done with it.
-    pub fn destroy_image(&self, image: Image) {
-        // SAFETY: the caller says the GPU no longer uses it; the handles came from this device.
-        unsafe {
-            self.device.destroy_image(image.handle, None);
-            self.device.free_memory(image.memory, None);
-        }
-    }
-
-    /// Record one command buffer with `record`, run it and wait for it.
+    /// Record one command buffer with `record`, run it and wait for it. The queue stays held while
+    /// `record` runs, so it must not call `submit`, `with_queue` or `wait_idle`.
     pub fn submit(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<()> {
         let d = &self.device;
+        // The command pool and the queue are used by one thread at a time.
+        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let pool = queue.pool;
         let info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(self.pool)
+            .command_pool(pool)
             .command_buffer_count(1);
         // SAFETY: a live device and pool; the command buffer and fence are freed before returning,
         // after the fence says the GPU is done (or after the device is idle, on a timeout).
@@ -584,7 +767,7 @@ impl Gpu {
             let cb = d
                 .allocate_command_buffers(&info)
                 .check("vkAllocateCommandBuffers")?[0];
-            let free = || d.free_command_buffers(self.pool, &[cb]);
+            let free = || d.free_command_buffers(pool, &[cb]);
             let begin = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             if let Err(err) = d
@@ -612,7 +795,7 @@ impl Gpu {
             let cbs = [cb];
             let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
             let mut result = d
-                .queue_submit(self.queue, &submit, fence)
+                .queue_submit(queue.handle, &submit, fence)
                 .check("vkQueueSubmit");
             if result.is_ok() {
                 result = match d.wait_for_fences(&[fence], true, 120_000_000_000) {
@@ -632,10 +815,16 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
-        // SAFETY: the device is idle before anything made from it is destroyed.
+        let pool = self
+            .queue
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pool;
+        // SAFETY: what was made from the device holds an Arc of it, so nothing else is left; the
+        // device is idle before its pool goes.
         unsafe {
             let _ = self.device.device_wait_idle();
-            self.device.destroy_command_pool(self.pool, None);
+            self.device.destroy_command_pool(pool, None);
             self.device.destroy_device(None);
             if let Some((utils, m)) = self.messenger.take() {
                 utils.destroy_debug_utils_messenger(m, None);

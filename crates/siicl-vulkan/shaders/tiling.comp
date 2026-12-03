@@ -2,7 +2,8 @@
 // The linear image's rows are gobs_x GOBs (64 bytes each) wide, and each depth slice holds whole
 // rows of blocks; it is what surfaces.py's _blocklinear reads and writes. Each invocation moves the
 // 16 bytes at one place of the linear image: a GOB keeps 16-byte runs whole in both orders.
-// Rebuild tiling.spv after a change: glslc -O --target-env=vulkan1.3 tiling.comp -o tiling.spv
+// Rebuild tiling.spv after a change, and note the compiler that did:
+// glslc -O --target-env=vulkan1.3 tiling.comp -o tiling.spv && glslc --version > tiling.glslc-version
 #version 460
 #extension GL_EXT_buffer_reference : require
 
@@ -43,8 +44,9 @@ void main() {
     } else {
         gob = (xin / 32u) * 256u + (yin / 4u) * 128u + (xin % 32u / 16u) * 64u + (yin % 4u) * 16u;
     }
-    uint block = ((bz * p.blocks_y + by) * p.gobs_x + gx) << (p.bh + p.bd);
-    uint t = ((block + ((zz << p.bh) | g)) * 512u + gob) / 16u;
+    uint block = ((bz * p.blocks_y + by) * p.gobs_x + gx) << (p.bh + p.bd); // its first GOB
+    // In 16-byte pieces, which reach 64 GiB, where a byte offset would wrap at 4 GiB.
+    uint t = (block + ((zz << p.bh) | g)) * 32u + gob / 16u;
     if ((p.flags & 1u) != 0u) {
         p.linear.v[i] = p.tiled.v[t];
     } else {
