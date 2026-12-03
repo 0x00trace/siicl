@@ -7,10 +7,12 @@ import pytest
 
 from siicl import drawstate as ds
 from siicl import gpu, gpuvk, png, surfaces, vk, vkdraw
-from tests.sassasm import program
+from siicl import surfaces as s
+from tests.sassasm import bra_self, exit_, program
 from tests.test_drawstate import attribute, f
 from tests.test_gpu import THREE_D, bind, write
-from tests.test_translate_graphics import PASS_THROUGH, VARYING, pixel_header, spirv_ops, vertex_header
+from tests.test_surfaces import bits
+from tests.test_translate_graphics import PASS_THROUGH, VARYING, ipa, pixel_header, spirv_ops, tex, vertex_header
 
 ADDRESS = 0x12_3400_0000
 A8B8G8R8 = 0xD5
@@ -185,8 +187,8 @@ def quad_state():
     return [write(THREE_D, method, value) for method, value in regs.items()]
 
 
-def quad_memory():
-    memory, read = guest()
+def quad_memory(size=0x6000):
+    memory, read = guest(size)
 
     def put(address, data):
         memory[address - MEMORY : address - MEMORY + len(data)] = data
@@ -256,3 +258,95 @@ def test_descriptor_sets_are_moved_to_the_stage_set():
     assert not shader.error and shader.targets[0] == 0xF
     sets = [operands[2] for op, operands in spirv_ops(shader.spirv) if op == 71 and operands[1] == 34]
     assert sets and set(sets) == {1}
+
+
+# -- textures: a block-linear texture in guest memory, named by a handle in a constant buffer
+
+TIC, TSC, CBUF, TEXEL = MEMORY + 0x6000, MEMORY + 0x6200, MEMORY + 0x6400, MEMORY + 0x8000
+# Quadrants of the 16x16 texture, top left, top right, bottom left, bottom right.
+QUADRANTS = [(255, 0, 0, 128), (0, 255, 0, 128), (0, 0, 255, 128), (255, 255, 0, 128)]
+
+
+def texture_header(address, width, height, block_height_log2, swizzle):
+    """A version 3 (block-linear) header of a 2D A8B8G8R8 UNORM texture."""
+    fields = {
+        (6, 0): 0x08, (9, 7): s.UNORM, (12, 10): s.UNORM, (15, 13): s.UNORM, (18, 16): s.UNORM,
+        (21, 19): swizzle[0], (24, 22): swizzle[1], (27, 25): swizzle[2], (30, 28): swizzle[3],
+        (63, 41): address >> 9 & 0x7FFFFF, (79, 64): address >> 32, (87, 85): s.HEADER_BLOCKLINEAR,
+        (101, 99): block_height_log2, (143, 128): width - 1, (154, 151): s.TEX_2D, (175, 160): height - 1,
+        (191, 191): 1,
+    }  # fmt: skip
+    return bits(fields)
+
+
+def texture_memory():
+    """quad_memory with texture coordinates in attribute 1, a pixel program sampling the texture whose
+    handle is at c[2][0x20], TIC entry 3 and TSC entry 5 (nearest filtering, clamped) in their pools,
+    and the 16x16 texture, swizzled into blocks two GOBs high."""
+    memory, read = quad_memory(0x9000)
+
+    def put(address, data):
+        memory[address - MEMORY : address - MEMORY + len(data)] = data
+
+    pixel = [ipa(4, 0x80), ipa(5, 0x84), tex("TEX", 0, 4, 5, 2, 0x20), exit_(), bra_self(4)]
+    put(PIXEL_PROGRAM, pixel_header({0: 0xAA}, 0xF, 0) + program(*pixel))
+    corners = [(-0.5, -0.5, 0.0, 0.0), (0.5, -0.5, 1.0, 0.0), (0.5, 0.5, 1.0, 1.0), (-0.5, 0.5, 0.0, 1.0)]
+    put(VERTICES, b"".join(struct.pack("<8f", x, y, 0.0, 1.0, u, v, 0.0, 1.0) for x, y, u, v in corners))
+    swizzle = (s.SOURCE_B, s.SOURCE_G, s.SOURCE_R, s.SOURCE_ONE_FLOAT)
+    header = texture_header(TEXEL, 16, 16, 1, swizzle)
+    put(TIC + 32 * 3, header)
+    put(TSC + 32 * 5, struct.pack("<8I", 2 | 2 << 3 | 2 << 6, 1 | 1 << 4 | 1 << 6, 0, 0, 0, 0, 0, 0))
+    put(CBUF + 0x20, struct.pack("<I", 3 | 5 << 20))
+    linear = b"".join(bytes(QUADRANTS[(y >= 8) * 2 + (x >= 8)]) for y in range(16) for x in range(16))
+    put(TEXEL, s.swizzle(linear, s.TextureHeader.parse(header).desc()))
+    return memory, read
+
+
+def texture_state():
+    return [
+        write(THREE_D, gpuvk.TIC_POOL, TIC >> 32, TIC & 0xFFFFFFFF, 7),
+        write(THREE_D, gpuvk.TSC_POOL, TSC >> 32, TSC & 0xFFFFFFFF, 7),
+        write(THREE_D, gpu.SET_CONSTANT_BUFFER_SELECTOR_A, 0x100, CBUF >> 32, CBUF & 0xFFFFFFFF),
+        write(THREE_D, gpu.BIND_GROUP_CONSTANT_BUFFER + 32 * 4, 1 | 2 << 4),  # pixel programs, bank 2
+    ]
+
+
+def black_clear():
+    return [
+        target(64, 32),
+        write(THREE_D, gpu.SET_COLOR_CLEAR_VALUE, *_floats(0.0, 0.0, 0.0, 1.0)),
+        write(THREE_D, gpu.CLEAR_SURFACE, 0x3C),
+    ]
+
+
+def test_a_block_linear_texture_is_sampled_through_its_header_and_sampler(renderer, tmp_path):
+    memory, read = texture_memory()
+    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=2, frame_step=1, read=read)
+    executor = run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
+    assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
+    assert backend.shader_counts["pixel programs translated, sampling textures"] == 1
+    executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
+    # The swizzle swaps red and blue and makes alpha one; each texel covers 2x1 pixels.
+    seen = [bytes((c[2], c[1], c[0], 255)) for c in QUADRANTS]
+    black = bytes((0, 0, 0, 255))
+    top = black * 16 + seen[0] * 16 + seen[1] * 16 + black * 16
+    bottom = black * 16 + seen[2] * 16 + seen[3] * 16 + black * 16
+    rows = [black * 64] * 8 + [top] * 8 + [bottom] * 8 + [black * 64] * 8
+    assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
+    uploads = lambda: sum(n for k, n in backend.texture_counts.items() if k.startswith("uploads"))  # noqa: E731
+    assert uploads() == 1
+
+    # Drawn again unchanged, the upload is reused; after the CPU rewrites it, it is uploaded again.
+    run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
+    assert uploads() == 1
+    memory[TEXEL - MEMORY : TEXEL - MEMORY + 4] = bytes(4)
+    executor.present(2, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
+    run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
+    assert uploads() == 2 and backend.counts["draws"] == 3
+
+
+def test_a_draw_whose_texture_pool_is_not_set_is_skipped(renderer):
+    memory, read = texture_memory()
+    backend = gpuvk.VulkanBackend(renderer, read=read)
+    run(backend, *black_clear(), *quad_state(), *texture_state()[2:], *indexed_quad())
+    assert backend.counts["draws skipped: texture outside its pool"] == 1

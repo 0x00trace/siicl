@@ -4,14 +4,17 @@ the frames the display presents as PNG files and in a window.
 
 A draw is decoded from the engine's registers (drawstate), its vertex and pixel programs are translated
 to SPIR-V (translate) once per program address and code, and their constant buffers, vertex streams and
-indices are read from guest memory for each draw. Draws whose programs sample textures or use surfaces
-are skipped until texture_bindings provides them; dispatches are counted, not yet carried out."""
+indices are read from guest memory for each draw. The textures they sample are read from the texture
+header and sampler pools (texture_bindings) and uploaded when guest memory changes, or taken from the
+surface the backend rendered there. Draws whose programs use surfaces (storage images) are skipped, and
+dispatches are counted, not yet carried out."""
 
 from __future__ import annotations
 
 import hashlib
 import struct
 import time
+import zlib
 from array import array
 from collections import Counter
 from collections.abc import Callable
@@ -33,8 +36,21 @@ _PNG_ORDER = {
     surfaces.VK_B8G8R8A8_SRGB: (2, 1, 0, 3),
 }
 
-# Instructions that sample or query textures, which draws do not bind yet.
-TEXTURE_INSTRUCTIONS = frozenset({"TEX", "TEXS", "TLD", "TLDS", "TLD4", "TLD4S", "TXD", "TXQ", "TMML"})
+# 3D class registers (byte offsets) of the texture header (TIC) and sampler (TSC) pools: the address's
+# upper and lower words and the highest index, then the sampler binding and the user clip enables.
+TIC_POOL, TSC_POOL = 0x1574, 0x155C
+SAMPLER_BINDING = 0x1234  # bit 0 set: a handle's sampler index is its texture index ("via header")
+USER_CLIP_ENABLE = 0x1510
+# A texture header's component sources (0 zero, 2-5 R-A, 6 and 7 one) as VkComponentSwizzle values.
+_SWIZZLE = {0: 1, 2: 3, 3: 4, 4: 5, 5: 6, 6: 2, 7: 2}
+# A sampler's address modes as VkSamplerAddressMode; the mirror-once modes (5-7) are approximated.
+_ADDRESS = {
+    0: vkdraw.ADDRESS_REPEAT, 1: vkdraw.ADDRESS_MIRRORED_REPEAT, 2: vkdraw.ADDRESS_CLAMP_TO_EDGE,
+    3: vkdraw.ADDRESS_CLAMP_TO_BORDER, 4: vkdraw.ADDRESS_CLAMP_TO_EDGE,
+}  # fmt: skip
+_VIEW = {"2D": vk.VIEW_TYPE_2D, "3D": vk.VIEW_TYPE_3D, "CUBE": vk.VIEW_TYPE_CUBE}
+MAX_TEXTURE_BYTES = 64 << 20  # textures larger than this are not read
+
 # Program kind: the translator's stage, the descriptor set of its buffers and its Vulkan stage bit.
 STAGES = {"vertex": ("vertex", 0, vk.STAGE_VERTEX_BIT), "pixel": ("fragment", 1, vk.STAGE_FRAGMENT_BIT)}
 MAX_PROGRAM = 0x40000  # bytes of code read before a program without an end is given up
@@ -61,17 +77,25 @@ class Shader:
     error: str = ""
 
 
-def translate_program(data: bytes, kind: str) -> Shader:
-    """Translate a vertex or pixel program, its header followed by its code, for draws."""
+@dataclass
+class Texture:
+    """A texture uploaded from guest memory: its surface (CPU address) and the CRC of the bytes."""
+
+    desc: SurfaceDesc
+    crc: int
+    epoch: int  # the present count when the bytes were last compared
+
+
+def translate_program(data: bytes, kind: str, clip_enable: int = 0xFF) -> Shader:
+    """Translate a vertex or pixel program, its header followed by its code, for draws, with the user
+    clip distances `clip_enable` enables."""
     stage, number, _ = STAGES[kind]
     try:
         header = nvshader.GraphicsHeader.parse(data[: nvshader.SPH_SIZE])
         code = data[nvshader.SPH_SIZE :]
         size = nvshader.INSTRUCTION_SIZE
         instructions = [sass.decode(*struct.unpack_from("<QQ", code, i), i) for i in range(0, len(code), size)]
-        if any(ins.name in TEXTURE_INSTRUCTIONS for ins in instructions):
-            return Shader(kind, textures=True, error="samples textures")
-        tr = translate.translate_graphics(instructions, header, stage)
+        tr = translate.translate_graphics(instructions, header, stage, clip_enable=clip_enable)
     except Exception as err:  # a program the translator fails on is skipped, not fatal
         return Shader(kind, error=f"{type(err).__name__}: {err}")
     return Shader(
@@ -80,6 +104,7 @@ def translate_program(data: bytes, kind: str) -> Shader:
         bindings=tuple(tr.bindings),
         inputs=tuple(i for i, mask in enumerate(header.inputs) if mask),
         targets=tuple(header.targets),
+        textures=any(b.kind == "texture" for b in tr.bindings),
     )
 
 
@@ -93,6 +118,36 @@ def with_descriptor_set(spirv: bytes, number: int) -> bytes:
             words[i + 3] = number
         i += max(count, 1)
     return words.tobytes()
+
+
+def sampler(desc: surfaces.SamplerDesc, note: Callable[[str], None] = lambda text: None) -> vkdraw.Sampler:
+    """The Vulkan sampler closest to a sampler pool entry; `note` hears what is approximated."""
+    if any(mode > 4 for mode in (desc.address_u, desc.address_v, desc.address_p)):
+        note("mirror-once address modes are sampled as mirrored repeat")
+    address = tuple(_ADDRESS.get(m, vkdraw.ADDRESS_MIRRORED_REPEAT) for m in (desc.address_u, desc.address_v,
+                                                                             desc.address_p))  # fmt: skip
+    border = vkdraw.BORDER_FLOAT_TRANSPARENT_BLACK
+    if vkdraw.ADDRESS_CLAMP_TO_BORDER in address:
+        r, g, b, a = desc.border_color
+        if a >= 0.5:
+            border = vkdraw.BORDER_FLOAT_OPAQUE_WHITE if r + g + b >= 1.5 else vkdraw.BORDER_FLOAT_OPAQUE_BLACK
+        if desc.border_color not in ((0.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0), (1.0, 1.0, 1.0, 1.0)):
+            note("a custom border colour is sampled as the nearest of black, transparent and white")
+    linear = lambda f: vkdraw.FILTER_NEAREST if f <= 1 else vkdraw.FILTER_LINEAR  # noqa: E731
+    max_lod = desc.max_lod
+    if desc.mip_filter <= 1:  # no mipmaps: level 0 only
+        max_lod = min(max_lod, 0.25)
+    return vkdraw.Sampler(
+        mag_filter=linear(desc.mag_filter),
+        min_filter=linear(desc.min_filter),
+        mipmap=vkdraw.MIPMAP_LINEAR if desc.mip_filter == 3 else vkdraw.MIPMAP_NEAREST,
+        address=address,
+        lod_bias=desc.lod_bias,
+        min_lod=min(desc.min_lod, max_lod),
+        max_lod=max_lod,
+        compare=desc.compare_func if desc.depth_compare else None,
+        border=border,
+    )
 
 
 class SurfaceCache:
@@ -142,11 +197,14 @@ class VulkanBackend:
         self._window_time: float | None = None
         self._window_cost = 0.0
         self.counts: Counter[str] = Counter()  # what the backend did or skipped
-        self.shaders: dict[tuple[int, bytes, str], Shader] = {}  # by GPU address, code hash and kind
+        self.shaders: dict[tuple[int, bytes, str, int], Shader] = {}  # by GPU address, code hash, kind, clips
         self.shader_counts: Counter[str] = Counter()
         self._lengths: dict[int, int] = {}  # bytes of the program last read at a GPU address
         self._missing: dict[tuple[int, str], Shader] = {}  # programs whose end was not found, by address
         self.notes: dict[str, int] = {}  # what was approximated or left out, logged once, with a count
+        self.textures: dict[tuple[int, bytes], Texture] = {}  # by GPU address and texture header
+        self.texture_counts: Counter[str] = Counter()  # formats of the textures uploaded, and failures
+        self.epoch = 0  # presents so far: textures are compared with guest memory once in each
 
     def close(self) -> None:
         self.renderer.close()
@@ -188,10 +246,109 @@ class VulkanBackend:
     def note(self, text: str) -> None:
         self.notes[text] = self.notes.get(text, 0) + 1
 
-    def texture_bindings(self, state: drawstate.DrawState, shaders: dict[str, Shader]) -> dict | None:
-        """The textures and surfaces a draw's programs use, as Renderer.draw's textures, or None when
-        they cannot be bound. The hook for texture support: none can be yet."""
-        return None
+    def texture_bindings(
+        self, regs: dict[int, int], state: drawstate.DrawState, shaders: dict[str, Shader]
+    ) -> dict[tuple[int, int], tuple] | str:
+        """The textures a draw's programs sample, as Renderer.draw's textures, or why the draw is skipped.
+
+        Each texture binding's handle is read from the program's constant buffer: its low 20 bits index
+        the texture header pool and its high 12 bits the sampler pool (or the header pool's index again,
+        when the sampler binding is "via header"). A texture the backend rendered is sampled from its
+        image; any other is read from guest memory, deswizzled and uploaded, again when its bytes change."""
+
+        def pool(base: int) -> tuple[int, int]:
+            return (regs.get(base, 0) & 0xFF) << 32 | regs.get(base + 4, 0), regs.get(base + 8, 0)
+
+        (tic_address, tic_max), (tsc_address, tsc_max) = pool(TIC_POOL), pool(TSC_POOL)
+        via_header = regs.get(SAMPLER_BINDING, 0) & 1
+        programs = {p.kind: p for p in state.programs}
+        textures = {}
+        for kind, shader in shaders.items():
+            _, number, _ = STAGES[kind]
+            for b in shader.bindings:
+                if b.kind == "surface":
+                    return "draws skipped: storage surfaces"
+                if b.kind != "texture":
+                    continue
+                words = self._constant_buffer(state, programs[kind], b.bank)
+                handle = int.from_bytes(words[b.offset : b.offset + 4], "little")
+                if b.offset2 != -1:
+                    handle |= int.from_bytes(words[b.offset2 : b.offset2 + 4], "little")
+                tic, tsc = handle & 0xFFFFF, handle >> 20
+                if via_header:
+                    tsc = tic
+                if not tic_address or not tsc_address or tic > tic_max or tsc > tsc_max:
+                    self.note("a texture handle outside its pool, or no pool")
+                    return "draws skipped: texture outside its pool"
+                raw_tic = self._read_gpu(tic_address + 32 * tic, 32)
+                raw_tsc = self._read_gpu(tsc_address + 32 * tsc, 32)
+                if raw_tic is None or raw_tsc is None:
+                    return "draws skipped: texture pool not mapped"
+                found = self._texture(raw_tic, b)
+                if isinstance(found, str):
+                    return found
+                desc, components = found
+                textures[number, b.binding] = (desc, sampler(surfaces.SamplerDesc.parse(raw_tsc), self.note),
+                                               components, _VIEW[b.dim])  # fmt: skip
+        return textures
+
+    def _texture(self, raw: bytes, binding: translate.Binding) -> tuple[SurfaceDesc, tuple] | str:
+        """The surface a texture header names and its view's swizzle, uploaded when guest memory has
+        changed, or why a draw that samples it is skipped."""
+        header = surfaces.TextureHeader.parse(raw)
+        if header.format is None:
+            self.texture_counts[f"unknown format {header.components:#x}/{header.data_types[0]}"] += 1
+            return "draws skipped: texture format unknown"
+        if not header.plausible:
+            self.texture_counts["implausible headers"] += 1
+            return "draws skipped: texture header not valid"
+        if binding.dim not in _VIEW:
+            self.note(f"{binding.dim} textures are not bound")
+            return "draws skipped: 1D texture"
+        components = tuple(_SWIZZLE.get(source, 1) for source in header.swizzle)
+        desc = header.desc()
+        if (binding.dim == "3D") != (desc.depth > 1) or (binding.dim == "CUBE") != (
+            desc.layers % 6 == 0 and desc.width == desc.height
+        ):
+            self.note(f"a {binding.dim} texture use of a texture of type {header.texture_type}")
+            return "draws skipped: texture dimension mismatch"  # fmt: skip
+        cpu = self.resolve(desc.address)
+        if cpu is None:
+            return "draws skipped: texture not mapped"
+        rendered = self.cache.find(cpu)
+        if rendered is not None:
+            target = rendered[1]
+            if (target.width, target.height, target.format) != (desc.width, desc.height, desc.format):
+                self.note("a rendered surface sampled with another size or format: its image is used as it is")
+            self.texture_counts["rendered surfaces sampled"] += 1
+            return target, components
+        key = (desc.address, raw)
+        texture = self.textures.get(key)
+        if texture is not None and texture.epoch == self.epoch:
+            return texture.desc, components
+        size = surfaces.surface_size(desc)
+        if size > MAX_TEXTURE_BYTES:
+            return "draws skipped: texture too large"
+        data = self._read_gpu(desc.address, size)
+        if data is None:
+            return "draws skipped: texture not mapped"
+        crc = zlib.crc32(data)
+        if texture is not None and texture.crc == crc:
+            texture.epoch = self.epoch
+            return texture.desc, components
+        cpu_desc = desc.with_address(cpu)
+        try:
+            for level in range(desc.levels):
+                linear = surfaces.deswizzle(data, desc, level)
+                n = vkdraw.linear_size(desc, level)
+                for layer in range(desc.layers):
+                    self.renderer.upload(cpu_desc, linear[layer * n : (layer + 1) * n], level=level, layer=layer)
+        except (ValueError, vk.VulkanError) as err:
+            self.texture_counts[f"uploads failed: {desc.format.name}: {err}"] += 1
+            return "draws skipped: texture upload failed"
+        self.texture_counts[f"uploads of {desc.format.name}"] += 1
+        self.textures[key] = Texture(cpu_desc, crc, self.epoch)
+        return cpu_desc, components
 
     def _draw(self, event: gpu.Draw) -> str:
         """Carry out a draw and say how it went: "draws", or why it was skipped."""
@@ -207,12 +364,13 @@ class VulkanBackend:
             return "draws skipped: no vertex program"
         if set(programs) - set(STAGES):
             return "draws skipped: programs other than vertex and pixel"
-        shaders = {kind: self.shader(p) for kind, p in programs.items()}
-        if any(s.textures or any(b.kind == "surface" for b in s.bindings) for s in shaders.values()):
-            if self.texture_bindings(state, shaders) is None:
-                return "draws skipped: textures or surfaces"
+        clip_enable = event.regs.get(USER_CLIP_ENABLE, 0)
+        shaders = {kind: self.shader(p, clip_enable) for kind, p in programs.items()}
         if any(s.error for s in shaders.values()):
             return "draws skipped: untranslated program"
+        textures = self.texture_bindings(event.regs, state, shaders)
+        if isinstance(textures, str):
+            return textures
         vertex, pixel = shaders["vertex"], shaders.get("pixel")
 
         colors: list[SurfaceDesc | None] = []
@@ -300,7 +458,10 @@ class VulkanBackend:
         for kind, shader in shaders.items():
             _, number, stage = STAGES[kind]
             for b in shader.bindings:
-                descriptors.append(vkdraw.Descriptor(number, b.binding, "storage", stage))
+                descriptors.append(vkdraw.Descriptor(number, b.binding, "texture" if b.kind == "texture" else "storage",
+                                                     stage))  # fmt: skip
+                if b.kind == "texture":
+                    continue
                 if b.kind == "status":
                     buffers[number, b.binding] = bytes(4 * translate.STATUS_WORDS)
                 else:
@@ -328,6 +489,9 @@ class VulkanBackend:
             blend=tuple(state.blend[: len(colors)]),
             blend_constants=state.blend_constants,
         )
+        targets = {self.renderer.key(d) for d in (*colors, depth) if d is not None}
+        if any(self.renderer.key(t[0]) in targets for t in textures.values()):
+            return "draws skipped: a target is sampled"
         draw = dict(
             colors=colors,
             depth=depth,
@@ -335,6 +499,7 @@ class VulkanBackend:
             first_instance=state.base_instance,
             vertices=vertices,
             uniforms=buffers,
+            textures=textures,
             viewports=[viewport],
             scissors=[scissor],
         )
@@ -348,12 +513,14 @@ class VulkanBackend:
                 self.cache.wrote(desc)
         return "draws"
 
-    def shader(self, program: drawstate.Program) -> Shader:
-        """The translation of a program, made once for each GPU address and code."""
+    def shader(self, program: drawstate.Program, clip_enable: int = 0xFF) -> Shader:
+        """The translation of a program, made once for each GPU address and code (and, for vertex
+        programs, user clip enables)."""
         address, kind = program.address, program.kind
+        clips = clip_enable & 0xFF if kind == "vertex" else 0xFF
         length = self._lengths.get(address)
         if length is not None and (data := self._read_gpu(address, length)) is not None:
-            if (found := self.shaders.get((address, hashlib.sha1(data).digest(), kind))) is not None:
+            if (found := self.shaders.get((address, hashlib.sha1(data).digest(), kind, clips))) is not None:
                 return found
         if length is None and (found := self._missing.get((address, kind))) is not None:
             return found
@@ -364,12 +531,13 @@ class VulkanBackend:
             found = self._missing[address, kind] = Shader(kind, error=data)
             return found
         self._lengths[address] = len(data)
-        key = (address, hashlib.sha1(data).digest(), kind)
+        key = (address, hashlib.sha1(data).digest(), kind, clips)
         if (found := self.shaders.get(key)) is None:
-            found = self.shaders[key] = translate_program(data, kind)
-            what = "sample textures" if found.textures else "not translated" if found.error else "translated"
+            found = self.shaders[key] = translate_program(data, kind, clips)
+            what = "translated, sampling textures" if found.textures else "translated"
+            what = "not translated" if found.error else what
             self.shader_counts[f"{kind} programs {what}"] += 1
-            if found.error and not found.textures:
+            if found.error:
                 self.note(f"{kind} program at {address:#x}: {found.error}")
         return found
 
@@ -478,6 +646,7 @@ class VulkanBackend:
         """Write the top-left width x height of the presented image as frame-NNNN.png, when due, show
         it in the window, when due, and say what was written. The image is the window image the GPU
         wrote last, or, when it has written none, image `hint` (from 1) read from memory."""
+        self.epoch += 1
         to_png, to_window = self.due(number), self.window_due()
         if not to_png and not to_window:
             return ""
@@ -513,6 +682,9 @@ class VulkanBackend:
         lines = [f"vulkan: {', '.join(parts) or 'nothing'}, {len(self.frames)} frames written{shown}"]
         if self.shader_counts:
             lines.append("vulkan programs: " + ", ".join(f"{n} {w}" for w, n in sorted(self.shader_counts.items())))
+        if self.texture_counts:
+            counts = sorted(self.texture_counts.items(), key=lambda item: -item[1])
+            lines.append("vulkan textures: " + ", ".join(f"{n} {w}" for w, n in counts))
         notes = sorted(self.notes.items(), key=lambda item: -item[1])
         lines += [f"vulkan note ({n}x): {text}" for text, n in notes[:MAX_NOTES]]
         if len(notes) > MAX_NOTES:
