@@ -210,6 +210,11 @@ class GraphicsHeader:
         return bool(self.input_extra >> 14 & 1)
 
     @property
+    def clip_distances(self) -> int:
+        """Bit i: the program writes clip distance i (vertex types)."""
+        return self.output_extra & 0xFF
+
+    @property
     def point_size(self) -> bool:
         """The program writes the point size."""
         return bool(self.output_system >> 3 & 1)

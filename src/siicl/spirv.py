@@ -138,20 +138,24 @@ OPS = {
     "OpKill": 252,
     "OpReturn": 253,
     "OpUnreachable": 255,
+    "OpGroupNonUniformQuadSwap": 366,
 }
 
 # Enumerants, by operand kind.
 CAPABILITY = {"Shader": 1, "Int64": 11, "ImageQuery": 50, "Image1D": 44, "ImageBuffer": 47, "Sampled1D": 43}
 CAPABILITY |= {"GroupNonUniform": 61, "GroupNonUniformBallot": 64, "SignedZeroInfNanPreserve": 4466}
+CAPABILITY |= {"ClipDistance": 32, "GroupNonUniformQuad": 68}
 STORAGE = {"UniformConstant": 0, "Input": 1, "Output": 3, "Workgroup": 4, "Function": 7, "Private": 6}
 STORAGE |= {"Image": 11, "StorageBuffer": 12}
 DECORATION = {"Block": 2, "ArrayStride": 6, "BuiltIn": 11, "NonWritable": 24, "Binding": 33, "DescriptorSet": 34}
 DECORATION |= {"Offset": 35, "NoContraction": 42, "Location": 30, "Flat": 14, "NoPerspective": 13}
 BUILTIN = {"NumWorkgroups": 24, "WorkgroupId": 26, "LocalInvocationId": 27, "SubgroupLocalInvocationId": 41}
 BUILTIN |= {"Position": 0, "PointSize": 1, "FragCoord": 15, "FragDepth": 22, "VertexIndex": 42, "InstanceIndex": 43}
+BUILTIN |= {"ClipDistance": 3, "FrontFacing": 17}
 EXECUTION_MODE = {"LocalSize": 17, "SignedZeroInfNanPreserve": 4461, "OriginUpperLeft": 7, "DepthReplacing": 12}
 EXECUTION_MODEL = {"Vertex": 0, "Fragment": 4, "GLCompute": 5}
 DIM = {"1D": 0, "2D": 1, "3D": 2, "Cube": 3, "Buffer": 5}
+IMAGE_OPERANDS = {"Bias": 0x1, "Lod": 0x2, "Grad": 0x4, "ConstOffset": 0x8}
 IMAGE_FORMAT = {"Unknown": 0, "Rgba32ui": 30, "R32ui": 33}
 SCOPE = {"Device": 1, "Workgroup": 2, "Subgroup": 3}
 SEMANTICS = {"Relaxed": 0, "AcquireRelease": 0x8, "WorkgroupMemory": 0x100, "ImageMemory": 0x800}

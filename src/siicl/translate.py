@@ -23,6 +23,9 @@ from siicl.nvshader import ComputeInfo, GraphicsHeader
 EXIT_BLOCK = 0xFFFFFFFF
 DEFAULT_STEP_LIMIT = 1_000_000  # basic blocks per thread
 STATUS_STEP_LIMIT = 1  # status bit: a thread stopped at the step limit
+STATUS_TRACED = 2  # status bit: a value traced at translation (texture handle, offset) differed
+ATTR_CLIP_DISTANCE = 0x2C0  # eight words
+ATTR_FRONT_FACE = 0x3FC
 STATUS_WORDS = 2  # status flags, then the number of MUFU log entries
 NAN = 0x7FFFFFFF
 SU_COORDS = {"1D": 1, "1D_ARRAY": 2, "2D": 2, "2D_ARRAY": 3, "3D": 3}
@@ -288,6 +291,8 @@ class _Translator:
             for i, mask in enumerate(self.header.outputs):
                 if mask:
                     self.attr_var("Output", i)
+            if self.header.clip_distances:
+                self.clip_var()
         elif self.stage == "fragment":
             for i, mask in enumerate(self.header.inputs):
                 if mask:
@@ -342,6 +347,32 @@ class _Translator:
             self.attrs[key] = var
         return self.attrs[key]
 
+    def clip_var(self) -> int:
+        """The ClipDistance output array, sized to the highest distance the header enables."""
+        key = ("Output", "clip_distance")
+        if key not in self.attrs:
+            m = self.m
+            n = self.header.clip_distances.bit_length()
+            m.capability("ClipDistance")
+            var = m.variable(m.pointer("Output", m.array(self.f32, n)), "Output")
+            m.decorate(var, "BuiltIn", spirv.BUILTIN["ClipDistance"])
+            self.interface.append(var)
+            self.attrs[key] = var
+        return self.attrs[key]
+
+    def input_builtin(self, name: str, ty: int) -> int:
+        """A scalar Input built-in of a graphics program (FrontFacing, SubgroupLocalInvocationId)."""
+        key = ("Input", name)
+        if key not in self.attrs:
+            m = self.m
+            var = m.variable(m.pointer("Input", ty), "Input")
+            m.decorate(var, "BuiltIn", spirv.BUILTIN[name])
+            if self.stage == "fragment" and ty != self.m.bool():
+                m.decorate(var, "Flat")
+            self.interface.append(var)
+            self.attrs[key] = var
+        return self.attrs[key]
+
     def interpolation(self, i: int) -> str:
         """The decoration of pixel input i from the header's interpolation kinds of its components."""
         kinds = {kind for kind in self.header.interpolation[i] if kind}
@@ -360,6 +391,11 @@ class _Translator:
             var, k = self.attr_var(storage, "position"), (address - ATTR_POSITION) // 4
         elif storage == "Input" and self.stage == "fragment" and ATTR_POSITION <= address < ATTR_GENERIC:
             var, k = self.attr_var(storage, "frag_coord"), (address - ATTR_POSITION) // 4
+        elif storage == "Output" and self.stage == "vertex" and ATTR_CLIP_DISTANCE <= address < ATTR_CLIP_DISTANCE + 32:
+            k = (address - ATTR_CLIP_DISTANCE) // 4
+            if not self.header.clip_distances >> k & 1:
+                raise Unsupported(f"clip distance {k} is not enabled in the header")
+            var = self.clip_var()
         elif storage == "Output" and address == ATTR_POINT_SIZE:
             return self.attr_var(storage, "point_size"), self.f32
         elif storage == "Input" and address in (ATTR_VERTEX_ID, ATTR_INSTANCE_ID):
@@ -561,6 +597,10 @@ class _Translator:
         blocks = list(zip(starts, starts[1:] + [n], strict=True))
         body: list[int] = []
         m.code = body
+        if self.stage == "vertex" and self.header.clip_distances:
+            var = self.clip_var()
+            for k in range(self.header.clip_distances.bit_length()):
+                m.op("OpStore", self.v("OpAccessChain", m.pointer("Output", self.f32), var, self.u(k)), m.f32(0))
         header, dispatch, smerge, cont, merge, default = (m.id() for _ in range(6))
         labels = {start: m.id() for start, _ in blocks}
         pc = self.var("pc", 0)
@@ -656,6 +696,7 @@ class _Translator:
         if rule is None:
             raise Unsupported(f"no translation for {name}")
         after = self.if_(self.psrc(ins.guard)) if ins.guard is not None else None
+        self.index = index
         rule(self, ins)
         if after is not None:
             self.end_if(after)
@@ -1175,6 +1216,11 @@ def _ipa(t: _Translator, ins: sass.Instruction) -> None:
             raise Unsupported(f"pixel input {i} component {k} is not in the header's input map")
         if freq == "CONSTANT" and kind != "constant":
             raise Unsupported(f"IPA.CONSTANT of a {kind} input")
+    elif a.value == ATTR_FRONT_FACE and freq == "CONSTANT":
+        # The hardware reads all ones for a front face and zero for a back one.
+        facing = t.v("OpLoad", t.m.bool(), t.input_builtin("FrontFacing", t.m.bool()))
+        t.dst(d, t.sel(facing, t.u(0xFFFFFFFF), t.u(0)))
+        return
     elif not (ATTR_POSITION <= a.value < ATTR_GENERIC and freq == "PASS"):
         raise Unsupported(f"IPA.{freq} of attribute {a.value:#x}")
     ptr, ty = t.attr_pointer("Input", a.value)
@@ -1776,3 +1822,78 @@ def _txq(t: _Translator, ins: sass.Instruction) -> None:
     sizes = [t.as_u(x) for x in sizes] + [t.u(0)] * (3 - n)
     levels = t.as_u(t.v("OpImageQueryLevels", t.i32, image))
     _tex_write(t, ins, [*sizes, levels])
+
+
+# -- quad operations of pixel programs ---------------------------------------------------------
+#
+# A pixel program's 32 lanes hold eight 2x2 quads, lane 4q + i holding quad pixel i (0 top left,
+# 1 top right, 2 bottom left, 3 bottom right), which is the quad index of Vulkan's quad
+# operations. Two patterns map to them exactly:
+#
+# - SHFL.BFLY PT, Rd, Ra, 1 or 2, 0x1c03 swaps a value with the horizontal (1) or vertical (2)
+#   neighbour inside the quad: OpGroupNonUniformQuadSwap.
+# - FSWZADD applies a per-lane add or subtract chosen by the lane's quad index. Its 8-bit mode
+#   holds a 2-bit field per lane, read from the low end by one generation of the hardware and
+#   from the high end, with the subtractions swapped, by another; only the modes both readings
+#   agree on are translated, which include the ones that form the horizontal and vertical
+#   differences of a coarse derivative.
+
+
+def _quad_lane(t: _Translator) -> int:
+    t.m.capability("GroupNonUniform")
+    lane = t.v("OpLoad", t.u32, t.input_builtin("SubgroupLocalInvocationId", t.u32))
+    return t.v("OpBitwiseAnd", t.u32, lane, t.u(3))
+
+
+@_rule("SHFL")
+def _shfl(t: _Translator, ins: sass.Instruction) -> None:
+    p, d, a, lane, clamp = ins.operands
+    quad = (
+        t.stage == "fragment"
+        and ins.mods == ["BFLY"]
+        and p.kind == "pred"
+        and p.value == 7
+        and lane.kind == "imm"
+        and lane.value in (1, 2)
+        and clamp.kind == "imm"
+        and clamp.value == 0x1C03
+    )
+    if not quad:
+        raise Unsupported(f"SHFL.{'.'.join(ins.mods)} other than a quad swap in a pixel program")
+    t.m.capability("GroupNonUniform")
+    t.m.capability("GroupNonUniformQuad")
+    scope = t.u(spirv.SCOPE["Subgroup"])
+    t.dst(d, t.v("OpGroupNonUniformQuadSwap", t.u32, scope, t.src(a), t.u(lane.value - 1)))
+
+
+def fswzadd_lanes(pattern: str) -> list[int]:
+    """The operation of each quad lane of an FSWZADD mode: 0 a + b, 1 b - a, 2 a - b."""
+    mode = sum((c == "N") << k for k, c in enumerate(pattern))
+    if len(pattern) != 8 or set(pattern) - {"N", "P"}:
+        raise Unsupported(f"FSWZADD pattern {pattern}")
+    low = [mode >> 2 * i & 3 for i in range(4)]
+    high = [(0, 2, 1, 3)[mode >> 6 - 2 * i & 3] for i in range(4)]
+    if low != high or 3 in low:
+        raise Unsupported(f"FSWZADD mode {mode:#04x}, read differently by hardware generations")
+    return low
+
+
+@_rule("FSWZADD")
+def _fswzadd(t: _Translator, ins: sass.Instruction) -> None:
+    mods = _mods(ins, {"FTZ", "NDV"})
+    if t.stage != "fragment":
+        raise Unsupported(f"FSWZADD in a {t.stage} program")
+    d, a, b, pattern = ins.operands
+    ops = fswzadd_lanes(pattern.value)
+    x, y = t.src(a, fp=True), t.src(b, fp=True)
+    if "FTZ" in mods:
+        x, y = t.ftz(x), t.ftz(y)
+    xf, yf = t.as_f(x), t.as_f(y)
+    forms = {0: (xf, yf, "OpFAdd"), 1: (yf, xf, "OpFSub"), 2: (xf, yf, "OpFSub")}
+    results = {op: t.as_u(t.fop(forms[op][2], forms[op][0], forms[op][1])) for op in sorted(set(ops))}
+    r = results[ops[3]]
+    if len(results) > 1:
+        lane = _quad_lane(t)
+        for i in (2, 1, 0):
+            r = t.sel(t.b("OpIEqual", lane, t.u(i)), results[ops[i]], r)
+    t.dst(d, _finish(t, r, mods))

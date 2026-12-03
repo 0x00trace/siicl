@@ -381,3 +381,75 @@ def test_vertex_texture_with_lod_zero(tmp_path):
     tr = translate.translate_graphics(texture_program(*lines), GraphicsHeader.parse(HEADER), "vertex")
     validate(tr, tmp_path)
     assert texture_bindings(tr) == [(2, 0x20, "2D", False)]
+
+
+def raw(opcode: int, fields: dict, guard: int = 7):
+    """A line whose text is whatever the decoder prints for the fields."""
+    from tests.sassasm import word
+
+    return (sass.decode(*word(opcode, fields, guard), 0).text(), opcode, fields, guard)
+
+
+def shfl_bfly(d: int, a: int, lane: int, clamp: int = 0x1C03):
+    return raw(0xF89, {16: d, 24: a, 40: clamp, 53: lane, 58: 3, 81: 7})
+
+
+def fswzadd(d: int, a: int, b: int, mode: int):
+    return raw(0x822, {16: d, 24: a, 32: mode, 64: b})
+
+
+QUAD = [
+    ipa(0, 0x3FC, "CONSTANT"),
+    ipa(1, 0x70),
+    shfl_bfly(2, 1, 1),
+    fswzadd(2, 2, 1, 0x66),
+    shfl_bfly(3, 1, 2),
+    fswzadd(3, 3, 1, 0x5A),
+    exit_(),
+    bra_self(7),
+]
+
+
+def test_front_face_and_quad_ops_are_valid_spirv(tmp_path):
+    header = GraphicsHeader.parse(pixel_header({}, 0xF, 0))
+    tr = translate.translate_graphics(instructions(QUAD), header, "fragment")
+    validate(tr, tmp_path)
+    ops = {op for op, _ in spirv_ops(tr.spirv)}
+    assert spirv.OPS["OpGroupNonUniformQuadSwap"] in ops
+
+
+@pytest.mark.parametrize(
+    ("mode", "lanes"),
+    [(0x66, [2, 1, 2, 1]), (0x5A, [2, 2, 1, 1]), (0x00, [0, 0, 0, 0]), (0x01, None), (0xFF, None)],
+)
+def test_fswzadd_lanes(mode, lanes):
+    pattern = "".join("N" if mode >> i & 1 else "P" for i in range(8))
+    if lanes is None:
+        with pytest.raises(translate.Unsupported):
+            translate.fswzadd_lanes(pattern)
+    else:
+        assert translate.fswzadd_lanes(pattern) == lanes
+
+
+@pytest.mark.parametrize(
+    ("line", "match"),
+    [(shfl_bfly(2, 1, 4), "quad swap"), (shfl_bfly(2, 1, 1, 0x1F), "quad swap"), (ipa(0, 0x3FC), "0x3fc")],
+    ids=["lane 4", "whole-warp clamp", "front face pass"],
+)
+def test_unsupported_quad_forms(line, match):
+    header = GraphicsHeader.parse(pixel_header({}, 0xF, 0))
+    with pytest.raises(translate.Unsupported, match=match):
+        translate.translate_graphics(instructions([line, exit_(), bra_self(2)]), header, "fragment")
+
+
+def test_clip_distances(tmp_path):
+    import dataclasses
+
+    header = GraphicsHeader.parse(HEADER)
+    header = dataclasses.replace(header, output_extra=header.output_extra | 0b101)
+    lines = [mov_imm(0, 0x3F800000), ast(0x2C0, 0, ""), ast(0x2C8, 0, ""), exit_(), bra_self(4)]
+    tr = translate.translate_graphics(instructions(lines), header, "vertex")
+    validate(tr, tmp_path)
+    with pytest.raises(translate.Unsupported, match="clip distance 1"):
+        bad = [mov_imm(0, 0), ast(0x2C4, 0, ""), exit_(), bra_self(3)]
+        translate.translate_graphics(instructions(bad), header, "vertex")
