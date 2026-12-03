@@ -620,8 +620,8 @@ class DisplaySession(Service):
     # command 53 reads later), 64 bytes of present parameters at 16 (the size of
     # the image as width - 1 and height - 1, two u16s at 4 in them) and the 16-byte sync handle of the
     # rendering at 80. The reply holds a u64, which the client stores as the layer's free frame slots, and
-    # 16 bytes, which it keeps with the frame as the fence that releases the slot. siicl shows no frames:
-    # every slot stays free, and the slot is released when the rendering is done, so the fence is the
+    # 16 bytes, which it keeps with the frame as the fence that releases the slot. siicl doesn't pace the
+    # frames: every slot stays free, and the slot is released when the rendering is done, so the fence is the
     # rendering's own.
     @command(229, "command 229 (present)")
     def Present(self, call: Call) -> int:

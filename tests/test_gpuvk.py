@@ -93,3 +93,45 @@ def test_an_image_the_gpu_has_not_written_is_read_from_memory(renderer, tmp_path
     note = backend.present(1, 64, 16, [desc])
     assert note.startswith("frame-0001.png (from memory")
     assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 16, linear)
+
+
+class FakeWindow:
+    def __init__(self):
+        self.closed, self.shown, self.polls = False, [], 0
+
+    def poll(self):
+        self.polls += 1
+        return []
+
+    def show(self, width, height, rgba):
+        self.shown.append((width, height, rgba))
+        return True
+
+    def close(self):
+        self.closed = True
+
+
+def test_the_window_shows_presents_throttled_by_wall_time(renderer, tmp_path):
+    desc = surfaces.SurfaceDesc(0x8000, 64, 16, surfaces.COLOR_TARGET_FORMATS[A8B8G8R8])
+    linear = bytes(range(256)) * 16
+    memory = surfaces.swizzle(linear, desc).ljust(surfaces.surface_size(desc), b"\0")
+    now = [0.0]
+    window = FakeWindow()
+    backend = gpuvk.VulkanBackend(
+        renderer,
+        read=lambda a, n: memory[a - 0x8000 : a - 0x8000 + n],
+        window=window,
+        window_interval=1.0,
+        clock=lambda: now[0],
+    )
+    for number in range(1, 8):  # presents at 0, 0.4, 0.8, ... 2.4 s: shown at 0, 1.2 and 2.4 s
+        assert backend.present(number, 32, 8, [desc]) == ""  # no frames folder: no PNG
+        now[0] += 0.4
+    assert window.polls == 7
+    expected = b"".join(linear[y * 256 : y * 256 + 128] for y in range(8))
+    assert window.shown == [(32, 8, expected)] * 3
+    assert "3 shown in the window" in backend.summary()
+    window.closed = True  # closed by the user: the backend stops showing
+    now[0] += 5
+    backend.present(8, 32, 8, [desc])
+    assert backend.window is None and len(window.shown) == 3

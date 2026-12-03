@@ -177,7 +177,8 @@ def cmd_boot(args: argparse.Namespace) -> int:
         return 2
     process = kernel.Process(mods, npdm.parse(npdm_raw) if npdm_raw else None, cpu=backend)
     process.stub_unknown = args.stub_unknown
-    process.gpu = args.gpu if args.gpu is not None else _default_gpu()
+    process.window = None
+    process.gpu = args.gpu if args.gpu is not None else ("vulkan" if args.window else _default_gpu())
     process.frames_dir = out_dir / "frames"
     process.max_frames, process.frame_step = args.frames, args.frame_step
     for old in process.frames_dir.glob("frame-*.png"):
@@ -193,16 +194,33 @@ def cmd_boot(args: argparse.Namespace) -> int:
         print(
             f"siicl boot log for {source.name}" + (f", title {title_id:016X}" if title_id is not None else ""), file=log
         )
+        if args.window:
+            print(_open_window(process, label), file=log)
         end = boot.boot(process, log, max_seconds=args.seconds)
         backend = process.services.get("gpu backend")
         if backend is not None:
             print(backend.summary(), file=log)
             backend.close()
+        if process.window is not None:
+            process.window.close()
     if reader is not None:
         reader.close()
     print(f"stopped at {process.seconds:.6f} s: {boot.describe_end(process, end)}")
     print(f"Wrote {log_path}", file=sys.stderr)
     return 0
+
+
+def _open_window(process, label: str) -> str:
+    """Open the window that shows the presented frames as `process.window`, and say how it went."""
+    from siicl import window
+
+    process.window = None
+    if process.gpu != "vulkan":
+        return "window: off, it needs --gpu vulkan"
+    process.window = window.open_window(f"siicl {label}", 1280, 720)
+    if process.window is None:
+        return "window: off, no X display (DISPLAY unset, or libX11 or the display could not be opened)"
+    return "window: open, 1280x720"
 
 
 def _default_gpu() -> str:
@@ -712,6 +730,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=150,
         metavar="K",
         help="with --gpu vulkan, write one frame in K presents, from the first (default 150)",
+    )
+    bt.add_argument(
+        "--window",
+        action="store_true",
+        help="show the presented frames in an X window, a few times a second (needs DISPLAY; implies --gpu "
+        "vulkan unless --gpu names another backend, and the boot runs without a window when there is none)",
     )
     bt.set_defaults(func=cmd_boot)
 

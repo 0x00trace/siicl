@@ -1,10 +1,11 @@
 """The executor's Vulkan backend: it carries out the 3D engine's clears on images of a Vulkan device
 (vkdraw), keeps the surfaces it has written by the CPU address of their memory, and writes the frames
-the display presents as PNG files. Draws and dispatches are counted, not yet carried out."""
+the display presents as PNG files and in a window. Draws and dispatches are counted, not yet carried out."""
 
 from __future__ import annotations
 
 import struct
+import time
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
@@ -55,16 +56,28 @@ class VulkanBackend:
         frames_dir: Path | None = None,
         max_frames: int = 10,
         frame_step: int = 150,
+        window=None,
+        window_interval: float = 0.5,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.renderer = renderer if renderer is not None else vkdraw.Renderer()
         self.cache = SurfaceCache()
         self.resolve, self.read = resolve, read
         self.frames_dir, self.max_frames, self.frame_step = frames_dir, max_frames, max(1, frame_step)
         self.frames: list[Path] = []
+        # A siicl.window.Window that shows the presented frames, at most one in `window_interval`
+        # seconds of wall time, and with three times the time the last one took between them, since
+        # reading a frame back costs more than the game's frame time.
+        self.window, self.window_interval, self.clock = window, window_interval, clock
+        self.window_shown = 0
+        self._window_time: float | None = None
+        self._window_cost = 0.0
         self.counts: Counter[str] = Counter()  # what the backend did or skipped
 
     def close(self) -> None:
         self.renderer.close()
+        if self.window is not None:
+            self.window.close()
 
     # -- executor events
 
@@ -127,11 +140,28 @@ class VulkanBackend:
             self.frames_dir is not None and len(self.frames) < self.max_frames and (number - 1) % self.frame_step == 0
         )
 
+    def window_due(self) -> bool:
+        """Whether the window shows this present: it is open, and the last frame it showed is
+        `window_interval` seconds old, and three times older than it took to show."""
+        if self.window is None:
+            return False
+        self.window.poll()
+        if self.window.closed:
+            self.window = None
+            return False
+        now = self.clock()
+        wait = max(self.window_interval, 3 * self._window_cost)
+        if self._window_time is not None and now - self._window_time < wait:
+            return False
+        self._window_time = now
+        return True
+
     def present(self, number: int, width: int, height: int, images: list[SurfaceDesc], hint: int = 0) -> str:
-        """Write the top-left width x height of the presented image as frame-NNNN.png, when due, and
-        say what was written. The image is the window image the GPU wrote last, or, when it has written
-        none, image `hint` (from 1) read from memory."""
-        if not self.due(number):
+        """Write the top-left width x height of the presented image as frame-NNNN.png, when due, show
+        it in the window, when due, and say what was written. The image is the window image the GPU
+        wrote last, or, when it has written none, image `hint` (from 1) read from memory."""
+        to_png, to_window = self.due(number), self.window_due()
+        if not to_png and not to_window:
             return ""
         written = [found for d in images if (found := self.cache.find(d.address)) is not None]
         if written:
@@ -141,21 +171,28 @@ class VulkanBackend:
             desc = images[(hint - 1) % len(images)] if hint else images[0]
             raw = self.read(desc.address, surfaces.surface_size(desc))
             if raw is None:
-                return "no image: window image not mapped"
+                return "no image: window image not mapped" if to_png else ""
             data, source = surfaces.deswizzle(raw, desc), "from memory"
         else:
-            return "no image"
+            return "no image" if to_png else ""
         pixels = frame_pixels(data, desc, width, height)
         if pixels is None:
-            return f"no image: format {desc.format.name} not shown"
+            return f"no image: format {desc.format.name} not shown" if to_png else ""
         width, height = min(width, desc.width), min(height, desc.height)
+        if to_window and self.window.show(width, height, pixels):
+            self.window_shown += 1
+        if to_window:
+            self._window_cost = self.clock() - self._window_time
+        if not to_png:
+            return ""
         path = png.write(self.frames_dir / f"frame-{number:04d}.png", width, height, pixels)
         self.frames.append(path)
         return f"{path.name} ({source} {desc.format.name} at {desc.address:#x})"
 
     def summary(self) -> str:
         parts = [f"{n} {what}" for what, n in sorted(self.counts.items())]
-        return f"vulkan: {', '.join(parts) or 'nothing'}, {len(self.frames)} frames written"
+        shown = f", {self.window_shown} shown in the window" if self.window_shown else ""
+        return f"vulkan: {', '.join(parts) or 'nothing'}, {len(self.frames)} frames written{shown}"
 
 
 def frame_pixels(data: bytes, desc: SurfaceDesc, width: int, height: int) -> bytes | None:
@@ -201,6 +238,7 @@ def process_backend(process) -> VulkanBackend | None:
             frames_dir=getattr(process, "frames_dir", None),
             max_frames=getattr(process, "max_frames", 10),
             frame_step=getattr(process, "frame_step", 150),
+            window=getattr(process, "window", None),
         )
         process.services["gpu backend"] = backend
     return backend
