@@ -1,6 +1,6 @@
 # SIICL
 
-SIICL is a research project toward a Switch 2 compatibility layer for Linux, to run your own Switch 2 game dumps. It measures what a game needs, and has started on the layer itself: `siicl boot` loads a game and runs it until it reaches something siicl does not implement yet. [docs/roadmap.md](docs/roadmap.md) plans the work from these tools to running a game with 1:1 parity with the console. The current milestone is to boot the game and show the first frame it presents.
+SIICL is a research project toward a Switch 2 compatibility layer for Linux and Windows, to run your own Switch 2 game dumps. It runs natively on each, not through Wine; today it runs on Linux, and the Windows build is stage 5 of milestone 4 in the roadmap. It measures what a game needs, and has started on the layer itself: `siicl boot` loads a game and runs it until it reaches something siicl does not implement yet. [docs/roadmap.md](docs/roadmap.md) plans the work from these tools to running a game with 1:1 parity with the console. The current milestone is to boot the game and show the first frame it presents.
 
 The progress site, [0x00trace.github.io/siicl](https://0x00trace.github.io/siicl/), shows the current milestone, the status of every stage and the history of the work. `uv run siicl site` builds it from the repository, and GitHub Actions deploys it on each push to main.
 

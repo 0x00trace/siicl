@@ -1,6 +1,6 @@
 # Roadmap
 
-siicl's goal is to run the sample, a dump of a Switch 2 game from its owner's console, on Linux with 1:1 parity with the console: the same images, the same frame rate and frame pacing, the same sound and the same response to input, from the start of the game to its end. This roadmap divides the work into seven milestones, from the research tools that came first to that parity. Each milestone is a list of stages. Each stage is a stack of pull requests, and it ends at a point that both the tests and the sample can check.
+siicl's goal is to run the sample, a dump of a Switch 2 game from its owner's console, natively on Linux and on Windows with 1:1 parity with the console: the same images, the same frame rate and frame pacing, the same sound and the same response to input, from the start of the game to its end. This roadmap divides the work into seven milestones, from the research tools that came first to that parity. Each milestone is a list of stages. Each stage is a stack of pull requests, and it ends at a point that both the tests and the sample can check.
 
 ![The stages of each milestone, by status. The stage tables below give the same information.](roadmap.svg)
 
@@ -39,7 +39,7 @@ The milestones are numbered in the order they are expected to finish. Work for a
 | [5. The whole game](#milestone-5-the-whole-game) | Every part of the game works, from its start to its end |
 | [6. Parity with the console](#milestone-6-parity-with-the-console) | Measured on recorded routes, siicl matches the console |
 
-The reference host is the machine the measurements in these documents are made on: a Ryzen 9 9900X CPU and an RTX 5080 GPU.
+The reference host is the machine the measurements in these documents are made on: a Ryzen 9 9900X CPU and an RTX 5080 GPU. It runs Windows 11, with Linux in WSL2, whose only Vulkan driver (Mesa's lavapipe) renders on the CPU: its images are right but slow, so the measurements of speed are made with siicl running natively on Windows.
 
 ## Keeping this roadmap up to date
 
@@ -151,7 +151,7 @@ An input script plays the sample from its title screen into its gameplay, to its
 
 | Stage | Work | Done when | Status |
 |---|---|---|---|
-| 1. Input | The shared memory of the input services: buttons, sticks, the mouse function of the controllers and the touch screen. A host controller, the mouse and the keyboard, read from Linux's input devices. Input scripts: siicl records the input of each frame of a run, and plays a script back in the repeatable mode. | Tests play synthetic scripts. A script recorded from a person playing the sample plays back to the same frames. | In progress |
+| 1. Input | The shared memory of the input services: buttons, sticks, the mouse function of the controllers and the touch screen. A host controller, the mouse and the keyboard, read from the host: Linux's input devices, and on Windows the window's keyboard and mouse events and the system's controller API. Input scripts: siicl records the input of each frame of a run, and plays a script back in the repeatable mode. | Tests play synthetic scripts. A script recorded from a person playing the sample plays back to the same frames. | In progress |
 | 2. Save data | Save data that stays between runs, outside the repository, with the file system service's commit behaviour, and the user account it belongs to. | The sample saves, and a new run loads the save. | In progress |
 | 3. Sound | The audio services the game uses, which accept data and discard it in milestone 1. Render the game's sound, decode the formats it uses, and play it through the host's sound server. Save the sound of a run as a file outside the repository. | Tests render synthetic sound commands and compare the samples with the expected ones. The sample plays its sound. | Planned |
 | 4. Gameplay graphics | The shader instructions, formats and engine methods that gameplay uses beyond the title screen. | The script from the title screen to the first save draws with no unimplemented method in the boot log. | Planned |
@@ -166,7 +166,7 @@ An input script plays the sample from its title screen into its gameplay, to its
 
 ### What "done" means
 
-On the reference host, siicl plays an input script through a route of the sample at the frame rate the console reaches on the same route, and a person can play the game with a host controller. siicl writes the time of each present, so the frame times of a run can be measured. Compiling shaders makes no frame late.
+On the reference host, running natively on Windows, siicl plays an input script through a route of the sample at the frame rate the console reaches on the same route, and a person can play the game with a host controller. siicl writes the time of each present, so the frame times of a run can be measured. Compiling shaders makes no frame late.
 
 ### Out of scope for milestone 4
 
@@ -176,6 +176,7 @@ On the reference host, siicl plays an input script through a route of the sample
 
 - **CPU.** dynarmic, from siicl's fork, with one host thread for each guest core. Unicorn stays as the reference in tests. See [cpu-backend.md](cpu-backend.md), whose stages 1 to 4 are stages 1 to 4 here.
 - **Two modes.** The repeatable mode of the earlier milestones stays, for accuracy work and input scripts. A real-time mode uses the host clock, for play.
+- **Platforms.** siicl runs as a native program on Linux and on Windows, never through Wine. The code that differs between them stays behind a few seams: the Vulkan loader, the window and its input, the native libraries (dynarmic and lz4), file locks and paths. New code makes no assumption that only holds on one of them.
 - **The language of the kernel and the services** is chosen in stage 4, from the number of SVCs and service commands a frame makes and the costs measured in cpu-backend.md.
 
 ### Stages
@@ -186,12 +187,13 @@ On the reference host, siicl plays an input script through a route of the sample
 | 2. The missing instructions | Stage 2 of cpu-backend.md: the fork adds `LDAPR`, the pointer authentication forms, the LSE atomics and `CNTVCT_EL0`. | The instruction groups of the scan report give the same results on dynarmic as on Unicorn, except where Unicorn is wrong. | Done |
 | 3. The backend for `siicl boot` | Stage 3 of cpu-backend.md: `siicl boot` runs the game on dynarmic, by default. | The sample boots on dynarmic to the same point as on Unicorn, 9.4 times faster inside the CPU. | Done |
 | 4. Parallel cores and real time | Stage 4 of cpu-backend.md: one host thread for each guest core, with the shared exclusive monitor and a scheduler for each core, and the real-time mode beside the repeatable mode. | The sample runs with its threads on several host threads, and two runs in the repeatable mode still give the same boot log. | Planned |
-| 5. GPU speed | Process GPU commands on host threads of their own. Compile every shader program in the game's archive before play, using the Vulkan features that keep shaders apart from the draw state, and keep the result between runs. Keep GPU memory on the host GPU between frames, and copy only what the game changed. | A run of the route compiles no shader during play, and the GPU commands of a frame take less time than a frame lasts. | Planned |
-| 6. Frame times | Present frames at the display's refresh, with the game's swap interval. Write the time of each present, and a tool that reports the frame times of a run and of a capture from the console. | The frame times of a route are reported for siicl and for the console, and siicl reaches the console's frame rate. | Planned |
+| 5. Native Windows | siicl as a Windows program: the Vulkan loader (`vulkan-1.dll`), a Win32 window with the keyboard and the mouse, the dynarmic and lz4 libraries built for Windows, and the tests and continuous integration on Windows as well as on Linux. | The tests pass on Windows and on Linux, and the sample boots to its title screen on the reference host's GPU, running natively on Windows. | Planned |
+| 6. GPU speed | Process GPU commands on host threads of their own. Compile every shader program in the game's archive before play, using the Vulkan features that keep shaders apart from the draw state, and keep the result between runs. Keep GPU memory on the host GPU between frames, and copy only what the game changed. | A run of the route compiles no shader during play, and the GPU commands of a frame take less time than a frame lasts. | Planned |
+| 7. Frame times | Present frames at the display's refresh, with the game's swap interval. Write the time of each present, and a tool that reports the frame times of a run and of a capture from the console. | The frame times of a route are reported for siicl and for the console, and siicl reaches the console's frame rate. | Planned |
 
 ### Risks
 
-- Compiling every shader program of the archive may take minutes on the first start. Stage 5 measures it.
+- Compiling every shader program of the archive may take minutes on the first start. Stage 6 measures it.
 - The game writes GPU data from its CPU threads. Finding those writes without copying all GPU memory each frame needs page protection or the GPU driver's sync points, and either can cost more than a frame allows.
 
 ## Milestone 5: the whole game
