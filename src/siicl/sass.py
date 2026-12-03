@@ -427,12 +427,19 @@ def _uldc(b: Bits) -> Instruction:
 # Attributes
 
 
-_IPA_MODE = {0: "PASS", 1: "CONSTANT", 2: "?", 3: "?"}
+_IPA_MODE = {0: "PASS", 1: "CONSTANT", 2: "STATE", 3: "?"}
+_IPA_LOC = {0: "", 1: "CENTROID", 2: "OFFSET", 3: "?"}
 
 
 @_op(0x326)
 def _ipa(b: Bits) -> Instruction:
-    return _ins("IPA", [_IPA_MODE[b.f(78, 2)]], [_dst(b), Operand("attr", b.f(62, 11))])
+    # The offset register (bits 32-39) and the predicate output (bits 81-83) appear only when used.
+    operands = [_dst(b), Operand("attr", b.f(62, 11))]
+    if b.f(32, 8) != 0xFF:
+        operands.append(b.reg(32))
+    if b.f(81, 3) != 7:
+        operands.append(b.pred(81))
+    return _ins("IPA", [_IPA_MODE[b.f(78, 2)], _IPA_LOC[b.f(76, 2)]], operands)
 
 
 _ATTR_SIZE = {0: "", 1: "64", 2: "96", 3: "128"}

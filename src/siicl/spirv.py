@@ -126,6 +126,7 @@ OPS = {
     "OpBranch": 249,
     "OpBranchConditional": 250,
     "OpSwitch": 251,
+    "OpKill": 252,
     "OpReturn": 253,
     "OpUnreachable": 255,
 }
@@ -138,8 +139,8 @@ STORAGE |= {"Image": 11, "StorageBuffer": 12}
 DECORATION = {"Block": 2, "ArrayStride": 6, "BuiltIn": 11, "NonWritable": 24, "Binding": 33, "DescriptorSet": 34}
 DECORATION |= {"Offset": 35, "NoContraction": 42, "Location": 30, "Flat": 14, "NoPerspective": 13}
 BUILTIN = {"NumWorkgroups": 24, "WorkgroupId": 26, "LocalInvocationId": 27, "SubgroupLocalInvocationId": 41}
-BUILTIN |= {"Position": 0, "PointSize": 1, "FragCoord": 15, "VertexIndex": 42, "InstanceIndex": 43}
-EXECUTION_MODE = {"LocalSize": 17, "SignedZeroInfNanPreserve": 4461, "OriginUpperLeft": 7}
+BUILTIN |= {"Position": 0, "PointSize": 1, "FragCoord": 15, "FragDepth": 22, "VertexIndex": 42, "InstanceIndex": 43}
+EXECUTION_MODE = {"LocalSize": 17, "SignedZeroInfNanPreserve": 4461, "OriginUpperLeft": 7, "DepthReplacing": 12}
 EXECUTION_MODEL = {"Vertex": 0, "Fragment": 4, "GLCompute": 5}
 DIM = {"1D": 0, "2D": 1, "3D": 2, "Buffer": 5}
 IMAGE_FORMAT = {"Rgba32ui": 30, "R32ui": 33}
