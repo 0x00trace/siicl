@@ -21,7 +21,7 @@ import zlib
 from array import array
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import astuple, dataclass
+from dataclasses import astuple, dataclass, replace
 from pathlib import Path
 
 from siicl import drawstate, gpu, gputrace, interp, nvshader, png, sass, surfaces, translate, vk, vkdraw
@@ -395,7 +395,9 @@ class VulkanBackend:
             return "draws skipped: 1D texture"
         components = tuple(_SWIZZLE.get(source, 1) for source in header.swizzle)
         desc = header.desc()
-        if (binding.dim == "3D") != (desc.depth > 1) or (binding.dim == "CUBE") != (
+        if desc.volume and desc.depth == 1 and binding.dim != "3D":
+            desc = replace(desc, volume=False)  # one slice of a 3D texture sampled as 2D
+        if (binding.dim == "3D") != desc.is_3d or (binding.dim == "CUBE") != (
             desc.layers % 6 == 0 and desc.width == desc.height
         ):
             self.note(f"a {binding.dim} texture use of a texture of type {header.texture_type}")
@@ -404,6 +406,9 @@ class VulkanBackend:
         if cpu is None:
             return "draws skipped: texture not mapped"
         rendered = self.cache.find(cpu)
+        if rendered is not None and binding.dim == "3D":
+            self.note("a rendered surface sampled as a 3D texture")
+            return "draws skipped: rendered surface sampled as 3D"
         if rendered is not None:
             target = rendered[1]
             # The same format has one name as a render target and another as a texture.

@@ -306,7 +306,7 @@ class Renderer:
 
     @staticmethod
     def key(desc: SurfaceDesc) -> tuple:
-        return desc.key + (desc.depth, desc.layers, desc.levels)
+        return desc.key + (desc.depth, desc.layers, desc.levels, desc.is_3d)
 
     def image(self, desc: SurfaceDesc) -> vk.Image:
         """The device image of a surface, created on first use."""
@@ -328,9 +328,11 @@ class Renderer:
         elif features & vk.FEATURE_COLOR_ATTACHMENT:
             usage |= vk.USAGE_COLOR_ATTACHMENT
         extent = (desc.width, desc.height, desc.depth)
-        cube = desc.depth == 1 and desc.width == desc.height and desc.layers >= 6 and desc.layers % 6 == 0
+        cube = not desc.is_3d and desc.width == desc.height and desc.layers >= 6 and desc.layers % 6 == 0
         flags = vk.IMAGE_CREATE_CUBE_COMPATIBLE if cube else 0
-        return self.gpu.create_image(fmt.vk, extent, levels=desc.levels, layers=desc.layers, usage=usage, flags=flags)
+        return self.gpu.create_image(
+            fmt.vk, extent, levels=desc.levels, layers=desc.layers, usage=usage, flags=flags, volume=desc.is_3d
+        )
 
     def _staging_buffer(self, size: int) -> vk.HostBuffer:
         if self._staging is None or self._staging.size < size:
@@ -631,7 +633,7 @@ class Renderer:
         if aspect & vk.ASPECT_DEPTH:
             aspect = vk.ASPECT_DEPTH
         if kind is None:
-            if desc.depth > 1:
+            if desc.is_3d:
                 kind = vk.VIEW_TYPE_3D
             else:
                 kind = vk.VIEW_TYPE_2D_ARRAY if desc.layers > 1 else vk.VIEW_TYPE_2D
@@ -700,7 +702,7 @@ class Renderer:
             raise ValueError("a draw needs a colour or depth target")
         for d in targets:
             self._check_rect(d, level, layer, None)
-            if d.depth > 1:
+            if d.is_3d:
                 raise ValueError("3D surfaces can't be draw targets")
         width = min(level_extent(d, level)[0] for d in targets)
         height = min(level_extent(d, level)[1] for d in targets)

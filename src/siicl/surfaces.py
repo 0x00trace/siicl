@@ -221,7 +221,8 @@ class SurfaceDesc:
     """Where a surface is and how it is laid out. `address` is the GPU virtual address of level 0
     of layer 0 (the pools seen map GPU addresses to the same CPU addresses). `pitch` is the row
     pitch in bytes of a pitch-linear surface and 0 for a block-linear one. `array_pitch` is the
-    byte distance between layers when the registers give it, 0 to compute it."""
+    byte distance between layers when the registers give it, 0 to compute it. `volume` marks a
+    3D surface whose depth may be 1, as a 3D texture header names it."""
 
     address: int
     width: int
@@ -234,6 +235,7 @@ class SurfaceDesc:
     block_depth_log2: int = 0
     pitch: int = 0
     array_pitch: int = 0
+    volume: bool = False
     key: tuple = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
@@ -244,6 +246,11 @@ class SurfaceDesc:
     @property
     def block_linear(self) -> bool:
         return self.pitch == 0
+
+    @property
+    def is_3d(self) -> bool:
+        """A 3D surface: deeper than one slice, or a 3D texture of any depth."""
+        return self.depth > 1 or self.volume
 
     def with_address(self, address: int) -> SurfaceDesc:
         return replace(self, address=address)
@@ -407,11 +414,12 @@ class TextureHeader:
             layers = 6
         elif t == TEX_CUBE_ARRAY:
             layers = 6 * self.depth_or_layers
+        volume = t == TEX_3D
         if self.header_version == HEADER_PITCH:
-            return SurfaceDesc(self.address, width, height, fmt, depth, layers, 1, pitch=self.pitch)
+            return SurfaceDesc(self.address, width, height, fmt, depth, layers, 1, pitch=self.pitch, volume=volume)
         return SurfaceDesc(
             self.address, width, height, fmt, depth, layers, self.max_mip_level + 1,
-            self.block_height_log2, self.block_depth_log2,
+            self.block_height_log2, self.block_depth_log2, volume=volume,
         )  # fmt: skip
 
 

@@ -881,10 +881,12 @@ class Gpu:
         layers: int = 1,
         usage: int,
         flags: int = 0,
+        volume: bool = False,
     ) -> Image:
-        """A device-local image in LAYOUT_UNDEFINED; 3D when the extent's depth is above 1."""
+        """A device-local image in LAYOUT_UNDEFINED; 3D when the extent's depth is above 1 or
+        `volume` is set."""
         vk, dev = self.vk, self.device
-        image_type = IMAGE_TYPE_3D if extent[2] > 1 else IMAGE_TYPE_2D
+        image_type = IMAGE_TYPE_3D if extent[2] > 1 or volume else IMAGE_TYPE_2D
         info = ImageCreateInfo(
             ST_IMAGE, None, flags, image_type, vk_format, Extent3D(*extent), levels, layers, 1, TILING_OPTIMAL, usage,
             0, 0, None, LAYOUT_UNDEFINED,

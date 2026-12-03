@@ -322,13 +322,13 @@ TIC, TSC, CBUF, TEXEL = MEMORY + 0x6000, MEMORY + 0x6200, MEMORY + 0x6400, MEMOR
 QUADRANTS = [(255, 0, 0, 128), (0, 255, 0, 128), (0, 0, 255, 128), (255, 255, 0, 128)]
 
 
-def texture_header(address, width, height, block_height_log2, swizzle):
-    """A version 3 (block-linear) header of a 2D A8B8G8R8 UNORM texture."""
+def texture_header(address, width, height, block_height_log2, swizzle, kind=s.TEX_2D):
+    """A version 3 (block-linear) header of an A8B8G8R8 UNORM texture, 2D unless kind says otherwise."""
     fields = {
         (6, 0): 0x08, (9, 7): s.UNORM, (12, 10): s.UNORM, (15, 13): s.UNORM, (18, 16): s.UNORM,
         (21, 19): swizzle[0], (24, 22): swizzle[1], (27, 25): swizzle[2], (30, 28): swizzle[3],
         (63, 41): address >> 9 & 0x7FFFFF, (79, 64): address >> 32, (87, 85): s.HEADER_BLOCKLINEAR,
-        (101, 99): block_height_log2, (143, 128): width - 1, (154, 151): s.TEX_2D, (175, 160): height - 1,
+        (101, 99): block_height_log2, (143, 128): width - 1, (154, 151): kind, (175, 160): height - 1,
         (191, 191): 1,
     }  # fmt: skip
     return bits(fields)
@@ -398,6 +398,32 @@ def test_a_block_linear_texture_is_sampled_through_its_header_and_sampler(render
     executor.present(2, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
     run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
     assert uploads() == 2 and backend.counts["draws"] == 3
+
+
+@pytest.mark.parametrize("dim", ["3D", "2D"])
+def test_a_3d_texture_one_slice_deep_is_sampled_in_3d_or_as_its_slice(renderer, tmp_path, dim):
+    """A 3D texture header of depth one makes a 3D image, so a program sampling it in 3D draws; a
+    program sampling it in 2D samples its one slice."""
+    memory, read = texture_memory()
+    if dim == "3D":
+        pixel = [ipa(4, 0x80), ipa(5, 0x84), ipa(6, 0x88), tex("TEX", 0, 4, 6, 2, 0x20, "3D", mods=("LZ",))]
+        code = pixel_header({0: 0xAA}, 0xF, 0) + program(*pixel, exit_(), bra_self(5))
+        memory[PIXEL_PROGRAM - MEMORY : PIXEL_PROGRAM - MEMORY + len(code)] = code
+    header = texture_header(TEXEL, 1, 1, 0, (s.SOURCE_R, s.SOURCE_G, s.SOURCE_B, s.SOURCE_A), s.TEX_3D)
+    memory[TIC + 32 * 3 - MEMORY : TIC + 32 * 4 - MEMORY] = header
+    desc = s.TextureHeader.parse(header).desc()
+    assert (desc.width, desc.height, desc.depth, desc.is_3d) == (1, 1, 1, True)
+    colour = bytes((10, 200, 30, 255))
+    texels = s.swizzle(colour, desc)
+    memory[TEXEL - MEMORY : TEXEL - MEMORY + len(texels)] = texels
+    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=2, frame_step=1, read=read)
+    executor = run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
+    assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
+    executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
+    black = bytes((0, 0, 0, 255))
+    row = black * 16 + colour * 32 + black * 16
+    rows = [black * 64] * 8 + [row] * 16 + [black * 64] * 8
+    assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
 
 
 def test_a_rendered_surface_is_sampled_and_noted_only_when_its_size_or_format_differs(renderer, tmp_path):
