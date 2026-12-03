@@ -308,6 +308,10 @@ class DisplaySession(Service):
 
     name = "vi2 session"
 
+    # The frame slots of a layer, as the bitmask command 212 answers. The client takes one at a time, so
+    # a few are enough; how many the console has is unknown.
+    FRAME_SLOTS = 0b1111
+
     def __init__(self, process) -> None:
         super().__init__(process)
         self.events: dict[int, Event] = {}
@@ -373,19 +377,23 @@ class DisplaySession(Service):
         call.note(f"{display!r}, {endpoint!r}, layer {layer:#x}")
         return 0
 
-    # The client's layer handle (a u64) and two slot indices. The client reads only the result.
+    # The client's layer handle (a u64) and two ids the client allocates, each the lowest free bit of a
+    # bitmap; it later drains the layer's events by the second. The client reads only the result.
     @command(201, "command 201 (create layer)")
     def CreateLayer(self, call: Call) -> int:
-        layer, slot_a, slot_b = call.args("QII")
-        call.note(f"layer {layer:#x}, slots {slot_a}, {slot_b}")
+        layer, id_a, id_b = call.args("QII")
+        call.note(f"layer {layer:#x}, ids {id_a}, {id_b}")
         return 0
 
-    # The client's layer handle. The client keeps the u64 after the result with the layer. siicl answers 0.
-    @command(212, "command 212 (get layer info)")
-    def Command212(self, call: Call) -> int:
+    # The client's layer handle. The u64 after the result is a bitmask of the layer's free frame slots.
+    # Before the client draws a frame it takes the lowest set bit that it doesn't hold already, and while
+    # the mask has none it waits on the event of command 11 and asks again. siicl queues no frames, so
+    # every slot is free.
+    @command(212, "command 212 (free frame slots)")
+    def FreeFrameSlots(self, call: Call) -> int:
         layer = call.arg("Q")
         call.note(f"layer {layer:#x}")
-        call.push("Q", 0)
+        call.push("Q", self.FRAME_SLOTS)
         return 0
 
     # The client's layer handle (a u64) and an endpoint name of 8 bytes. The client reads only the result.

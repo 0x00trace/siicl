@@ -193,8 +193,8 @@ The display session from 305:
 - Command 31 takes a u32 and returns an event, which the game resets.
 - Command 101 takes a display name ("default") and a u32.
 - Command 263 takes a display name ("default") and returns a result.
-- Command 201 creates a layer: the client's layer handle (a u64) and two slot indices.
-- Command 212 takes the layer handle and returns a u64 the client keeps with the layer. siicl answers 0.
+- Command 201 creates a layer: the client's layer handle (a u64) and two ids that the client allocates. It later drains the layer's events by the second id.
+- Command 212 takes the layer handle and returns a u64, the bitmask of the layer's free frame slots. Before the client draws a frame it takes the lowest set bit that it doesn't hold already. While the mask has none, it waits up to a second on the event of command 11 and asks again, so an answer of 0 keeps the game from drawing. siicl queues no frames and answers four free slots; how many the console has is unknown. The command that presents a frame gives the slot back and returns the new mask; siicl doesn't have it yet.
 - Command 251 attaches the layer to an endpoint, named in 8 bytes.
 - Command 111 shows the layer on a display: the display's and the endpoint's names, of 8 bytes each, and the layer handle.
 

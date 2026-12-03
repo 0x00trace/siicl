@@ -314,12 +314,16 @@ def test_the_display_session_creates_and_attaches_a_layer():
     session = services.Session(gfx.DisplaySession(p))
 
     text, _ = send(p, session, tipc(201, struct.pack("<QII", 0x1000, 2, 3)))
-    assert text == "vi2 session command 201 (create layer)(layer 0x1000, slots 2, 3)"
+    assert text == "vi2 session command 201 (create layer)(layer 0x1000, ids 2, 3)"
     assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
 
     text, _ = send(p, session, tipc(212, struct.pack("<Q", 0x1000)))
-    assert text == "vi2 session command 212 (get layer info)(layer 0x1000)"
-    assert struct.unpack_from("<IQ", p.cpu.read(p.main_thread.tls, 20), 8) == (0, 0)
+    # The client draws only when the layer has a free frame slot.
+    text, _ = send(p, session, tipc(212, struct.pack("<Q", 0x1000)))
+    assert text == "vi2 session command 212 (free frame slots)(layer 0x1000)"
+    result, free = struct.unpack_from("<IQ", p.cpu.read(p.main_thread.tls, 20), 8)
+    assert (result, free) == (0, gfx.DisplaySession.FRAME_SLOTS)
+    assert free & 1
 
     text, _ = send(p, session, tipc(251, struct.pack("<Q", 0x1000) + b"default\0"))
     assert text == "vi2 session command 251 (attach layer)(layer 0x1000, 'default')"
