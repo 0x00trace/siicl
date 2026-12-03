@@ -59,7 +59,8 @@ BIND_GROUP_CONSTANT_BUFFER, BIND_GROUPS = 0x2410, 5  # 32 bytes apart: VALID 0, 
 # Compute methods.
 SEND_PCAS_A = 0x2B4  # QMD address >> 8
 SEND_SIGNALING_PCAS_B, SEND_SIGNALING_PCAS2_B = 0x2BC, 0x2C0
-LOAD_INLINE_QMD_DATA, QMD_WORDS = 0x320, 64
+SET_INLINE_QMD_ADDRESS_A, SET_INLINE_QMD_ADDRESS_B = 0x318, 0x31C  # where the inline QMD is kept, >> 8
+LOAD_INLINE_QMD_DATA, QMD_WORDS = 0x320, 64  # loading the last word launches the inline QMD
 PCAS2_SCHEDULES = {2, 3, 9, 10, 11}  # PCAS_ACTION values that launch the grid
 
 # Methods that only set state: stored, and not reported as unknown. Byte ranges, end excluded.
@@ -141,9 +142,41 @@ class Draw:
 
 
 @dataclass(frozen=True)
+class Qmd:
+    """What a compute launch's queue meta data (QMD, version 3) asks for."""
+
+    program: int  # GPU address of the program's first instruction (no program header)
+    grid: tuple[int, int, int]  # thread blocks
+    block: tuple[int, int, int]  # threads per block
+    shared_size: int  # bytes of shared memory per block
+    registers: int
+    cbufs: dict[int, tuple[int, int]]  # slot -> (GPU address, size)
+
+    @classmethod
+    def parse(cls, w: tuple[int, ...]) -> Qmd:
+        cbufs = {
+            i: ((w[33 + 2 * i] & 0xFF) << 32 | w[32 + 2 * i], (w[33 + 2 * i] >> 15) << 4)
+            for i in range(8)
+            if w[20] >> i & 1
+        }
+        return cls(
+            program=(w[49] & 0xFF) << 32 | w[48],
+            grid=(w[12], w[13] & 0xFFFF, w[14] & 0xFFFF),
+            block=(w[18] >> 16, w[19] & 0xFFFF, w[19] >> 16),
+            shared_size=w[17] & 0x3FFFF,
+            registers=w[20] >> 8 & 0x1FF,
+            cbufs=cbufs,
+        )
+
+
+@dataclass(frozen=True)
 class Dispatch:
-    qmd_address: int  # where the queue meta data was read from (0 when inline)
+    qmd_address: int  # where the queue meta data was read from, or where the inline QMD is kept
     qmd: tuple[int, ...]  # the inline QMD words the engine holds
+    inline: bool = False  # launched by loading the inline QMD: `qmd` is what runs
+    # The compute engine's registers at the launch (texture pools): live, so only good while the
+    # event is handled.
+    regs: dict[int, int] | None = field(default=None, compare=False, repr=False)
 
 
 class NullBackend:
@@ -369,6 +402,7 @@ class EngineCompute(MacroEngine):
         super().__init__(executor, klass)
         self.actions[SEND_SIGNALING_PCAS_B] = lambda v: self._dispatch() if v >> 1 & 1 else None
         self.actions[SEND_SIGNALING_PCAS2_B] = self._pcas2
+        self.actions[LOAD_INLINE_QMD_DATA + 4 * (QMD_WORDS - 1)] = lambda v: self._launch_inline()
 
     def _pcas2(self, value: int) -> None:
         action = value & 0xF
@@ -379,7 +413,12 @@ class EngineCompute(MacroEngine):
 
     def _dispatch(self) -> None:
         qmd = tuple(self.state(LOAD_INLINE_QMD_DATA + 4 * i) for i in range(QMD_WORDS))
-        self.executor.event(Dispatch(self.state(SEND_PCAS_A) << 8, qmd))
+        self.executor.event(Dispatch(self.state(SEND_PCAS_A) << 8, qmd, regs=self.regs))
+
+    def _launch_inline(self) -> None:
+        qmd = tuple(self.state(LOAD_INLINE_QMD_DATA + 4 * i) for i in range(QMD_WORDS))
+        address = (self.state(SET_INLINE_QMD_ADDRESS_A) << 32 | self.state(SET_INLINE_QMD_ADDRESS_B)) << 8
+        self.executor.event(Dispatch(address, qmd, inline=True, regs=self.regs))
 
 
 class EngineInline(Engine):

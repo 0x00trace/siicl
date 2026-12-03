@@ -208,6 +208,44 @@ def test_compute_schedules_dispatch_and_dependence_actions_are_counted():
     assert executor.stats() == "gpu: 0 clears, 0 draws, 1 dispatches, PCAS action 0xc x1"
 
 
+def qmd_words(program, grid, block, shared, registers, cbufs):
+    """Version-3 QMD words for a launch: `cbufs` maps slot -> (address, size)."""
+    words = [0] * gpu.QMD_WORDS
+    words[12], words[13], words[14] = grid
+    words[17] = shared
+    words[18] = block[0] << 16 | 0xFF30
+    words[19] = block[2] << 16 | block[1]
+    words[20] = registers << 8 | sum(1 << slot for slot in cbufs)
+    for slot, (address, size) in cbufs.items():
+        words[32 + 2 * slot] = address & 0xFFFF_FFFF
+        words[33 + 2 * slot] = (size >> 4) << 15 | address >> 32
+    words[48], words[49] = program & 0xFFFF_FFFF, program >> 32
+    return words
+
+
+def test_loading_the_last_inline_qmd_word_launches_it():
+    words = qmd_words(
+        0x12_3456_7800, (8, 4, 2), (16, 2, 1), 0x400, 32, {0: (0x10_0000_0100, 0x30), 3: (0x11_0000, 0x1000)}
+    )
+    executor, _ = run(
+        write(COMPUTE, gpu.SET_INLINE_QMD_ADDRESS_A, 0x1),
+        write(COMPUTE, gpu.SET_INLINE_QMD_ADDRESS_B, 0x1063_D0D0),
+        write(COMPUTE, gpu.LOAD_INLINE_QMD_DATA, *words[:40]),
+        write(COMPUTE, gpu.LOAD_INLINE_QMD_DATA + 4 * 40, *words[40:]),
+    )
+    (event,) = executor.backend.events
+    assert event.inline and event.qmd_address == 0x110_63D0_D000 and event.qmd == tuple(words)
+    assert gpu.Qmd.parse(event.qmd) == gpu.Qmd(
+        program=0x12_3456_7800,
+        grid=(8, 4, 2),
+        block=(16, 2, 1),
+        shared_size=0x400,
+        registers=32,
+        cbufs={0: (0x10_0000_0100, 0x30), 3: (0x11_0000, 0x1000)},
+    )
+    assert executor.stats() == "gpu: 0 clears, 0 draws, 1 dispatches"
+
+
 def test_unknown_methods_are_logged_once():
     executor, _ = run(write(THREE_D, 0x3000, 1), write(THREE_D, 0x3000, 2), write(COMPUTE, 0x3004, 3))
     assert executor.stats() == "gpu: 0 clears, 0 draws, 0 dispatches, new unknown methods 0xc797:0x3000 0xc7c0:0x3004"
