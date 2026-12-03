@@ -54,7 +54,7 @@ class Translation:
     local_size: tuple[int, int, int]
     step_limit: int
     mufu_log: bool
-    stage: str = "compute"  # compute or vertex
+    stage: str = "compute"  # compute, vertex or fragment
 
 
 def surfaces(instructions: list[sass.Instruction]) -> dict[tuple[int, int], tuple[str, int]]:
@@ -114,7 +114,7 @@ def translate_graphics(
     *,
     step_limit: int = DEFAULT_STEP_LIMIT,
 ) -> Translation:
-    """Translate a graphics program to a SPIR-V module of its stage. Only vertex programs so far.
+    """Translate a vertex or pixel program to a SPIR-V module of its stage.
 
     A vertex program reads generic attribute i as an Input vec4 of floats at Location i, and the vertex
     and instance id as the VertexIndex and InstanceIndex built-ins. It writes the position to the Position
@@ -122,14 +122,21 @@ def translate_graphics(
     Every varying the header's output map names is declared, written or not. Constant buffers and the
     status buffer are storage buffers as in compute programs, so the device needs
     vertexPipelineStoresAndAtomics.
+
+    A pixel program reads generic varying i as an Input vec4 of floats at Location i, declared for every
+    varying the header's input map names and decorated Flat or NoPerspective by the header's
+    interpolation kinds (constant or linear; perspective is SPIR-V's default). It reads the position as
+    FragCoord, whose w is 1/w as IPA gives it. At exit, as the hardware does, registers R0 onwards hold
+    the components of the colour targets the header's output map names, target by target, and the depth
+    follows one register after them: the shader stores them to an Output vec4 at Location t for target t
+    and to FragDepth. KILL is OpKill. Its storage buffers need fragmentStoresAndAtomics.
     """
-    if stage == "fragment":
-        # TODO(G8): pixel programs: IPA with the header's interpolation modes, colour targets and depth.
-        raise Unsupported("pixel programs are not translated yet")
-    if stage != "vertex":
+    if stage not in ("vertex", "fragment"):
         raise Unsupported(f"{stage} programs are not translated")
     if header.stage != stage:
         raise Unsupported(f"the header is of a {header.stage} program, not a {stage} program")
+    if stage == "fragment" and header.sample_mask:
+        raise Unsupported("a pixel program that writes the sample mask")
     return _Translator(instructions, None, step_limit, False, header=header, stage=stage).run()
 
 
@@ -203,12 +210,21 @@ class _Translator:
             self.bindings.append(b)
             self.images[handle] = (var, ty, dim)
         self.shared_words = self.info.shared_size // 4 if self.info else 0
-        if self.header is not None:
+        if self.stage == "vertex":
             if self.header.output_position:
                 self.attr_var("Output", "position")
             for i, mask in enumerate(self.header.outputs):
                 if mask:
                     self.attr_var("Output", i)
+        elif self.stage == "fragment":
+            for i, mask in enumerate(self.header.inputs):
+                if mask:
+                    self.attr_var("Input", i)
+            for t, mask in enumerate(self.header.targets):
+                if mask:
+                    self.attr_var("Output", t)
+            if self.header.depth:
+                self.attr_var("Output", "frag_depth")
         if self.shared_words:
             arr = m.array(self.u32, self.shared_words)
             self.shared = m.variable(m.pointer("Workgroup", arr), "Workgroup")
@@ -233,9 +249,10 @@ class _Translator:
             m = self.m
             builtin = {"position": "Position", "point_size": "PointSize"}
             builtin |= {"vertex_id": "VertexIndex", "instance_id": "InstanceIndex"}
+            builtin |= {"frag_coord": "FragCoord", "frag_depth": "FragDepth"}
             if attr in ("vertex_id", "instance_id"):
                 ty = self.i32
-            elif attr == "point_size":
+            elif attr in ("point_size", "frag_depth"):
                 ty = self.f32
             else:
                 ty = self.vec4f
@@ -243,11 +260,22 @@ class _Translator:
             if isinstance(attr, int):
                 m.decorate(var, "Location", attr)
                 m.name(var, f"{'in' if storage == 'Input' else 'out'}{attr}")
+                if storage == "Input" and self.stage == "fragment":
+                    decoration = self.interpolation(attr)
+                    if decoration:
+                        m.decorate(var, decoration)
             else:
                 m.decorate(var, "BuiltIn", spirv.BUILTIN[builtin[attr]])
             self.interface.append(var)
             self.attrs[key] = var
         return self.attrs[key]
+
+    def interpolation(self, i: int) -> str:
+        """The decoration of pixel input i from the header's interpolation kinds of its components."""
+        kinds = {kind for kind in self.header.interpolation[i] if kind}
+        if len(kinds) != 1:
+            raise Unsupported(f"pixel input {i} has the interpolation kinds {sorted(kinds)}")
+        return {"constant": "Flat", "linear": "NoPerspective", "perspective": ""}[kinds.pop()]
 
     def attr_pointer(self, storage: str, address: int) -> tuple[int, int]:
         """A pointer to the 32-bit attribute at a byte address, and the type it points to."""
@@ -258,6 +286,8 @@ class _Translator:
             var, k = self.attr_var(storage, (address - ATTR_GENERIC) // 16), address % 16 // 4
         elif storage == "Output" and ATTR_POSITION <= address < ATTR_GENERIC:
             var, k = self.attr_var(storage, "position"), (address - ATTR_POSITION) // 4
+        elif storage == "Input" and self.stage == "fragment" and ATTR_POSITION <= address < ATTR_GENERIC:
+            var, k = self.attr_var(storage, "frag_coord"), (address - ATTR_POSITION) // 4
         elif storage == "Output" and address == ATTR_POINT_SIZE:
             return self.attr_var(storage, "point_size"), self.f32
         elif storage == "Input" and address in (ATTR_VERTEX_ID, ATTR_INSTANCE_ID):
@@ -498,6 +528,8 @@ class _Translator:
         done = self.b("OpIEqual", self.v("OpLoad", self.u32, pc), self.u(EXIT_BLOCK))
         m.op("OpBranchConditional", done, merge, header)
         m.label(merge)
+        if self.stage == "fragment":
+            self._fragment_outputs()
         m.op("OpReturn")
         m.op("OpFunctionEnd")
         fn, entry = m.id(), m.id()
@@ -510,10 +542,29 @@ class _Translator:
             m.execution_mode(fn, "LocalSize", *self.info.local_size)
             local_size = self.info.local_size
         else:
-            m.entry_point(fn, "main", self.interface, model={"vertex": "Vertex"}[self.stage])
+            m.entry_point(fn, "main", self.interface, model={"vertex": "Vertex", "fragment": "Fragment"}[self.stage])
             local_size = (1, 1, 1)
+        if self.stage == "fragment":
+            m.execution_mode(fn, "OriginUpperLeft")
+            if self.header.depth:
+                m.execution_mode(fn, "DepthReplacing")
         m.execution_mode(fn, "SignedZeroInfNanPreserve", 32)
         return Translation(m.binary(), self.bindings, local_size, self.step_limit, self.log, self.stage)
+
+    def _fragment_outputs(self) -> None:
+        """Store the colour targets and depth from the registers that hold them at exit."""
+        m = self.m
+        reg = 0
+        for t, mask in enumerate(self.header.targets):
+            for c in range(4):
+                if mask >> c & 1:
+                    ptr = self.v("OpAccessChain", m.pointer("Output", self.f32), self.attr_var("Output", t), self.u(c))
+                    m.op("OpStore", ptr, self.v("OpBitcast", self.f32, self.load("R", reg)))
+                    reg += 1
+        if self.header.depth:
+            # The sample mask, when written, is in the register after the colours; depth is in the next one.
+            depth = self.v("OpBitcast", self.f32, self.load("R", reg + 1))
+            m.op("OpStore", self.attr_var("Output", "frag_depth"), depth)
 
     def status_word(self, index: int) -> int:
         m = self.m
@@ -616,6 +667,21 @@ def _exit(t: _Translator, ins: sass.Instruction, index: int) -> bool:
     nxt = t.u(index + 1 if index + 1 < len(t.ins) else EXIT_BLOCK)
     t.m.op("OpStore", t.var("pc", 0), t.sel(t.cond(ins), t.u(EXIT_BLOCK), nxt))
     return True
+
+
+@_control("KILL")
+def _kill(t: _Translator, ins: sass.Instruction, index: int) -> bool:
+    _mods(ins)
+    if t.stage != "fragment":
+        raise Unsupported(f"KILL in a {t.stage} program")
+    m = t.m
+    cond, then, after = t.cond(ins), m.id(), m.id()
+    m.op("OpSelectionMerge", after, 0)
+    m.op("OpBranchConditional", cond, then, after)
+    m.label(then)
+    m.op("OpKill")
+    m.label(after)
+    return False
 
 
 @_control("BSSY", "BSYNC", "BREAK", "WARPSYNC", "NOP", "DEPBAR")
@@ -1018,6 +1084,29 @@ def _ast(t: _Translator, ins: sass.Instruction) -> None:
         ptr, ty = t.attr_pointer("Output", a.value + 4 * k)
         value = t.u(0) if sass._is_zero_reg(data) else t.load("R", data.value + k)
         t.m.op("OpStore", ptr, t.v("OpBitcast", ty, value))
+
+
+@_rule("IPA")
+def _ipa(t: _Translator, ins: sass.Instruction) -> None:
+    freq, loc = ins.mods
+    if t.stage != "fragment":
+        raise Unsupported(f"IPA in a {t.stage} program")
+    if freq not in ("PASS", "CONSTANT") or loc:
+        raise Unsupported(f"IPA.{'.'.join(m for m in ins.mods if m)}")
+    if len(ins.operands) != 2:
+        raise Unsupported("IPA with an offset register or a predicate output")
+    d, a = ins.operands
+    if ATTR_GENERIC <= a.value < ATTR_GENERIC + 16 * ATTR_GENERIC_COUNT:
+        i, k = (a.value - ATTR_GENERIC) // 16, a.value % 16 // 4
+        kind = t.header.interpolation[i][k]
+        if not kind:
+            raise Unsupported(f"pixel input {i} component {k} is not in the header's input map")
+        if freq == "CONSTANT" and kind != "constant":
+            raise Unsupported(f"IPA.CONSTANT of a {kind} input")
+    elif not (ATTR_POSITION <= a.value < ATTR_GENERIC and freq == "PASS"):
+        raise Unsupported(f"IPA.{freq} of attribute {a.value:#x}")
+    ptr, ty = t.attr_pointer("Input", a.value)
+    t.dst(d, t.v("OpBitcast", t.u32, t.v("OpLoad", ty, ptr)))
 
 
 _LDC_SIZE = {"U8": (1, False), "S8": (1, True), "U16": (2, False), "S16": (2, True), "": (4, False), "64": (8, False)}

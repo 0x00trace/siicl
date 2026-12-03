@@ -1,10 +1,10 @@
-"""Graphics program headers and the translation of vertex programs, on synthetic programs."""
+"""Graphics program headers and the translation of vertex and pixel programs, on synthetic programs."""
 
 import struct
 
 import pytest
 
-from siicl import sass, translate
+from siicl import sass, spirv, translate
 from siicl.nvshader import GraphicsHeader, ShaderError
 from tests.sassasm import bra_self, exit_, program
 from tests.test_translate import validate
@@ -130,9 +130,116 @@ def test_unsupported_attributes(lines):
         translate.translate_graphics(instructions(lines), GraphicsHeader.parse(HEADER), "vertex")
 
 
-def test_pixel_programs_are_not_translated_yet():
-    header = GraphicsHeader.parse(pixel_header({0: 0xAA}, 0xF, 0))
-    with pytest.raises(translate.Unsupported, match="pixel"):
-        translate.translate_graphics(instructions([exit_(), bra_self(1)]), header, "fragment")
+def ipa(d: int, attr: int, freq: str = "PASS", guard: int = 7, guard_text: str = ""):
+    f = {"PASS": 0, "CONSTANT": 1}[freq]
+    return (f"{guard_text}IPA.{freq} R{d}, a[{attr:#x}]", 0x326, {16: d, 32: 0xFF, 64: attr >> 2, 78: f, 81: 7}, guard)
+
+
+def kill(guard: int = 7, guard_text: str = ""):
+    return (f"{guard_text}KILL", 0x95B, {87: 7}, guard)
+
+
+def spirv_ops(binary: bytes) -> list[tuple[int, tuple[int, ...]]]:
+    """The instructions of a SPIR-V module as (opcode, operand words)."""
+    words = struct.unpack(f"<{len(binary) // 4}I", binary)
+    out, i = [], 5
+    while i < len(words):
+        count = words[i] >> 16
+        out.append((words[i] & 0xFFFF, words[i + 1 : i + count]))
+        i += count
+    return out
+
+
+def interface(binary: bytes) -> dict[tuple[str, int], set[str]]:
+    """The decorations of each Input and Output variable with a Location, by (storage, location)."""
+    ops = spirv_ops(binary)
+    storage = {w[1]: {1: "Input", 3: "Output"}.get(w[2]) for op, w in ops if op == 59}
+    names = {v: k for k, v in spirv.DECORATION.items()}
+    decorations: dict[int, dict[str, tuple[int, ...]]] = {}
+    for op, w in ops:
+        if op == 71:
+            decorations.setdefault(w[0], {})[names[w[1]]] = w[2:]
+    return {
+        (storage[var], d["Location"][0]): set(d) - {"Location"}
+        for var, d in decorations.items()
+        if "Location" in d and storage.get(var)
+    }
+
+
+def execution_modes(binary: bytes) -> set[str]:
+    names = {v: k for k, v in spirv.EXECUTION_MODE.items()}
+    return {names[w[1]] for op, w in spirv_ops(binary) if op == 16}
+
+
+# A perspective varying to colour target 0.
+VARYING = [*(ipa(k, 0x80 + 4 * k) for k in range(4)), exit_(), bra_self(5)]
+
+# Input 0 perspective, input 1 flat and input 2 linear (x and y), and the position's w, to target 0.
+KINDS = [ipa(0, 0x80), ipa(1, 0x94, "CONSTANT"), ipa(2, 0xA4), ipa(3, 0x7C), exit_(), bra_self(5)]
+KINDS_HEADER = {0: 0xAA, 1: 0x55, 2: 0x0F}
+
+# The position's x, y and w to target 0, and its z to depth, which follows a register after the colours.
+FRAG_COORD = [ipa(0, 0x70), ipa(1, 0x74), ipa(3, 0x7C), ipa(5, 0x78), exit_(), bra_self(5)]
+
+# Discard unless P0, and discard unconditionally on a branch that skips it.
+DISCARD = [
+    kill(0x8, "@!P0 "),
+    ("@P0 BRA 0x30", 0x947, {32: 0x10, 87: 7}, 0),
+    kill(),
+    *(ipa(k, 0x80 + 4 * k) for k in range(4)),
+    exit_(),
+    bra_self(8),
+]
+
+
+@pytest.mark.parametrize(
+    ("lines", "kinds", "special"),
+    [(VARYING, {0: 0xAA}, 0), (KINDS, KINDS_HEADER, 0), (FRAG_COORD, {}, 0b10), (DISCARD, {0: 0xAA}, 0)],
+    ids=["varying", "flat-and-linear", "frag-coord-and-depth", "discard"],
+)
+def test_pixel_program_is_valid_spirv(lines, kinds, special, tmp_path):
+    header = GraphicsHeader.parse(pixel_header(kinds, 0xF, special))
+    tr = translate.translate_graphics(instructions(lines), header, "fragment")
+    assert tr.stage == "fragment"
+    validate(tr, tmp_path)
+    modes = execution_modes(tr.spirv)
+    assert "OriginUpperLeft" in modes and ("DepthReplacing" in modes) == bool(special)
+
+
+def test_pixel_interface():
+    header = GraphicsHeader.parse(pixel_header(KINDS_HEADER, 0xF, 0))
+    tr = translate.translate_graphics(instructions(KINDS), header, "fragment")
+    assert interface(tr.spirv) == {
+        ("Input", 0): set(),
+        ("Input", 1): {"Flat"},
+        ("Input", 2): {"NoPerspective"},
+        ("Output", 0): set(),
+    }
+
+
+@pytest.mark.parametrize(
+    ("lines", "kinds", "special", "match"),
+    [
+        ([ipa(0, 0x80, "CONSTANT"), exit_(), bra_self(2)], {0: 0xAA}, 0, "CONSTANT of a perspective"),
+        ([ipa(0, 0x84), exit_(), bra_self(2)], {0: 0x03}, 0, "not in the header"),
+        ([ipa(0, 0x80), exit_(), bra_self(2)], {0: 0x9A}, 0, "interpolation kinds"),
+        ([ipa(0, 0x3FC), exit_(), bra_self(2)], {}, 0, "attribute 0x3fc"),
+        ([ald(0, 0x80), exit_(), bra_self(2)], {}, 0, "ALD"),
+        ([exit_(), bra_self(1)], {}, 0b01, "sample mask"),
+    ],
+    ids=["constant of perspective", "unmapped component", "mixed kinds", "front face", "ald", "sample mask"],
+)
+def test_unsupported_pixel_forms(lines, kinds, special, match):
+    header = GraphicsHeader.parse(pixel_header(kinds, 0xF, special))
+    with pytest.raises(translate.Unsupported, match=match):
+        translate.translate_graphics(instructions(lines), header, "fragment")
+
+
+def test_stage_must_match_header():
+    pixel = GraphicsHeader.parse(pixel_header({0: 0xAA}, 0xF, 0))
     with pytest.raises(translate.Unsupported, match="header"):
-        translate.translate_graphics(instructions([exit_(), bra_self(1)]), header, "vertex")
+        translate.translate_graphics(instructions([exit_(), bra_self(1)]), pixel, "vertex")
+    vertex = GraphicsHeader.parse(HEADER)
+    for lines in ([ipa(0, 0x80), exit_(), bra_self(2)], [kill(), exit_(), bra_self(2)]):
+        with pytest.raises(translate.Unsupported, match="in a vertex program"):
+            translate.translate_graphics(instructions(lines), vertex, "vertex")
