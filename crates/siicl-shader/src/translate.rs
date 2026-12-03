@@ -61,7 +61,9 @@
 //! - The translation of `FFMA` relies on the driver fusing `Fma`, which Vulkan doesn't require.
 //! - The loop costs speed. The aim of this first translation is correct results that can be checked, not performance.
 //! - SPIR-V allows an `OpSwitch` at most 16,383 cases, so a program of more basic blocks raises `Unsupported`.
+//! - An `OpEntryPoint` lists at most 65,530 interface variables, so a program with more textures, inputs and outputs raises `Unsupported`.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use crate::nvshader::{ComputeInfo, GraphicsHeader};
@@ -85,6 +87,10 @@ pub const DEFAULT_STEP_LIMIT: u32 = 1_000_000;
 /// The most basic blocks the dispatch switch can hold: SPIR-V's universal limits allow an
 /// `OpSwitch` 16,383 (literal, label) pairs.
 pub const MAX_BLOCKS: usize = 16_383;
+
+/// The most variables the entry point can list: an `OpEntryPoint` has a word for its first, its
+/// execution model, its function and two for "main", and at most 0xFFFF words.
+pub const MAX_INTERFACE: usize = 0xFFFF - 5;
 /// Status bit: a thread stopped at the step limit.
 pub const STATUS_STEP_LIMIT: u32 = 1;
 /// Status bit: a value traced at translation (texture handle, offset) differed.
@@ -909,8 +915,11 @@ struct Translator<'a> {
     blocks: Vec<u32>,
     /// The status buffer.
     status: u32,
-    /// (bank, offset, offset2, dim, shadow) -> (variable, sampled image type, image type).
+    /// (bank, offset, offset2, dim, shadow) -> (variable, sampled image type, image type), in the
+    /// order Python's dict keeps them.
     textures: Vec<(TextureUse, (u32, u32, u32))>,
+    /// The index of each key of `textures`, which a texture instruction looks up as Python's dict.
+    texture_index: HashMap<TextureUse, usize>,
     shared_words: u32,
     /// The Workgroup array of shared memory, 0 when the program has none.
     shared: u32,
@@ -978,6 +987,7 @@ impl<'a> Translator<'a> {
             blocks: Vec::new(),
             status: 0,
             textures: Vec::new(),
+            texture_index: HashMap::new(),
             shared_words: 0,
             shared: 0,
             index: 0,
@@ -1458,6 +1468,7 @@ impl Translator<'_> {
             self.images.push((handle, (var, ty, dim)));
         }
         self.textures.clear();
+        self.texture_index.clear();
         for key in textures(self.ins)? {
             let (bank, offset, offset2, dim, shadow) = key;
             let (image_dim, arrayed) = lookup(&TEX_IMAGE, dim)
@@ -1497,9 +1508,12 @@ impl Translator<'_> {
             self.m.name(var, &name);
             self.interface.push(var);
             self.bindings.push(b);
-            match self.textures.iter_mut().find(|(k, _)| *k == key) {
-                Some(entry) => entry.1 = (var, ty, image),
-                None => self.textures.push((key, (var, ty, image))),
+            match self.texture_index.get(&key) {
+                Some(&i) => self.textures[i].1 = (var, ty, image),
+                None => {
+                    self.texture_index.insert(key, self.textures.len());
+                    self.textures.push((key, (var, ty, image)));
+                }
             }
         }
         self.shared_words = self.info.map_or(0, |i| i.shared_size / 4);
@@ -1978,6 +1992,12 @@ impl Translator<'_> {
         code.extend_from_slice(&body);
         self.m.code = code;
         self.m.name(function, "main");
+        if self.interface.len() > MAX_INTERFACE {
+            return Err(Error::unsupported(format!(
+                "{} interface variables, more than one entry point holds ({MAX_INTERFACE})",
+                self.interface.len()
+            )));
+        }
         let local_size = match (self.stage, self.info) {
             ("compute", Some(info)) => {
                 self.m.entry_point(

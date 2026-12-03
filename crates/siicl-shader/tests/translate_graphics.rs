@@ -1680,3 +1680,34 @@ fn texture_offset_computed_at_run_time_is_unsupported() {
          at run time",
     );
 }
+
+/// A pixel program of `n` texture uses of distinct handles and dimensions; with its two other
+/// variables its interface lists `n + 2`.
+fn many_textures(n: u32) -> Vec<Instruction> {
+    let dims = ["1D", "2D", "3D", "CUBE"];
+    texture_program(
+        (0..n)
+            .map(|k| {
+                tex("TEX", 0, 4, 5, 255, k / 4 * 4)
+                    .dim(dims[k as usize % 4])
+                    .mask(0x1)
+                    .line()
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn interface_up_to_the_entry_point_limit() {
+    let tr = graphics(&many_textures(65528), &fragment_header(), "fragment").unwrap();
+    validate(&tr.spirv);
+}
+
+#[test]
+fn too_many_interface_variables_for_one_entry_point() {
+    assert_err(
+        graphics(&many_textures(65529), &fragment_header(), "fragment"),
+        "Unsupported",
+        "65531 interface variables, more than one entry point holds (65530)",
+    );
+}

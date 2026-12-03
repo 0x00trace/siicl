@@ -25,6 +25,9 @@ DEFAULT_STEP_LIMIT = 1_000_000  # basic blocks per thread
 # The most basic blocks the dispatch switch can hold: SPIR-V's universal limits allow an OpSwitch 16,383
 # (literal, label) pairs.
 MAX_BLOCKS = 16383
+# The most variables the entry point can list: an OpEntryPoint has a word for its first, its execution
+# model, its function and two for "main", and at most 0xFFFF words.
+MAX_INTERFACE = 0xFFFF - 5
 STATUS_STEP_LIMIT = 1  # status bit: a thread stopped at the step limit
 STATUS_TRACED = 2  # status bit: a value traced at translation (texture handle, offset) differed
 STATUS_BRX = 4  # status bit: a BRX went to an address that is not one of its jump table's targets
@@ -849,6 +852,10 @@ class _Translator:
         head += spirv._encode(spirv.OPS["OpLabel"], [entry])
         m.code = head + self.vars + body
         m.name(fn, "main")
+        if len(self.interface) > MAX_INTERFACE:
+            raise Unsupported(
+                f"{len(self.interface)} interface variables, more than one entry point holds ({MAX_INTERFACE})"
+            )
         if self.stage == "compute":
             m.entry_point(fn, "main", self.interface)
             m.execution_mode(fn, "LocalSize", *self.info.local_size)

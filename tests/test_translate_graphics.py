@@ -652,3 +652,15 @@ def test_texture_offset_computed_at_run_time_is_unsupported():
     header = GraphicsHeader.parse(pixel_header({}, 0xF, 0))
     with pytest.raises(translate.Unsupported, match="offset computed at run time"):
         translate.translate_graphics(texture_program(*lines), header, "fragment")
+
+
+def test_too_many_interface_variables_for_one_entry_point():
+    # Texture uses of distinct handles and dimensions, with the program's two other variables one more
+    # than an OpEntryPoint lists.
+    dims = ("1D", "2D", "3D", "CUBE")
+    lines = [tex("TEX", 0, 4, 5, 255, k // 4 * 4, dim=dims[k % 4], mask=0x1) for k in range(65529)]
+    header = GraphicsHeader.parse(pixel_header({}, 0xF, 0))
+    with pytest.raises(
+        translate.Unsupported, match=r"^65531 interface variables, more than one entry point holds \(65530\)$"
+    ):
+        translate.translate_graphics(texture_program(*lines), header, "fragment")

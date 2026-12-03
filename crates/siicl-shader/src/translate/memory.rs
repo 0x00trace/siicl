@@ -506,9 +506,8 @@ impl Translator<'_> {
         let dim = at(ins.operands(), -2)?;
         let shadow = ins.mods().contains(&"DC");
         let found = text_value(dim).and_then(|name| {
-            self.textures
-                .iter()
-                .find(|(key, _)| *key == (h.bank, h.offset, h.offset2, name, shadow))
+            let key = (h.bank, h.offset, h.offset2, name, shadow);
+            self.texture_index.get(&key).map(|&i| &self.textures[i])
         });
         let Some(&((_, _, _, name, _), (var, ty, image))) = found else {
             return Err(Error::new(
