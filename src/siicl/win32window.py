@@ -28,6 +28,7 @@ from siicl.window import rgba_to_pixels
 
 # Messages, styles and other constants (WinUser.h, WinGDI.h).
 WM_DESTROY, WM_PAINT, WM_CLOSE, WM_ERASEBKGND = 0x0002, 0x000F, 0x0010, 0x0014
+WM_DPICHANGED = 0x02E0
 WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0100, 0x0101, 0x0104, 0x0105
 PM_REMOVE = 1
 WS_OVERLAPPEDWINDOW = 0x00CF0000
@@ -177,6 +178,15 @@ class _Api:
         if aware is not None:
             aware.restype, aware.argtypes = W.BOOL, [c_ssize_t]
             aware(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+        # Windows 10 1607 and later: a window's frame at its own monitor's DPI.
+        self.AdjustWindowRectExForDpi = getattr(user32, "AdjustWindowRectExForDpi", None)
+        self.GetDpiForWindow = getattr(user32, "GetDpiForWindow", None)
+        if self.AdjustWindowRectExForDpi is not None and self.GetDpiForWindow is not None:
+            self.AdjustWindowRectExForDpi.restype = W.BOOL
+            self.AdjustWindowRectExForDpi.argtypes = [POINTER(W.RECT), W.DWORD, W.BOOL, W.DWORD, c_uint]
+            self.GetDpiForWindow.restype, self.GetDpiForWindow.argtypes = c_uint, [W.HWND]
+        else:
+            self.AdjustWindowRectExForDpi = self.GetDpiForWindow = None
         self.instance = self.GetModuleHandleW(None)
         self.proc = _WNDPROC(_window_proc)  # kept here, so the callback outlives every window
         wc = WNDCLASSEXW()
@@ -210,6 +220,7 @@ class Window:
         self.closed = False
         self.frame: tuple[int, int, C.Array] | None = None  # the last image shown, for WM_PAINT
         self.events: list[tuple[str, int]] = []
+        self.handle = None
         outer = self._outer_size(width, height)
         self.handle = api.CreateWindowExW(
             0,
@@ -227,14 +238,26 @@ class Window:
         if not self.handle:
             raise OSError(C.get_last_error(), "CreateWindowExW failed")
         _windows[self.handle] = self
+        if api.GetDpiForWindow is not None:  # now that it is on a monitor: its frame at that monitor's DPI
+            self._resize(width, height)
         api.ShowWindow(self.handle, SW_SHOW)
         api.UpdateWindow(self.handle)
 
     def _outer_size(self, width: int, height: int) -> tuple[int, int]:
-        """The size of a window whose client area is width x height."""
+        """The size of a window whose client area is width x height, at the DPI of the window's monitor
+        once it has one."""
         rect = W.RECT(0, 0, width, height)
-        self.api.AdjustWindowRectEx(byref(rect), WS_OVERLAPPEDWINDOW, False, 0)
+        if self.handle and self.api.GetDpiForWindow is not None:
+            dpi = self.api.GetDpiForWindow(self.handle)
+            self.api.AdjustWindowRectExForDpi(byref(rect), WS_OVERLAPPEDWINDOW, False, 0, dpi)
+        else:
+            self.api.AdjustWindowRectEx(byref(rect), WS_OVERLAPPEDWINDOW, False, 0)
         return rect.right - rect.left, rect.bottom - rect.top
+
+    def _resize(self, width: int, height: int) -> None:
+        """Give the window a client area of width x height."""
+        flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+        self.api.SetWindowPos(self.handle, None, 0, 0, *self._outer_size(width, height), flags)
 
     def on_message(self, message: int, wparam: int) -> int | None:
         """Handle a message the window procedure received; None leaves it to DefWindowProc."""
@@ -243,6 +266,9 @@ class Window:
             dc = self.api.BeginPaint(self.handle, byref(ps))
             self._blit(dc)
             self.api.EndPaint(self.handle, byref(ps))
+            return 0
+        if message == WM_DPICHANGED:  # moved to a monitor of another DPI: the same client area there
+            self._resize(self.width, self.height)
             return 0
         if message == WM_ERASEBKGND and self.frame is not None:
             return 1  # the frame covers the window: erasing first only flickers
@@ -267,9 +293,7 @@ class Window:
         if self.closed or len(rgba) < width * height * 4:
             return False
         if (width, height) != (self.width, self.height):
-            self.api.SetWindowPos(
-                self.handle, None, 0, 0, *self._outer_size(width, height), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
-            )
+            self._resize(width, height)
             self.width, self.height = width, height
         data = rgba_to_pixels(rgba[: width * height * 4])
         self.frame = (width, height, C.create_string_buffer(data, len(data)))

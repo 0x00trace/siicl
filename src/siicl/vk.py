@@ -792,6 +792,8 @@ class Gpu:
         d = self.driver_version
         if self.vendor == 0x10DE:  # NVIDIA: 10 bits major, 8 minor, 8 secondary, 6 tertiary
             driver = f"{d >> 22}.{d >> 14 & 0xFF:02d}"
+        elif self.vendor == 0x8086 and paths.WINDOWS:  # Intel on Windows: 18 bits major, 14 minor
+            driver = f"{d >> 14}.{d & 0x3FFF}"
         else:
             driver = f"{d >> 22}.{d >> 12 & 0x3FF}.{d & 0xFFF}"
         return f"{self.name}, {api}, driver {driver}"
