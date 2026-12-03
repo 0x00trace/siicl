@@ -197,6 +197,11 @@ def test_details_reads_a_wrapped_line_that_starts_with_a_number_as_text():
     }
 
 
+def test_details_reads_an_older_status_note_as_one_paragraph():
+    doc = "## Milestone 0: groundwork\n\nStatus: stage 1 is done. On the sample, it reads.\n\nSpeed is no goal.\n"
+    assert roadmap.details(doc).progress == {0: "It reads."}
+
+
 def test_details_reads_what_parse_refuses():
     assert roadmap.details(DOC.replace("| Planned |", "| Started |")).cells[(1, 1)]["Status"] == "Started"
     assert roadmap.details("") == roadmap.Details({}, {}, {})

@@ -1088,7 +1088,7 @@ th {
 }
 
 .update ins {
-  text-decoration: underline 1.5px color-mix(in srgb, var(--done) 80%, transparent);
+  text-decoration: underline 1.5px var(--done);
   text-underline-offset: 4px;
 }
 

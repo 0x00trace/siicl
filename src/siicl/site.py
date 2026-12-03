@@ -308,12 +308,12 @@ def _account(note: str) -> str:
 
 def _same_note(a: tuple[int, str], b: tuple[int, str]) -> bool:
     """Whether two progress notes say the same thing: a change of case, spacing or paragraph breaks is not an
-    advance, nor is moving sentences within the note, nor a new summary over the same account."""
+    advance, nor is moving or repeating sentences within the note, nor a new summary over the same account."""
     if a[0] != b[0]:
         return False
     text, told, account = (
         [" ".join(note.split()).casefold() for _, note in (a, b)],
-        [sorted(_norm(s) for p in note.split("\n\n") for s in sentences(p)) for _, note in (a, b)],
+        [{_norm(s) for p in note.split("\n\n") for s in sentences(p)} for _, note in (a, b)],
         [_account(note) for _, note in (a, b)],
     )
     return text[0] == text[1] or told[0] == told[1] or account[0] == account[1]

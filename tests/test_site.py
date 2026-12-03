@@ -302,8 +302,10 @@ def test_moving_sentences_between_summary_and_account_is_no_advance(tmp_path):
     r.commit("feat: start (#1)", {"docs/roadmap.md": doc("it starts. It draws.\n\nThe game starts.")})
     r.commit("docs: move a sentence (#2)", {"docs/roadmap.md": doc("it starts.\n\nIt draws. The game starts.")})
     r.commit("docs: move one back (#3)", {"docs/roadmap.md": doc("it starts. The game starts.\n\nIt draws.")})
+    # A sentence of the account repeated in the summary is no advance either.
+    r.commit("docs: repeat one (#4)", {"docs/roadmap.md": doc("it starts. It draws.\n\nThe game starts. It draws.")})
     progress = site.history(r.root)["progress"]
-    assert [(p["pr"], p["text"]) for p in progress] == [(1, "It starts. The game starts.\n\nIt draws.")]
+    assert [(p["pr"], p["text"]) for p in progress] == [(1, "It starts. It draws.\n\nThe game starts. It draws.")]
 
 
 def test_finishing_a_milestone_takes_its_new_summary_over_the_same_account(tmp_path):

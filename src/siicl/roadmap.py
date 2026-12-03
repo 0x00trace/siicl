@@ -106,7 +106,8 @@ def note_text(paragraphs: list[str]) -> str | None:
     """A progress note as plain text, or None when its first paragraph says nothing about the sample.
 
     The note is its progress paragraph (see sample_text), which sums up how far the boot gets, and the
-    paragraphs after it up to the next heading, table or list, which give the account. Each paragraph is on one
+    paragraphs after it up to the next heading, table or list, which give the account. A note in the older form
+    is its Status: paragraph alone. Each paragraph is on one
     line, and a blank line separates them.
     """
     summary = sample_text(paragraphs[0])
@@ -147,6 +148,9 @@ def details(text: str) -> Details:
                 continue
             note.append(" ".join(paragraph))
             paragraph = None
+            # The older form's note is its Status: paragraph alone.
+            if note[0].startswith(STATUS_LEAD):
+                finish_note()
         if note is not None:
             if not line.strip():
                 continue
