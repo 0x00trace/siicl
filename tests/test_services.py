@@ -348,6 +348,9 @@ def test_the_supervisor_hands_the_camera_library_a_session_with_no_camera_connec
     assert isinstance(event, ReadableEvent) and not event.signaled
     _, msg = send(p, services.Session(camera), cmif(29, bytes(40) + struct.pack("<Q", 1)))
     assert response(msg)[0] == gfx.RESULT_NO_CAMERA_DEVICE
+    text, msg = send(p, services.Session(camera), cmif(4, struct.pack("<Q", 1)))
+    assert text == "camera UserInterface command 4 (close)(client 1)"
+    assert response(msg)[0] == 0
     send(p, supervisor, tipc(603))
     assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 16), 8) == (0,)
 
@@ -650,4 +653,12 @@ def test_beginning_to_use_the_camera_resource_is_answered_with_success():
     session = services.Session(applet.CommonStateGetter(p))
     text, msg = send(p, session, cmif(650))
     assert text.startswith("applet ICommonStateGetter BeginUsingCameraResource")
+    assert response(msg)[0] == 0
+
+
+def test_ending_use_of_the_camera_resource_is_answered_with_success():
+    p = process()
+    session = services.Session(applet.CommonStateGetter(p))
+    text, msg = send(p, session, cmif(651))
+    assert text.startswith("applet ICommonStateGetter EndUsingCameraResource")
     assert response(msg)[0] == 0

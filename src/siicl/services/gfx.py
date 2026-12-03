@@ -194,6 +194,13 @@ class CameraUserInterface(Service):
         call.push("Q", 1)
         return 0
 
+    @command(4, "command 4 (close)")
+    def Close(self, call: Call) -> int:
+        """`nn::camera::Finalize` sends the client's number from command 3 and reads only the result."""
+        (client,) = call.args("Q")
+        call.note(f"client {client}")
+        return 0
+
     @command(21, "command 21 (device connection event)")
     def GetDeviceConnectionChangedEvent(self, call: Call) -> int:
         """`nn::camera::GetDeviceConnectionChangedEvent` sends the client's number from command 3 and attaches
