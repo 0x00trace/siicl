@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="526" viewBox="0 0 880 526" role="img" aria-labelledby="title desc">
   <title id="title">Roadmap to parity with the console</title>
-  <desc id="desc">12 of 38 stages done. In progress: milestone 1, stage 5 (GPU commands and the first frame); milestone 2, stage 1 (Graphics shaders); milestone 2, stage 2 (Textures and surfaces); milestone 2, stage 3 (The 3D engine); milestone 2, stage 4 (Presentation); milestone 3, stage 1 (Input); milestone 3, stage 2 (Save data); milestone 4, stage 5 (Native Windows). Milestone 0, Groundwork: 5 of 5 stages done. Milestone 1, The first frame: 4 of 5 stages done, 1 in progress. Milestone 2, The title screen: 0 of 5 stages done, 4 in progress. Milestone 3, In game: 0 of 5 stages done, 2 in progress. Milestone 4, Real time: 3 of 7 stages done, 1 in progress. Milestone 5, The whole game: 0 of 5 stages done. Milestone 6, Parity with the console: 0 of 6 stages done.</desc>
+  <desc id="desc">12 of 40 stages done. In progress: milestone 1, stage 5 (GPU commands and the first frame); milestone 2, stage 1 (Graphics shaders); milestone 2, stage 2 (Textures and surfaces); milestone 2, stage 3 (The 3D engine); milestone 2, stage 4 (Presentation); milestone 3, stage 1 (Input); milestone 3, stage 2 (Save data); milestone 4, stage 5 (Native Windows). Milestone 0, Groundwork: 5 of 5 stages done. Milestone 1, The first frame: 4 of 5 stages done, 1 in progress. Milestone 2, The title screen: 0 of 5 stages done, 4 in progress. Milestone 3, In game: 0 of 5 stages done, 2 in progress. Milestone 4, Real time: 3 of 9 stages done, 1 in progress. Milestone 5, The whole game: 0 of 5 stages done. Milestone 6, Parity with the console: 0 of 6 stages done.</desc>
   <style>
 svg { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
 .surface { fill: #ffffff; stroke: rgba(11, 11, 11, 0.10); }
@@ -23,7 +23,7 @@ svg { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
   </style>
   <rect class="surface" x="0.5" y="0.5" width="879" height="525" rx="8"/>
   <text x="24" y="40" class="ink" font-size="16" font-weight="600">Roadmap to parity with the console</text>
-  <text x="24" y="62" class="ink2" font-size="13">12 of 38 stages done. In progress: milestone 1, stage 5 (GPU commands and the first frame); milestone 2, stage 1 (Graphics shaders); milestone 2, stage 2 (Textures and surfaces); milestone 2, stage 3 (The 3D engine); milestone 2, stage 4 (Presentation); milestone 3, stage 1 (Input); milestone 3, stage 2 (Save data); milestone 4, stage 5 (Native Windows).</text>
+  <text x="24" y="62" class="ink2" font-size="13">12 of 40 stages done. In progress: milestone 1, stage 5 (GPU commands and the first frame); milestone 2, stage 1 (Graphics shaders); milestone 2, stage 2 (Textures and surfaces); milestone 2, stage 3 (The 3D engine); milestone 2, stage 4 (Presentation); milestone 3, stage 1 (Input); milestone 3, stage 2 (Save data); milestone 4, stage 5 (Native Windows).</text>
   <rect x="24" y="80" width="12" height="12" rx="3" class="done"/>
   <text x="42" y="90.5" class="ink2" font-size="12">Done</text>
   <rect x="89" y="80" width="12" height="12" rx="3" class="progress"/>
@@ -149,41 +149,51 @@ svg { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
   <text x="44" y="362.5" class="ink" font-size="13" font-weight="500">Real time</text>
   <g class="seg">
     <title>Milestone 4, stage 1: A C library for dynarmic. Done.</title>
-    <rect class="hit" x="267.0" y="342" width="70.6" height="32"/>
-    <rect class="mark done" x="268.0" y="346" width="68.6" height="24" rx="4"/>
+    <rect class="hit" x="267.0" y="342" width="54.9" height="32"/>
+    <rect class="mark done" x="268.0" y="346" width="52.9" height="24" rx="4"/>
   </g>
   <g class="seg">
     <title>Milestone 4, stage 2: The missing instructions. Done.</title>
-    <rect class="hit" x="337.6" y="342" width="70.6" height="32"/>
-    <rect class="mark done" x="338.6" y="346" width="68.6" height="24" rx="4"/>
+    <rect class="hit" x="321.9" y="342" width="54.9" height="32"/>
+    <rect class="mark done" x="322.9" y="346" width="52.9" height="24" rx="4"/>
   </g>
   <g class="seg">
     <title>Milestone 4, stage 3: The backend for siicl boot. Done.</title>
-    <rect class="hit" x="408.1" y="342" width="70.6" height="32"/>
-    <rect class="mark done" x="409.1" y="346" width="68.6" height="24" rx="4"/>
+    <rect class="hit" x="376.8" y="342" width="54.9" height="32"/>
+    <rect class="mark done" x="377.8" y="346" width="52.9" height="24" rx="4"/>
   </g>
   <g class="seg">
     <title>Milestone 4, stage 4: Parallel cores and real time. Planned.</title>
-    <rect class="hit" x="478.7" y="342" width="70.6" height="32"/>
-    <rect class="mark planned" x="479.7" y="346" width="68.6" height="24" rx="4"/>
+    <rect class="hit" x="431.7" y="342" width="54.9" height="32"/>
+    <rect class="mark planned" x="432.7" y="346" width="52.9" height="24" rx="4"/>
   </g>
   <g class="seg">
     <title>Milestone 4, stage 5: Native Windows. In progress.</title>
-    <rect class="hit" x="549.3" y="342" width="70.6" height="32"/>
-    <rect class="mark progress" x="550.3" y="346" width="68.6" height="24" rx="4"/>
+    <rect class="hit" x="486.6" y="342" width="54.9" height="32"/>
+    <rect class="mark progress" x="487.6" y="346" width="52.9" height="24" rx="4"/>
   </g>
   <g class="seg">
-    <title>Milestone 4, stage 6: GPU speed. Planned.</title>
-    <rect class="hit" x="619.9" y="342" width="70.6" height="32"/>
-    <rect class="mark planned" x="620.9" y="346" width="68.6" height="24" rx="4"/>
+    <title>Milestone 4, stage 6: The GPU in Rust. Planned.</title>
+    <rect class="hit" x="541.4" y="342" width="54.9" height="32"/>
+    <rect class="mark planned" x="542.4" y="346" width="52.9" height="24" rx="4"/>
   </g>
   <g class="seg">
-    <title>Milestone 4, stage 7: Frame times. Planned.</title>
-    <rect class="hit" x="690.4" y="342" width="70.6" height="32"/>
-    <rect class="mark planned" x="691.4" y="346" width="68.6" height="24" rx="4"/>
+    <title>Milestone 4, stage 7: The runtime in Rust. Planned.</title>
+    <rect class="hit" x="596.3" y="342" width="54.9" height="32"/>
+    <rect class="mark planned" x="597.3" y="346" width="52.9" height="24" rx="4"/>
   </g>
-  <text x="856" y="362.5" class="ink2 num" font-size="13" text-anchor="end">3 of 7</text>
-  <text x="550" y="385" class="ink2" font-size="11">In progress: 5. Native Windows</text>
+  <g class="seg">
+    <title>Milestone 4, stage 8: GPU speed. Planned.</title>
+    <rect class="hit" x="651.2" y="342" width="54.9" height="32"/>
+    <rect class="mark planned" x="652.2" y="346" width="52.9" height="24" rx="4"/>
+  </g>
+  <g class="seg">
+    <title>Milestone 4, stage 9: Frame times. Planned.</title>
+    <rect class="hit" x="706.1" y="342" width="54.9" height="32"/>
+    <rect class="mark planned" x="707.1" y="346" width="52.9" height="24" rx="4"/>
+  </g>
+  <text x="856" y="362.5" class="ink2 num" font-size="13" text-anchor="end">3 of 9</text>
+  <text x="488" y="385" class="ink2" font-size="11">In progress: 5. Native Windows</text>
   <text x="24" y="424.5" class="ink2 num" font-size="13">5</text>
   <text x="44" y="424.5" class="ink" font-size="13" font-weight="500">The whole game</text>
   <g class="seg">
