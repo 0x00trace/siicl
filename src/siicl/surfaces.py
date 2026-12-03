@@ -4,11 +4,17 @@ Field positions come from NVIDIA's open class headers (clc797.h for the 3D class
 clb197tex.h and cl9097tex.h for texture headers and samplers; MIT).
 
 Block-linear memory is made of GOBs (groups of bytes): 64 bytes wide by 8 rows, 512 bytes. Inside
-a GOB the byte at (x, y) is at
+a GOB of a 2D colour surface on this console's GPU the byte at (x, y) is at
+
+    (x // 32) * 256 + (y % 8 // 4) * 128 + (x % 32 // 16) * 64 + (y % 4) * 16 + x % 16
+
+(32-byte sectors of 16 bytes by 2 rows... see `gob_offset`). The older GPU generation (Tegra X1)
+used another order, which this GPU keeps for 3D textures:
 
     (x // 32) * 256 + (y % 8 // 2) * 64 + (x % 32 // 16) * 32 + (y % 2) * 16 + x % 16
 
-so the GOB is 32 runs of 16 bytes. GOBs make blocks one GOB wide, 2**block_height GOBs tall and
+The two differ only in swapping offset bits 5 and 6 (x bit 4 and y bit 1). Either way the GOB
+is 32 runs of 16 bytes. GOBs make blocks one GOB wide, 2**block_height GOBs tall and
 2**block_depth GOBs deep (the GOBs of a block go down first, then into depth). Blocks follow each
 other along a row of the surface, then down, then into depth. Each mip level shrinks the block
 height and depth while the level fits in half of them, level 0 included; the levels of a layer
@@ -476,9 +482,24 @@ class SamplerDesc:
 # --- Block-linear layout --------------------------------------------------------------------
 
 
-def gob_offset(x: int, y: int) -> int:
-    """Byte offset inside a GOB of byte column `x` (0-63) on row `y` (0-7)."""
-    return (x // 32) * 256 + (y % 8 // 2) * 64 + (x % 32 // 16) * 32 + (y % 2) * 16 + x % 16
+def gob_offset(x: int, y: int, legacy: bool = False) -> int:
+    """Byte offset inside a GOB of byte column `x` (0-63) on row `y` (0-7).
+
+    The default is the order of 2D colour surfaces on this console's GPU: each 128 bytes hold 16
+    bytes by 4 rows, then the next 16 bytes of the same 4 rows. `legacy` gives the older GPU
+    generation's order (Tegra X1), where each 64 bytes hold 16 bytes by 2 rows; see
+    `legacy_gob` for the surfaces that use it here."""
+    if legacy:
+        return (x // 32) * 256 + (y % 8 // 2) * 64 + (x % 32 // 16) * 32 + (y % 2) * 16 + x % 16
+    return (x // 32) * 256 + (y % 8 // 4) * 128 + (x % 32 // 16) * 64 + (y % 4) * 16 + x % 16
+
+
+def legacy_gob(desc: SurfaceDesc) -> bool:
+    """Whether the surface's GOBs use the older generation's byte order: 3D textures do (CPU-
+    written 3D textures are continuous only in that order), and so, by assumption, do depth and
+    stencil surfaces, as desktop drivers for this GPU generation keep them. The depth case is
+    unproven: siicl has seen no depth surface that the GPU did not write itself."""
+    return desc.is_3d or desc.format.depth
 
 
 def _ceil(a: int, b: int) -> int:
@@ -563,15 +584,15 @@ def copy_rows(src, src_pitch: int, dst, dst_pitch: int, row_bytes: int, rows: in
         d[y * dst_pitch : y * dst_pitch + row_bytes] = s[y * src_pitch : y * src_pitch + row_bytes]
 
 
-def _gob_runs() -> list[tuple[int, int, int]]:
+def _gob_runs(legacy: bool) -> list[tuple[int, int, int]]:
     """(row, linear byte column, GOB offset) of the 64 eight-byte pieces of a GOB."""
-    return [(y, x, gob_offset(x, y)) for y in range(GOB_HEIGHT) for x in range(0, GOB_WIDTH, 8)]
+    return [(y, x, gob_offset(x, y, legacy)) for y in range(GOB_HEIGHT) for x in range(0, GOB_WIDTH, 8)]
 
 
-_RUNS = _gob_runs()
+_RUNS = {False: _gob_runs(False), True: _gob_runs(True)}
 
 
-def _blocklinear(tiled: memoryview, padded: memoryview, lv: Level, to_linear: bool) -> None:
+def _blocklinear(tiled: memoryview, padded: memoryview, lv: Level, to_linear: bool, legacy: bool = False) -> None:
     """Copy one level of one layer between block-linear bytes `tiled` and `padded`, a linear
     image whose rows are `gobs_x` GOBs wide and whose height covers whole blocks. Both views are
     cast to 8-byte items: each GOB row moves as 64 strided slices across the row of blocks."""
@@ -588,7 +609,7 @@ def _blocklinear(tiled: memoryview, padded: memoryview, lv: Level, to_linear: bo
             by, g = gy >> bh, gy & ((1 << bh) - 1)
             t_base = ((bz * lv.blocks_y + by) * gx * block_q) + ((zz << bh | g) * GOB_SIZE) // 8
             l_base = ((z * rows_per_slice + gy * GOB_HEIGHT) * pitch) // 8
-            for row, x, off in _RUNS:
+            for row, x, off in _RUNS[legacy]:
                 t = t_base + off // 8
                 lin = l_base + (row * pitch + x) // 8
                 if to_linear:
@@ -603,25 +624,26 @@ def _span(gobs_x: int, blocks_y: int, bh: int, bd: int) -> Level:
     return Level(gobs_x * GOB_WIDTH, rows, 1 << bd, rows, gobs_x * GOB_WIDTH, bh, bd, gobs_x, blocks_y, 1, size)
 
 
-def untile(tiled: bytes, gobs_x: int, blocks_y: int, bh: int, bd: int) -> bytearray:
+def untile(tiled: bytes, gobs_x: int, blocks_y: int, bh: int, bd: int, legacy: bool = False) -> bytearray:
     """`blocks_y` rows of whole blocks (`gobs_x` blocks wide, `1 << bh` GOBs high and `1 << bd`
     deep) as a linear image `gobs_x * 64` bytes wide and `blocks_y * 8 << bh` rows high per depth
-    slice, slice after slice: the bytes a sub-rectangle copy reads or modifies."""
+    slice, slice after slice: the bytes a sub-rectangle copy reads or modifies. `legacy` chooses
+    the older GOB order (see `gob_offset`)."""
     lv = _span(gobs_x, blocks_y, bh, bd)
     if len(tiled) != lv.size:
         raise ValueError(f"{len(tiled)} block-linear bytes, {blocks_y} rows of blocks need {lv.size}")
     padded = bytearray(lv.size)
-    _blocklinear(memoryview(bytes(tiled)).cast("Q"), memoryview(padded).cast("Q"), lv, True)
+    _blocklinear(memoryview(bytes(tiled)).cast("Q"), memoryview(padded).cast("Q"), lv, True, legacy)
     return padded
 
 
-def tile(padded: bytes, gobs_x: int, blocks_y: int, bh: int, bd: int) -> bytearray:
+def tile(padded: bytes, gobs_x: int, blocks_y: int, bh: int, bd: int, legacy: bool = False) -> bytearray:
     """The reverse of `untile`: the linear image back as rows of blocks."""
     lv = _span(gobs_x, blocks_y, bh, bd)
     if len(padded) != lv.size:
         raise ValueError(f"{len(padded)} linear bytes, {blocks_y} rows of blocks need {lv.size}")
     tiled = bytearray(lv.size)
-    _blocklinear(memoryview(tiled).cast("Q"), memoryview(bytes(padded)).cast("Q"), lv, False)
+    _blocklinear(memoryview(tiled).cast("Q"), memoryview(bytes(padded)).cast("Q"), lv, False, legacy)
     return tiled
 
 
@@ -647,7 +669,7 @@ def deswizzle(data: bytes, desc: SurfaceDesc, level: int = 0) -> bytes:
             copy_rows(chunk, desc.pitch, dst, lv.row_bytes, lv.row_bytes, lv.rows * lv.depth)
             continue
         padded = bytearray(pitch * rows_per_slice * lv.depth)
-        _blocklinear(memoryview(chunk).cast("Q"), memoryview(padded).cast("Q"), lv, True)
+        _blocklinear(memoryview(chunk).cast("Q"), memoryview(padded).cast("Q"), lv, True, legacy_gob(desc))
         for z in range(lv.depth):
             copy_rows(
                 memoryview(padded)[z * pitch * rows_per_slice :], pitch,
@@ -683,6 +705,6 @@ def swizzle(linear: bytes, desc: SurfaceDesc, level: int = 0, out: bytearray | N
                 memoryview(padded)[z * pitch * rows_per_slice :], pitch, lv.row_bytes, lv.rows,
             )  # fmt: skip
         tiled = bytearray(lv.size)
-        _blocklinear(memoryview(tiled).cast("Q"), memoryview(padded).cast("Q"), lv, False)
+        _blocklinear(memoryview(tiled).cast("Q"), memoryview(padded).cast("Q"), lv, False, legacy_gob(desc))
         out[start : start + lv.size] = tiled
     return out

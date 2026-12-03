@@ -11,6 +11,9 @@ GPU address, a width in elements (bytes, or remapped elements of the copy), a he
 block height and depth in GOBs (log2), a layer (the depth slice copied) and an origin (the element
 column and row where the rectangle starts). The rectangle's rows go through the rows of blocks they
 touch: read, untiled, changed, tiled and written back (`siicl.surfaces.untile` and `tile`).
+A surface with a block depth above one GOB is taken for a 3D texture and uses the older GOB order
+(`siicl.surfaces.legacy_gob`); a 3D texture one GOB deep would need it too, but the copy's
+registers do not tell it from a 2D surface.
 Blocks wider than one GOB are counted and skipped.
 
 Method numbers come from NVIDIA's open class headers (cla140.h, clc797.h, clc7c0.h, clc5b5.h; MIT)."""
@@ -171,7 +174,7 @@ class BlockLinear:
             engine.executor.counts[f"{what} not mapped"] += 1
             engine.executor.once(f"{what} not mapped", f"{what} of {size} bytes at {address:#x} not mapped")
             return None
-        image = surfaces.untile(tiled, gobs_x, blocks, bh, bd)
+        image = surfaces.untile(tiled, gobs_x, blocks, bh, bd, bd > 0)
         pitch = gobs_x * surfaces.GOB_WIDTH
         start = self._slice((blocks * surfaces.GOB_HEIGHT) << bh, gobs_x) + row * pitch + self.x
         out = bytearray(length * lines)
@@ -192,11 +195,11 @@ class BlockLinear:
             executor.counts[f"{what} not mapped"] += 1
             executor.once(f"{what} not mapped", f"{what} of {size} bytes at {address:#x} not mapped")
             return False
-        image = surfaces.untile(tiled, gobs_x, blocks, bh, bd)
+        image = surfaces.untile(tiled, gobs_x, blocks, bh, bd, bd > 0)
         pitch = gobs_x * surfaces.GOB_WIDTH
         start = self._slice((blocks * surfaces.GOB_HEIGHT) << bh, gobs_x) + row * pitch + self.x
         surfaces.copy_rows(data, length, memoryview(image)[start:], pitch, length, lines)
-        if not executor.write(address, bytes(surfaces.tile(image, gobs_x, blocks, bh, bd))):
+        if not executor.write(address, bytes(surfaces.tile(image, gobs_x, blocks, bh, bd, bd > 0))):
             executor.counts[f"{what} not mapped"] += 1
             return False
         return True

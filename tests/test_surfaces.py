@@ -21,7 +21,10 @@ def reference_offset(desc: s.SurfaceDesc, level: int, x: int, y: int, z: int) ->
     gx, gy = x // 64, y // 8
     block = (z >> bd) * lv.blocks_y * lv.gobs_x + (gy >> bh) * lv.gobs_x + gx
     gob = ((z & ((1 << bd) - 1)) << bh) | (gy & ((1 << bh) - 1))
-    inner = (x % 64 // 32) * 256 + (y % 8 // 2) * 64 + (x % 32 // 16) * 32 + (y % 2) * 16 + x % 16
+    if s.legacy_gob(desc):  # 3D and depth: the older generation's order
+        inner = (x % 64 // 32) * 256 + (y % 8 // 2) * 64 + (x % 32 // 16) * 32 + (y % 2) * 16 + x % 16
+    else:
+        inner = (x % 64 // 32) * 256 + (y % 8 // 4) * 128 + (x % 32 // 16) * 64 + (y % 4) * 16 + x % 16
     return block * (512 << (bh + bd)) + gob * 512 + inner
 
 
@@ -42,10 +45,69 @@ def noise(n: int, seed: int = 1) -> bytes:
 
 
 def test_gob_layout():
-    assert [s.gob_offset(x, 0) for x in (0, 15, 16, 31, 32, 48, 63)] == [0, 15, 32, 47, 256, 288, 303]
-    assert [s.gob_offset(0, y) for y in range(8)] == [0, 16, 64, 80, 128, 144, 192, 208]
+    assert [s.gob_offset(x, 0) for x in (0, 15, 16, 31, 32, 48, 63)] == [0, 15, 64, 79, 256, 320, 335]
+    assert [s.gob_offset(0, y) for y in range(8)] == [0, 16, 32, 48, 128, 144, 160, 176]
     offsets = {s.gob_offset(x, y) for x in range(64) for y in range(8)}
     assert offsets == set(range(512))
+
+
+def test_legacy_gob_layout():
+    assert [s.gob_offset(x, 0, True) for x in (0, 15, 16, 31, 32, 48, 63)] == [0, 15, 32, 47, 256, 288, 303]
+    assert [s.gob_offset(0, y, True) for y in range(8)] == [0, 16, 64, 80, 128, 144, 192, 208]
+    offsets = {s.gob_offset(x, y, True) for x in range(64) for y in range(8)}
+    assert offsets == set(range(512))
+    # The two orders differ only in swapping offset bits 5 and 6.
+    for x in range(64):
+        for y in range(8):
+            new = s.gob_offset(x, y)
+            assert s.gob_offset(x, y, True) == new & ~0x60 | (new >> 1 & 0x20) | (new << 1 & 0x40)
+
+
+def test_numbered_gob_tiles():
+    """A GOB of numbered bytes (row * 64 + column, modulo a prime): 128 bytes hold 16 columns
+    by 4 rows, then the next 16 columns of the same rows."""
+    desc = s.SurfaceDesc(0x1000, 64, 8, R8)
+    linear = bytes((y * 64 + x) % 251 for y in range(8) for x in range(64))
+    tiled = s.swizzle(linear, desc)
+    row = [linear[y * 64 : y * 64 + 64] for y in range(8)]
+    assert tiled[0:16] == row[0][0:16]
+    assert tiled[16:32] == row[1][0:16]
+    assert tiled[32:48] == row[2][0:16]
+    assert tiled[48:64] == row[3][0:16]
+    assert tiled[64:80] == row[0][16:32]
+    assert tiled[112:128] == row[3][16:32]
+    assert tiled[128:144] == row[4][0:16]
+    assert tiled[256:272] == row[0][32:48]
+    assert tiled[496:512] == row[7][48:64]
+    assert s.deswizzle(tiled, desc) == linear
+
+
+def test_bc7_round_trip():
+    bc7 = s.texture_format(0x17, s.UNORM)
+    desc = s.SurfaceDesc(0x1000, 256, 128, bc7, levels=3, block_height_log2=2)
+    for level in range(3):
+        lv = s.level_info(desc, level)
+        linear = noise(lv.row_bytes * lv.rows, level)
+        out = s.swizzle(linear, desc, level)
+        assert s.deswizzle(out, desc, level) == linear
+    # Block (1, 2) of 16 bytes: byte column 16 of row 2 lands at offset 64 + 32.
+    linear = bytes(range(256)) * (16 * 32 * 16 // 256)
+    tiled = s.swizzle(linear, s.SurfaceDesc(0x1000, 64, 32, bc7))
+    assert tiled[96:112] == linear[2 * 256 + 16 : 2 * 256 + 32]
+
+
+def test_legacy_gob_for_3d_and_depth():
+    assert not s.legacy_gob(s.SurfaceDesc(0x1000, 64, 8, R8, layers=4))
+    assert s.legacy_gob(s.SurfaceDesc(0x1000, 64, 8, R8, depth=4, block_depth_log2=2))
+    assert s.legacy_gob(s.SurfaceDesc(0x1000, 64, 8, R8, volume=True))
+    assert s.legacy_gob(s.SurfaceDesc(0x1000, 64, 8, s.texture_format(0x2F, s.UNORM)))
+    volume = s.SurfaceDesc(0x1000, 64, 8, R8, depth=2, block_depth_log2=1)
+    linear = noise(64 * 8 * 2, 3)
+    tiled = s.swizzle(linear, volume)
+    for y in range(8):
+        for x in range(64):
+            assert tiled[s.gob_offset(x, y, True)] == linear[y * 64 + x]
+    assert s.deswizzle(tiled, volume) == linear
 
 
 def test_one_gob_swizzle():
