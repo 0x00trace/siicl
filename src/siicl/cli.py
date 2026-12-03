@@ -206,7 +206,9 @@ def cmd_boot(args: argparse.Namespace) -> int:
 
 
 def _default_gpu() -> str:
-    """The GPU backend of a boot that names none."""
+    """The GPU backend of a boot that names none. It stays null while the Vulkan backend carries out
+    only clears: on lavapipe it makes a boot about 30% slower, and the window images it presents
+    are drawn, not cleared, so its frames show nothing yet."""
     return "null"
 
 
