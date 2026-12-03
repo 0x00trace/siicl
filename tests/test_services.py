@@ -475,6 +475,63 @@ def test_hid_hands_out_shared_memory_that_takes_the_size_the_game_maps(tmp_path)
     assert shared.size == 0x40000 and len(shared.view) == 0x40000
 
 
+def test_hid_shows_one_connected_controller_in_the_npad_part_of_its_shared_memory():
+    from siicl.services import hid
+
+    p = process()
+    session = services.Session(hid.Hid(p))
+    text, msg = send(p, session, cmif(100, struct.pack("<IIQ", 0b11, 0, 0x51), pid=0))
+    assert (response(msg)[0], text) == (0, "hid SetSupportedNpadStyleSet(0x3)")
+    _, msg = send(p, session, cmif(101, struct.pack("<Q", 0x51), pid=0))
+    result, payload, _ = response(msg, payload_size=4)
+    assert (result, payload[:4]) == (0, struct.pack("<I", 0b11))
+
+    shared = hid.state(p)["shared"]
+    shared.allocate(0x40000)  # as MapSharedMemory does
+    view = shared.view
+    # The condition: player 1 last active, the hold type vertical until the game sets one.
+    assert struct.unpack_from("<IBxxxIB", view, 0x3E200) == (0, 1, 0, 1)
+    text, msg = send(p, session, cmif(120, struct.pack("<QQ", 0x51, 1), pid=0))
+    assert (response(msg)[0], text) == (0, "hid SetNpadJoyHoldType(0x1)")
+    assert struct.unpack_from("<IB", view, 0x3E208) == (1, 1)
+    _, msg = send(p, session, cmif(121, struct.pack("<Q", 0x51), pid=0))
+    result, payload, _ = response(msg, payload_size=8)
+    assert (result, payload[:8]) == (0, struct.pack("<Q", 1))
+
+    # Player 1 is a full-key controller: one state in each ring, connected in the full-key ring.
+    player1 = 0x9A00
+    assert struct.unpack_from("<I", view, player1) == (hid.STYLE_FULL_KEY,)
+    assert struct.unpack_from("<I", view, player1 + 0x5000) == (0,)  # player 2
+    full_key, handheld = player1 + 0x28, player1 + 0x378
+    for ring, attributes in ((full_key, 1), (handheld, 0)):
+        assert struct.unpack_from("<qq", view, ring + 0x10) == (0, 1)
+        assert struct.unpack_from("<QQQ4iI", view, ring + 0x20) == (2, 1, 0, 0, 0, 0, 0, attributes)
+
+    # A later state, with buttons and sticks, goes into the next entry of each ring.
+    hid.npads(p).update(0, buttons=0b1001, sticks=(100, -100, 0, 50))
+    assert struct.unpack_from("<qq", view, full_key + 0x10) == (1, 2)
+    assert struct.unpack_from("<QQQ4iI", view, full_key + 0x50) == (4, 2, 0b1001, 100, -100, 0, 50, 1)
+    for _ in range(16):
+        hid.npads(p).update(0)
+    assert struct.unpack_from("<qq", view, full_key + 0x10) == (0, 17)  # the ring wrapped around
+    assert struct.unpack_from("<QQ", view, full_key + 0x20) == (36, 18)
+
+
+def test_hid_accepts_vibration_and_the_mouse_sensor_of_a_controller():
+    from siicl.services import hid
+
+    p = process()
+    session = services.Session(hid.Hid(p))
+    _, msg = send(p, session, cmif(203))
+    devices = p.handles.get(msg.move_handles[0])
+    text, msg = send(p, devices, cmif(0, struct.pack("<I", 0x10003)))
+    assert (response(msg)[0], text) == (0, "hid IActiveVibrationDeviceList ActivateVibrationDevice(0x10003)")
+    text, msg = send(p, session, cmif(213, struct.pack("<II16xQ", 2, 3, 0x51), pid=0))
+    assert response(msg)[0] == 0 and text.startswith("hid command 213 (SendVibrationValue)")
+    text, msg = send(p, session, cmif(3112, struct.pack("<IIQ", 0, 0, 0x51), pid=0))
+    assert (response(msg)[0], text) == (0, "hid command 3112 (StartJcms)(0x0)")
+
+
 def test_hid_accepts_the_setup_of_the_mouse_the_touch_screen_and_a_work_memory():
     from siicl.services import hid
 
