@@ -308,6 +308,15 @@ def test_moving_sentences_between_summary_and_account_is_no_advance(tmp_path):
     assert [(p["pr"], p["text"]) for p in progress] == [(1, "It starts. It draws.\n\nThe game starts. It draws.")]
 
 
+def test_reordering_the_account_is_an_advance(tmp_path):
+    r = Repo(tmp_path / "repo")
+    doc = lambda note: roadmap_doc("Done", "Done", "In progress", note)  # noqa: E731
+    r.commit("feat: start (#1)", {"docs/roadmap.md": doc("it starts.\n\nThe game waits. The title appears.")})
+    r.commit("fix: reorder (#2)", {"docs/roadmap.md": doc("it starts.\n\nThe title appears. The game waits.")})
+    progress = site.history(r.root)["progress"]
+    assert [p["pr"] for p in progress] == [1, 2]
+
+
 def test_finishing_a_milestone_takes_its_new_summary_over_the_same_account(tmp_path):
     r = Repo(tmp_path / "repo")
     r.commit(
@@ -400,6 +409,22 @@ def test_each_advance_marks_what_is_new_in_it(tmp_path):
             "It runs for .5 seconds.",
             "It runs for 5 seconds.",
             [[("It runs for", False), ("5", True), ("seconds.", False)]],
+        ),
+        # A sentence that grows keeps its old words unmarked.
+        (
+            "The game starts its engine.",
+            "The game starts its engine, opens the GPU driver, the display and the audio service, and creates a "
+            "window and its images.",
+            [
+                [
+                    ("The game starts its", False),
+                    (
+                        "engine, opens the GPU driver, the display and the audio service, and creates a window and "
+                        "its images.",
+                        True,
+                    ),
+                ]
+            ],
         ),
         # A new sentence like one the note keeps is not an edit of it.
         (

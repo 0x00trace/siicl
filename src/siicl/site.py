@@ -316,7 +316,12 @@ def _same_note(a: tuple[int, str], b: tuple[int, str]) -> bool:
         [{_norm(s) for p in note.split("\n\n") for s in sentences(p)} for _, note in (a, b)],
         [_account(note) for _, note in (a, b)],
     )
-    return text[0] == text[1] or told[0] == told[1] or account[0] == account[1]
+    if text[0] == text[1] or account[0] == account[1]:
+        return True
+    # The same sentences, with those that both accounts tell in the same order: the order of events is told.
+    order = [list(dict.fromkeys(sentences(note))) for note in account]
+    both = set(order[0]) & set(order[1])
+    return told[0] == told[1] and [s for s in order[0] if s in both] == [s for s in order[1] if s in both]
 
 
 SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[.!?][)\"'`])\s+")
@@ -329,6 +334,8 @@ def sentences(paragraph: str) -> list[str]:
 
 SIMILAR = 0.5
 """How alike a sentence and one of the note before must be, as difflib's ratio of their words, to be one edited."""
+GREW = 0.8
+"""The share of a sentence's words, at least 3, that a longer one must keep in one run to be it grown."""
 
 
 def _word(word: str) -> str:
@@ -346,16 +353,18 @@ Edit = tuple[list[str], difflib.SequenceMatcher]
 
 
 def _edits(new: list[str], gone: list[str]) -> dict[str, Edit]:
-    """Which new sentence is an edit of which sentence gone from the note: each pair alike (see SIMILAR), the
-    most alike first, and each sentence in one pair at most. The sentences are given as _norm gives them, and
-    their words line up without the punctuation around them."""
+    """Which new sentence is an edit of which sentence gone from the note: each pair alike (see SIMILAR and
+    GREW), the most alike first, and each sentence in one pair at most. The sentences are given as _norm gives
+    them, and their words line up without the punctuation around them."""
     gone_keys = [[_word(w) for w in was.split()] for was in gone]
     pairs = []
     for i, sentence in enumerate(new):
         keys = [_word(w) for w in sentence.split()]
         for j, was in enumerate(gone_keys):
             m = difflib.SequenceMatcher(None, was, keys, autojunk=False)
-            if m.real_quick_ratio() >= SIMILAR and m.quick_ratio() >= SIMILAR and m.ratio() >= SIMILAR:
+            alike = m.real_quick_ratio() >= SIMILAR and m.quick_ratio() >= SIMILAR and m.ratio() >= SIMILAR
+            grew = len(was) >= 3 and m.find_longest_match().size >= GREW * len(was)
+            if alike or grew:
                 pairs.append((-m.ratio(), i, j, m))
     edits: dict[str, Edit] = {}
     used: set[int] = set()

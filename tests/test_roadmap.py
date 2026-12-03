@@ -202,6 +202,14 @@ def test_details_reads_an_older_status_note_as_one_paragraph():
     assert roadmap.details(doc).progress == {0: "It reads."}
 
 
+@pytest.mark.parametrize(
+    "after", ["Speed\n---\n\nNot the note.\n", "Speed\n===\nNot the note.\n", "---\n\nNot the note.\n"]
+)
+def test_details_ends_a_progress_note_at_an_underlined_heading_or_a_break(after):
+    doc = "## Milestone 0: groundwork\n\nProgress on the sample: it reads.\n\nIt scans.\n\n" + after
+    assert roadmap.details(doc).progress == {0: "It reads.\n\nIt scans."}
+
+
 def test_details_reads_what_parse_refuses():
     assert roadmap.details(DOC.replace("| Planned |", "| Started |")).cells[(1, 1)]["Status"] == "Started"
     assert roadmap.details("") == roadmap.Details({}, {}, {})

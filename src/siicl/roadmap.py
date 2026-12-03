@@ -78,11 +78,13 @@ PROGRESS_LEAD = "Progress on the sample:"
 STATUS_LEAD = "Status:"
 OLD_SAMPLE_LEAD = re.compile(r"\bOn the sample,\s*")
 RULE_CELL = re.compile(r":?-+:?")
-# A line that ends a progress note: a heading, a table row or a list item.
-NOTE_END = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|\||[-*+][ \t]|\d+[.)][ \t])")
+# A line that ends a progress note: a heading, a table row, a list item or a thematic break.
+NOTE_END = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|\||[-*+][ \t]|\d+[.)][ \t]|(?:[-*_][ \t]*){3,}$)")
 # A line that ends a paragraph of the note with no blank line before it: the same, except that, as in Markdown,
 # only an ordered list that starts at 1 interrupts a paragraph.
-PARAGRAPH_END = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|\||[-*+][ \t]|1[.)][ \t])")
+PARAGRAPH_END = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|\||[-*+][ \t]|1[.)][ \t]|(?:[*_][ \t]*){3,}$)")
+# A line under a paragraph that makes it a heading.
+SETEXT_UNDERLINE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
 
 
 def sample_text(paragraph: str) -> str | None:
@@ -106,9 +108,8 @@ def note_text(paragraphs: list[str]) -> str | None:
     """A progress note as plain text, or None when its first paragraph says nothing about the sample.
 
     The note is its progress paragraph (see sample_text), which sums up how far the boot gets, and the
-    paragraphs after it up to the next heading, table or list, which give the account. A note in the older form
-    is its Status: paragraph alone. Each paragraph is on one
-    line, and a blank line separates them.
+    paragraphs after it up to the next heading, table, list or thematic break, which give the account. A note in
+    the older form is its Status: paragraph alone. Each paragraph is on one line, and a blank line separates them.
     """
     summary = sample_text(paragraphs[0])
     if summary is None:
@@ -141,6 +142,11 @@ def details(text: str) -> Details:
 
     for line in [*text.splitlines(), ""]:
         if paragraph is not None:
+            # An underlined paragraph is a heading, before which the note ends.
+            if SETEXT_UNDERLINE.match(line):
+                paragraph = None
+                finish_note()
+                continue
             # A heading, table row or list item ends the paragraph without a blank line before it, and is read
             # below as what it is.
             if line.strip() and not PARAGRAPH_END.match(line):
