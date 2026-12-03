@@ -10,7 +10,7 @@ cores turns in a fixed order: on its turn, a core runs its highest-priority runn
 the thread makes an SVC or has run SLICE instructions. Threads of equal priority on a core take
 turns too. Nothing depends on the host's timing, so two runs of the same game do the same thing.
 
-Time is virtual. The system counter (19.2 MHz) advances by one nanosecond for each instruction of
+Time is virtual. The system counter (19.2 MHz) advances by INSTRUCTION_PS for each instruction of
 a full slice, by SVC_NS for each SVC, and by one tick for each read of the counter. When every
 thread is waiting, it jumps to the next timeout.
 """
@@ -37,6 +37,12 @@ FIRST_THREAD_ID = 0x100
 
 TICK_HZ = 19_200_000
 SLICE = 200_000
+# Guest time of one instruction of a full slice, in picoseconds. It is an estimate of the console's
+# speed, not a measurement: cores of about 1 GHz that finish two to three instructions per cycle.
+# At 1,000 a game's CPU-bound loading took 2.5 times as much guest time, and since all threads
+# share the one CPU here, even that is slower than the console's several cores.
+INSTRUCTION_PS = 400
+SLICE_NS = SLICE * INSTRUCTION_PS // 1000
 SVC_NS = 1_000
 
 CURRENT_THREAD = 0xFFFF8000
@@ -488,7 +494,7 @@ class Process:
                 stop = self.cpu.run(limit=SLICE)
             thread.pc = self.cpu.pc
             if stop.reason == "limit":
-                self.ticks += ns_to_ticks(SLICE)
+                self.ticks += ns_to_ticks(SLICE_NS)
                 self.yield_thread(thread)
             elif stop.reason == "svc":
                 self.ticks += ns_to_ticks(SVC_NS)

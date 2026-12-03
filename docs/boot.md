@@ -79,7 +79,7 @@ Threads take turns on the one CPU. The scheduler keeps a run queue for each core
 
 Time is virtual. The system counter runs at 19.2 MHz, as on the console. It advances:
 
-- by one nanosecond for each instruction of a full 200,000-instruction turn
+- by 0.4 nanoseconds for each instruction of a full 200,000-instruction turn, so 80 microseconds a turn. The figure estimates the console's speed (cores of about 1 GHz that finish two to three instructions per cycle) and is not measured. Work that the console spreads over several cores still takes its turns on the one CPU, so a game's CPU-bound loading takes more guest time than it takes on the console
 - by one microsecond for each SVC
 - by one tick for each read of the counter, so two reads never return the same value (on Unicorn a read is also an SVC, so it costs the microsecond too)
 - to the next timeout, when every thread is waiting
