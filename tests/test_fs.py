@@ -115,6 +115,25 @@ def test_program_id_0_names_the_calling_title_and_each_title_and_rank_has_its_ow
     )
 
 
+def test_a_save_of_a_title_whose_program_id_is_unknown_is_kept_for_the_boot_only(tmp_path):
+    # Every title whose program ID siicl does not know would share the save's folder in the store.
+    p = process()
+    p.program_id = 0  # such as an extracted ExeFS without main.npdm
+    p.save_root, p.save_store = tmp_path / "work", tmp_path / "store"
+    shared = p.save_store / save_key(program=0)
+    shared.mkdir(parents=True)
+    (shared / "a.bin").write_bytes(b"another title's")
+    text, msg = open_save(p)
+    assert "program ID is unknown, so the save is not kept" in text
+    save = Requests(p, opened(p, msg))
+    assert save.session.obj.store is None and list(save.session.obj.root.iterdir()) == []
+    assert response(save(0, struct.pack("<I4xq", 0, 4), "/new.bin")[1])[0] == 0
+    assert response(save(10)[1])[0] == 0
+    assert sorted(f.name for f in shared.iterdir()) == ["a.bin"]
+    # A save the game names by its program ID is kept as usual.
+    assert opened(p, open_save(p, program=PROGRAM)[1]).obj.store == p.save_store / save_key()
+
+
 def test_a_save_starts_as_a_copy_of_its_folder_in_the_store(tmp_path):
     p = process()
     p.save_root, p.save_store = tmp_path / "work", tmp_path / "store"

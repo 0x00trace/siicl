@@ -466,7 +466,8 @@ class FileSystemProxy(Service):
         program ID (0 for the caller), the user ID (16 bytes), a system save data ID, the type, the
         rank and an index. siicl keeps each save in a folder of process.save_root named by the space
         and the attribute, with the caller's program ID for 0, and creates it when the game first
-        opens it, as the console creates the save data a game declares when it starts."""
+        opens it, as the console creates the save data a game declares when it starts. A save of the
+        caller when its program ID is unknown (0) is not kept in process.save_store."""
         space, program, user_lo, user_hi, system_id, kind, rank, index = call.args("B7xQQQQBBH")
         name = f"{SAVE_TYPES.get(kind, f'type {kind}')} save"
         owner = program or getattr(self.process, "program_id", 0)
@@ -482,6 +483,11 @@ class FileSystemProxy(Service):
             return RESULT_TARGET_NOT_FOUND
         folder, store = root / key, getattr(self.process, "save_store", None)
         store = store / key if store is not None else None
+        if store is not None and not owner:
+            # Every title siicl does not know the program ID of, such as an extracted ExeFS without
+            # main.npdm, would share this folder of the store: the save lasts for this boot only.
+            call.note("the calling title's program ID is unknown, so the save is not kept in the --save folder")
+            store = None
         if not folder.is_dir():
             if store is not None:
                 copy_saved(store, folder)
