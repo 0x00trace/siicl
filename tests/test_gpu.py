@@ -36,6 +36,7 @@ def call(slot, *params):
 
 
 def run(*words, **options):
+    options.setdefault("backend", gpu.NullBackend(record=True))
     executor = gpu.Executor(**options)
     releases = executor.run(bind() + [w for part in words for w in part])
     return executor, releases
@@ -156,6 +157,15 @@ def test_a_clear_reports_its_values_and_targets():
     assert event == gpu.Clear(2 << 6 | 0x3D, (1, 2, 3, 4), 0x3F80_0000, 0x80, 0x12_3400_0000, 0x13_5600_0000)
     assert event.target == 2
     assert executor.stats() == "gpu: 1 clears, 0 draws, 0 dispatches"
+
+
+def test_the_null_backend_of_a_boot_counts_its_events_without_keeping_them():
+    clear = write(THREE_D, gpu.CLEAR_SURFACE, 0x3C)
+    executor = gpu.Executor()
+    executor.run(bind() + clear * 3)
+    assert executor.backend.events == [] and executor.backend.counts == {"clear": 3}
+    executor, _ = run(clear)  # a test asks for them
+    assert len(executor.backend.events) == 1 and executor.backend.counts == {"clear": 1}
 
 
 def test_draws_between_begin_and_end():
