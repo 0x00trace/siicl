@@ -16,7 +16,9 @@ from tests.builders import AS, assemble
 
 pytestmark = [
     pytest.mark.skipif(not AS, reason="aarch64-linux-gnu-binutils is not installed"),
-    pytest.mark.skipif(not dynarmic.available(), reason="libsiicl_dynarmic.so is not built; see native/CMakeLists.txt"),
+    pytest.mark.skipif(
+        not dynarmic.available(), reason=f"{dynarmic.library_path().name} is not built; see native/CMakeLists.txt"
+    ),
 ]
 
 CODE, DATA, STACK = 0x10000, 0x20000, 0x30000

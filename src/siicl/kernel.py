@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import re
 import struct
+import time
 from collections import Counter
 from dataclasses import dataclass
 from typing import TextIO
@@ -44,6 +45,7 @@ SLICE = 200_000
 INSTRUCTION_PS = 400
 SLICE_NS = SLICE * INSTRUCTION_PS // 1000
 SVC_NS = 1_000
+WINDOW_POLL_SECONDS = 0.05  # how often a run lets the window handle its messages, in host time
 
 CURRENT_THREAD = 0xFFFF8000
 CURRENT_PROCESS = 0xFFFF8001
@@ -268,6 +270,7 @@ class Process:
         self.frames_dir = None  # where the vulkan backend writes presented frames as PNG files
         self.max_frames, self.frame_step = 10, 150  # it writes at most max_frames, one per frame_step presents
         self.input_script = None  # the scripted controller input (siicl.services.hid.InputScript), if any
+        self.window = None  # the window that shows the presented frames (siicl.window), if any
         self.timers: list[list] = []  # [due tick, period in ticks, callback], run on a regular tick of guest time
         self.stubbed: list[str] = []
         self.condvar_waiters: list[Thread] = []
@@ -474,7 +477,13 @@ class Process:
         from siicl import svcs  # here, because siicl.svcs imports this module
 
         max_ticks = int(max_seconds * TICK_HZ)
+        poll_at = 0.0
         while True:
+            window = self.window
+            if window is not None and not window.closed and (now := time.monotonic()) >= poll_at:
+                # Between presents too, or the system takes a window that answers no messages for hung.
+                window.poll()
+                poll_at = now + WINDOW_POLL_SECONDS
             if self.ticks >= max_ticks:
                 return End("time", f"the time limit of {max_seconds:g} s of guest time was reached")
             thread = self._pick()

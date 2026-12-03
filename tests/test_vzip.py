@@ -221,7 +221,7 @@ def test_cli_paths_and_extract_by_path(tmp_path, capsys):
     src.write_bytes(build_vzip([("ab", resource, True), (texture, b"pixels", False)]))
     table = tmp_path / "paths.tsv"
     assert cli.main(["vzip", "paths", str(src), "--out", str(table)]) == 0
-    assert table.read_text() == f"name\tpath\n{texture}\tdata/tex/y.png.import\n"
+    assert table.read_text(encoding="utf-8") == f"name\tpath\n{texture}\tdata/tex/y.png.import\n"
     assert cli.main(["vzip", "list", str(src), "--paths", str(table)]) == 0
     assert "data/tex/y.png.import" in capsys.readouterr().out
     dest = tmp_path / "out"

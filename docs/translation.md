@@ -47,3 +47,5 @@ These raise `Unsupported`: texture instructions, global memory (`LDG`, `STG`, `A
 - The RTX 5080 flushes 32-bit subnormal numbers in shader arithmetic and comparisons, and Vulkan can't ask it not to (`shaderDenormPreserveFloat32` is false). The comparisons and rounding above avoid it, but on such a GPU `FADD`, `FMUL` and `FFMA` without `.FTZ` flush too. Every such instruction in the sample's compute programs has `.FTZ`.
 - The translation of `FFMA` relies on the driver fusing `Fma`, which Vulkan doesn't require.
 - The loop costs speed. The aim of this first translation is correct results that can be checked, not performance.
+- SPIR-V allows an `OpSwitch` at most 16,383 cases, so a program of more basic blocks raises `Unsupported`.
+- An `OpEntryPoint` lists at most 65,530 interface variables, so a program with more textures, inputs and outputs raises `Unsupported`.

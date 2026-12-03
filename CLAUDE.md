@@ -20,6 +20,7 @@ Never commit game files or anything taken from them. This covers dumps, extracte
 
 ## Commands
 
+- Rust tests, lint and format: `cargo test`, `cargo clippy --all-targets` and `cargo fmt`. Build for Windows in WSL: `cargo build --release --target x86_64-pc-windows-gnu`
 - Tests: `uv run --offline pytest`. The system `pytest` does not work: it can't import `unicorn` from the project's environment.
 - Lint and format: `uvx ruff check` and `uvx ruff format`
 - Describe a dump: `uv run siicl info <file.nup>`
@@ -30,14 +31,18 @@ Never commit game files or anything taken from them. This covers dumps, extracte
 - Redraw the roadmap chart from the stage tables: `uv run siicl roadmap`. `--check` only reports whether `docs/roadmap.svg` matches them
 - Build the progress site: `uv run siicl site`, which writes `build/site`. GitHub Actions deploys it to GitHub Pages on each push to main (`.github/workflows/pages.yml`)
 - Build the dynarmic backend's C library: `git submodule update --init native/dynarmic`, then `cmake -S native -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release` and `cmake --build build/native`
+- Build the Windows DLLs (`siicl_dynarmic.dll` and `lz4.dll`) in WSL with MinGW: `git submodule update --init native/dynarmic native/lz4`, then `cmake -S native -B build/native-windows -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake -DCMAKE_BUILD_TYPE=Release` and `cmake --build build/native-windows`
+- Run natively on Windows from WSL: `scripts/windows.sh run boot 'D:\switch_2\<file>.nup' --gpu vulkan --window`, and the tests with `scripts/windows.sh test -q`. The script copies the checkout and the DLLs to `%USERPROFILE%\siicl` and runs uv for Windows there. Windows has no git, so the site tests skip there
 
 ## Environment
 
 - Targets: native Linux and native Windows (stage 5 of milestone 4 in `docs/roadmap.md` builds the Windows side). Keep platform code behind the seams that milestone's design decisions name: the Vulkan loader, the window and its input, the native libraries, file locks and paths. Don't add assumptions that hold only on Linux to new code. In WSL on the reference host, Vulkan has only lavapipe, which renders on the CPU: its images are right, but speed is measured natively on Windows.
 
+- The runtime is being rewritten in Rust (stages 6 and 7 of milestone 4 in `docs/roadmap.md`): a cargo workspace at the root, with its crates in `crates/`. Until a Rust part replaces its Python module, the Python module is the reference it is checked against, so keep the two in step. The crates may use `ash`, `winit`, `zstd`, `lz4_flex`, `cmake` and `cc` (and `gilrs` for controllers); add no other crate without asking. Rust tests build their synthetic data the way the Python tests do.
 - Python 3.14. The runtime uses the standard library (`compression.zstd`, and `ctypes` for the system liblz4, pacman package `lz4`) and one package from PyPI: `unicorn`, the CPU emulator that runs game code. Add no other runtime packages without asking.
 - The scanner runs `aarch64-linux-gnu-objdump` (pacman package `aarch64-linux-gnu-binutils`). Tests also use `aarch64-linux-gnu-as` from the same package.
 - `nvdisasm` comes from the pacman package `cuda` and is in `/opt/cuda/bin`. The shader tests that need it skip when it is missing.
 - The GPU runner (`siicl.vk`) calls the system `libvulkan` through `ctypes` (pacman package `vulkan-icd-loader`). The tests that need a Vulkan GPU skip without one, and the SPIR-V tests use `spirv-val` (pacman package `spirv-tools`). `vulkan-headers`, `spirv-headers` and `vulkan-validation-layers` help when changing the runner or the translator; `vk.Gpu(validation=True)` turns the validation layer on.
 - The dynarmic backend (`siicl.dynarmic`, the default CPU of `siicl boot`) loads `build/native/libsiicl_dynarmic.so`, or the file `$SIICL_DYNARMIC` names, through `ctypes`. It is built from `native/` with CMake (pacman packages `cmake`, `boost` and `ninja`) and the git submodule `native/dynarmic` (siicl's fork of dynarmic 6.7.0, `github.com/0x00trace/dynarmic`, branch `siicl`, licensed 0BSD). A change to dynarmic is a commit on that branch, pushed to the fork before the commit here that moves the submodule to it. The tests that need it skip when it isn't built. See `docs/cpu-backend.md`.
-- Dumps live in `~/Games/game_dumps/switch_2`.
+- Dumps live on the Windows drive D:, in `D:\switch_2` (`/mnt/d/switch_2` in WSL). Keep a boot's `--save` folder on the Windows side too, such as `%LOCALAPPDATA%\siicl\save`.
+- Windows: uv for Windows is installed with winget, and fetches Python 3.14 and Unicorn into the run folder. Boot output goes to `%LOCALAPPDATA%\siicl`. Draws run on the RTX 5080 there, many times faster than on lavapipe in WSL.

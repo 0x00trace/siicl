@@ -21,7 +21,7 @@ def validate(binary: bytes, tmp_path: Path) -> subprocess.CompletedProcess:
 
 @pytest.mark.skipif(not (GRAMMAR / "spirv.core.grammar.json").exists(), reason="spirv-headers is not installed")
 def test_numbers_match_the_grammar():
-    core = json.loads((GRAMMAR / "spirv.core.grammar.json").read_text())
+    core = json.loads((GRAMMAR / "spirv.core.grammar.json").read_text(encoding="utf-8"))
     ops = {i["opname"]: i["opcode"] for i in core["instructions"]}
     assert {name: ops[name] for name in spirv.OPS} == spirv.OPS
     kinds = {
@@ -41,7 +41,7 @@ def test_numbers_match_the_grammar():
         ("MemorySemantics", spirv.SEMANTICS),
     ]:
         assert {name: kinds[kind][name] for name in table} == table, kind
-    glsl = json.loads((GRAMMAR / "extinst.glsl.std.450.grammar.json").read_text())
+    glsl = json.loads((GRAMMAR / "extinst.glsl.std.450.grammar.json").read_text(encoding="utf-8"))
     gops = {i["opname"]: i["opcode"] for i in glsl["instructions"]}
     assert {name: gops[name] for name in spirv.GLSL} == spirv.GLSL
 

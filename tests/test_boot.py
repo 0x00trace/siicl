@@ -138,7 +138,7 @@ def test_boot_command_writes_the_log_outside_the_repo(tmp_path, capsys):
     assert cli.main(["boot", str(src), "--out", str(out)]) == 0
     expected = 'SVC 0x1F (ConnectToNamedPort) to port "dbg:" is not implemented, at rtld+0x4 (0x8000004), in thread 0'
     assert expected in capsys.readouterr().out
-    text = (out / "boot.log").read_text()
+    text = (out / "boot.log").read_text(encoding="utf-8")
     assert text.startswith("siicl boot log for game.nup, title 0400000000001000")
     assert expected in text
 
@@ -146,7 +146,7 @@ def test_boot_command_writes_the_log_outside_the_repo(tmp_path, capsys):
 def test_boot_command_runs_on_the_cpu_backend_it_is_given(tmp_path, cpu_backend):
     src, out = _game(tmp_path), tmp_path / "out"
     assert cli.main(["boot", str(src), "--out", str(out), "--cpu", cpu_backend]) == 0
-    text = (out / "boot.log").read_text()
+    text = (out / "boot.log").read_text(encoding="utf-8")
     assert f"CPU backend: {cpu_backend}" in text
     if cpu_backend == "dynarmic":
         assert "system counter reads: answered by the CPU backend" in text
@@ -156,15 +156,15 @@ def test_boot_command_runs_on_the_cpu_backend_it_is_given(tmp_path, cpu_backend)
 
 def test_boot_command_runs_on_dynarmic_unless_its_library_is_missing(tmp_path, capsys, monkeypatch):
     if not dynarmic.available():
-        pytest.skip("libsiicl_dynarmic.so is not built; see native/CMakeLists.txt")
+        pytest.skip(f"{dynarmic.library_path().name} is not built; see native/CMakeLists.txt")
     src = _game(tmp_path)
     assert cli.main(["boot", str(src), "--out", str(tmp_path / "a")]) == 0
-    assert "CPU backend: dynarmic" in (tmp_path / "a" / "boot.log").read_text()
+    assert "CPU backend: dynarmic" in (tmp_path / "a" / "boot.log").read_text(encoding="utf-8")
     assert "Unicorn" not in capsys.readouterr().err
 
     monkeypatch.setenv("SIICL_DYNARMIC", str(tmp_path / "missing.so"))
     assert cli.main(["boot", str(src), "--out", str(tmp_path / "b")]) == 0
-    assert "CPU backend: unicorn" in (tmp_path / "b" / "boot.log").read_text()
+    assert "CPU backend: unicorn" in (tmp_path / "b" / "boot.log").read_text(encoding="utf-8")
     assert "the dynarmic library is not built" in capsys.readouterr().err
 
 

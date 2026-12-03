@@ -98,14 +98,14 @@ Use dynarmic, from a fork that siicl keeps.
 
 ## Plan
 
-Stages 1 to 3 keep Unicorn as the default backend and leave the kernel as it is, so they can be done alongside milestone 1. Stage 4 changes the scheduler and follows milestone 1.
+Stages 1 to 3 keep Unicorn as the default backend and leave the kernel as it is, so they can be done alongside milestone 1. Stage 4 changes the scheduler and is built in the Rust runtime of milestone 4 stage 7 in [roadmap.md](roadmap.md), so it follows that stage.
 
 | Stage | Work | Done when |
 |---|---|---|
 | 1. Build and C library | Done. dynarmic 6.7.0 is the git submodule `native/dynarmic`, unchanged, from `github.com/lioncash/dynarmic`; the fork is made in stage 2, with the first change to dynarmic. `native/siicl_dynarmic.cpp` is the C library: create a machine and its cores, map pages, read and write registers, run for a number of ticks, and report why a run stopped. `siicl.dynarmic` loads it with `ctypes`, as siicl loads liblz4 and libvulkan. | `tests/test_dynarmic.py` runs synthetic programs on dynarmic from Python. |
 | 2. Missing instructions | Done. The fork, `github.com/0x00trace/dynarmic` (branch `siicl`), adds `LDAPR`, the pointer authentication forms, the LSE atomics and `CNTVCT_EL0`, and the submodule points at it. `tests/test_cpu_compare.py` assembles synthetic programs with `aarch64-linux-gnu-as`, runs each on Unicorn and on dynarmic, and compares the registers, the flags and the memory. | The instruction groups of the scan report run on dynarmic and give the same results as on Unicorn, except where Unicorn is wrong (see below). Three groups that no boot has needed yet are still missing. |
 | 3. A backend for `siicl boot` | Done. `siicl.dynarmic.Cpu` has the interface of `siicl.cpu.Cpu`: `run`, `map_host`, `read`, `write`, the registers and the saved contexts. `siicl boot --cpu dynarmic` chooses it. Counter reads go through `GetCNTPCT` instead of patched SVCs. | The sample boots on dynarmic to the same point as on Unicorn, 9.4 times faster inside the CPU. The two boot logs agree in 1,164 of 1,174 thread events. |
-| 4. Parallel cores and real time | One host thread for each guest core, with the shared exclusive monitor, and a scheduler for each core. A real-time mode that uses the host clock, beside the repeatable mode. The language of the kernel and the services is chosen here, from the number of SVCs a frame makes after milestone 1 and the costs measured above. | The sample runs with its threads on several host threads, and two runs in the repeatable mode still give the same boot log. |
+| 4. Parallel cores and real time | One host thread for each guest core, with the shared exclusive monitor, and a scheduler for each core. A real-time mode that uses the host clock, beside the repeatable mode. It is written in Rust, with the kernel and the services, as milestone 4 of [roadmap.md](roadmap.md) decides. | The sample runs with its threads on several host threads, and two runs in the repeatable mode still give the same boot log. |
 
 The dynarmic fork and the C library become runtime dependencies besides Unicorn. The environment section of `CLAUDE.md` is updated when they are added.
 
@@ -120,6 +120,20 @@ cmake --build build/native
 ```
 
 `siicl.dynarmic` loads `build/native/libsiicl_dynarmic.so`, or the file that `$SIICL_DYNARMIC` names. Its tests skip when the library isn't built.
+
+### For Windows
+
+The Windows build is cross-compiled on Linux with MinGW-w64 (pacman package `mingw-w64-gcc`). It also builds `lz4.dll` from the submodule `native/lz4`, since Windows has no system liblz4 for `siicl.lz4` to load:
+
+```sh
+git submodule update --init native/dynarmic native/lz4
+cmake -S native -B build/native-windows -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake -DCMAKE_BUILD_TYPE=Release
+cmake --build build/native-windows
+```
+
+It writes `siicl_dynarmic.dll` and `lz4.dll`, which link MinGW's C and C++ runtimes statically and so import only Windows' own DLLs. On Windows siicl loads them from `build/native`, or from the files that `$SIICL_DYNARMIC` and `$SIICL_LZ4` name. `scripts/windows.sh` copies them there. dynarmic needs only Boost's header-only parts, so the build hands it the build host's Boost headers through a folder that holds nothing else (`native/cmake/boost-headers`).
+
+Windows has no `MAP_NORESERVE`. So on Windows the page tables count against the commit limit: 2.1 GiB for a 39-bit address space. They still take physical memory only where they are touched. The tables can't be committed bit by bit as pages are mapped, because dynarmic reads the entries of unmapped pages too.
 
 - A `Machine` holds the page tables and the exclusive monitor; each `Core` is one CPU. `Core.run()` returns the same `siicl.cpu.Stop` as `Cpu.run()`.
 - Pages that can be both read and written go into dynarmic's page table, so the generated code reaches them directly. Accesses to other pages, such as code and read-only data, and accesses that cross a page boundary go to callbacks that check the permissions.

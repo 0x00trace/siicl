@@ -22,14 +22,14 @@ def test_scan_writes_report_outside_the_repo(tmp_path, capsys):
 
     assert cli.main(["scan", str(src), "--out", str(out), "--jobs", "1"]) == 0
 
-    report = json.loads((out / "report.json").read_text())
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
     assert report["title_id"] == "0400000000001000"
     assert [m["name"] for m in report["modules"]] == ["main"]
     ids = {f["id"] for f in report["combined"]["features"]}
     assert {"FEAT_LSE", "FEAT_FP16", "FEAT_PAuth_HINT", "FEAT_PAuth"} <= ids
     assert report["combined"]["svc"] == {"0x21": 1, "0x80": 1}
     assert report["npdm"]["caps"]["svcs"] == [0x01, 0x21, 0x80]
-    md = (out / "report.md").read_text()
+    md = (out / "report.md").read_text(encoding="utf-8")
     assert "| 0x80 | SetGpuMemoryAttribute (Switch 2) | yes | 1 |" in md
     assert "| 0x01 | SetHeapSize | yes | 0 |" in md
 

@@ -249,6 +249,7 @@ def test_stage_must_match_header():
 
 _DIMS = {"1D": 0, "2D": 1, "3D": 2, "CUBE": 3, "ARRAY_1D": 4, "ARRAY_2D": 5, "ARRAY_CUBE": 7}
 _LODS = {"": 0, "LZ": 1, "LB": 2, "LL": 3}
+_BINDLESS = {"TEX": 0x361, "TLD": 0x366, "TXD": 0x36D, "TXQ": 0x370}  # the opcode of each with a handle in a register
 
 
 def tex(name, d, a, b, d2, offset, dim="2D", mask=0xF, mods=(), handle="cbuf", field=0):
@@ -256,7 +257,7 @@ def tex(name, d, a, b, d2, offset, dim="2D", mask=0xF, mods=(), handle="cbuf", f
 
     With handle="ureg", offset is the number of the uniform register that holds the handle."""
     opcode = {"TEX": 0xB60, "TLD": 0xB66, "TXD": 0xB6C, "TXQ": 0xB6F}[name]
-    opcode = {"cbuf": opcode, "bindless": 0x361, "ureg": opcode | 0xF00}[handle]
+    opcode = {"cbuf": opcode, "bindless": _BINDLESS[name], "ureg": opcode | 0xF00}[handle]
     lod = next((m for m in mods if m in _LODS), "")
     f = {16: d, 24: a, 32: b, 64: d2, 72: mask, 84: 1, 87: _LODS[lod], 78: "DC" in mods, 76: "AOFFI" in mods}
     if handle == "cbuf":
@@ -268,7 +269,8 @@ def tex(name, d, a, b, d2, offset, dim="2D", mask=0xF, mods=(), handle="cbuf", f
     else:
         f |= {61: _DIMS[dim]}
     r = lambda n: "RZ" if n == 255 else f"R{n}"  # noqa: E731
-    shown = [m for m in ("B" if handle == "bindless" else "", lod, *mods) if m and m not in _LODS or m == lod and m]
+    bindless = "B" if handle == "bindless" and name in ("TEX", "TLD") else ""  # TXD and TXQ have no B
+    shown = [m for m in (bindless, lod, *mods) if m and m not in _LODS or m == lod and m]
     text = ".".join([name, *dict.fromkeys(shown)])
     ops = [r(d2), r(d), r(a)] + ([] if name == "TXQ" else [r(b)])
     if name == "TXQ":
@@ -405,6 +407,7 @@ def test_texture_write_mask(d, d2, mask, written):
         (tex("TEX", 0, 4, 6, 255, 0x20, mask=0x1, mods=("LZ", "AOFFI", "DC")), "fragment", "AOFFI"),
         (tex("TEX", 0, 4, 5, 255, 0, mods=("LZ",), handle="bindless"), "fragment", "traced to"),
         (tex("TEX", 0, 4, 5, 255, 0, mods=("LB",), handle="bindless"), "fragment", "bindless TEX.B.LB"),
+        (tex("TXD", 0, 4, 6, 255, 0, handle="bindless"), "fragment", "bindless TXD"),
         (tex("TEX", 0, 4, 5, 255, 4, mods=("LZ",), handle="ureg", field=2), "fragment", "uniform register"),
         (tex("TEX", 0, 4, 5, 255, 4, mods=("LZ",), handle="ureg"), "fragment", "writes ureg 4"),
         (tex("TEX", 0, 4, 5, 255, 0x20, "ARRAY_CUBE", mask=0x1, mods=("LZ",)), "fragment", "ARRAY_CUBE"),
@@ -415,6 +418,7 @@ def test_texture_write_mask(d, d2, mask, written):
         "offset-with-compare",
         "bindless-immediate",
         "bindless-bias",
+        "bindless-gradient",
         "uniform-register-field",
         "uniform-register-unwritten",
         "cube-array",
@@ -662,4 +666,16 @@ def test_texture_offset_computed_at_run_time_is_unsupported():
     lines = [ldc(10, 0x50), tex("TEX", 0, 4, 10, 255, 0x20, mask=0x1, mods=("LZ", "AOFFI"))]
     header = GraphicsHeader.parse(pixel_header({}, 0xF, 0))
     with pytest.raises(translate.Unsupported, match="offset computed at run time"):
+        translate.translate_graphics(texture_program(*lines), header, "fragment")
+
+
+def test_too_many_interface_variables_for_one_entry_point():
+    # Texture uses of distinct handles and dimensions, with the program's two other variables one more
+    # than an OpEntryPoint lists.
+    dims = ("1D", "2D", "3D", "CUBE")
+    lines = [tex("TEX", 0, 4, 5, 255, k // 4 * 4, dim=dims[k % 4], mask=0x1) for k in range(65529)]
+    header = GraphicsHeader.parse(pixel_header({}, 0xF, 0))
+    with pytest.raises(
+        translate.Unsupported, match=r"^65531 interface variables, more than one entry point holds \(65530\)$"
+    ):
         translate.translate_graphics(texture_program(*lines), header, "fragment")

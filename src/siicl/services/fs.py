@@ -275,6 +275,8 @@ class FileSystem(Service):
                 return RESULT_INVALID_SIZE  # before the file is created
             if not path.parent.is_dir():
                 raise FileNotFoundError
+            if path.is_dir():  # Windows refuses to open a folder as a permission, not EEXIST
+                raise FileExistsError(path)
             with path.open("xb") as f:
                 f.truncate(size)
 
@@ -282,7 +284,12 @@ class FileSystem(Service):
 
     @command(1)
     def DeleteFile(self, call: Call) -> int:
-        return self._run(call, lambda path: path.unlink())
+        def delete(path: Path) -> None:
+            if path.is_dir() and not path.is_symlink():  # Windows refuses it as a permission, not EISDIR
+                raise IsADirectoryError(path)
+            path.unlink()
+
+        return self._run(call, delete)
 
     @command(2)
     def CreateDirectory(self, call: Call) -> int:

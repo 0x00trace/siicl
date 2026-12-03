@@ -126,8 +126,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
         report.modules.append(ModuleScan(name, len(text), exe.module_id.hex(), scan))
 
     md = to_markdown(report)
-    (out_dir / "report.md").write_text(md + "\n")
-    (out_dir / "report.json").write_text(json.dumps(to_dict(report), indent=2) + "\n")
+    (out_dir / "report.md").write_text(md + "\n", encoding="utf-8", newline="\n")
+    (out_dir / "report.json").write_text(json.dumps(to_dict(report), indent=2) + "\n", encoding="utf-8", newline="\n")
     print(md)
     print(f"\nWrote {out_dir / 'report.md'} and {out_dir / 'report.json'}", file=sys.stderr)
     return 0
@@ -238,7 +238,7 @@ def cmd_boot(args: argparse.Namespace) -> int:
     # working copy of another boot with the same output folder.
     process.save_root = Path(tempfile.mkdtemp(prefix="save-", dir=out_dir))
     try:
-        with log_path.open("w") as log:
+        with log_path.open("w", encoding="utf-8", newline="\n") as log:
             print(
                 f"siicl boot log for {source.name}" + (f", title {title_id:016X}" if title_id is not None else ""),
                 file=log,
@@ -270,6 +270,8 @@ def _open_window(process, label: str) -> str:
         return "window: off, it needs --gpu vulkan"
     process.window = window.open_window(f"siicl {label}", 1280, 720)
     if process.window is None:
+        if paths.WINDOWS:
+            return "window: off, Windows could not create it"
         return "window: off, no X display (DISPLAY unset, or libX11 or the display could not be opened)"
     return "window: open, 1280x720"
 
@@ -308,7 +310,7 @@ def cmd_vzip_list(args: argparse.Namespace) -> int:
 
 def _read_paths(path: Path) -> dict[str, str]:
     out = {}
-    for line in path.read_text().splitlines()[1:]:
+    for line in path.read_text(encoding="utf-8").splitlines()[1:]:
         name, _, p = line.partition("\t")
         out[name] = p
     return out
@@ -331,7 +333,7 @@ def cmd_vzip_paths(args: argparse.Namespace) -> int:
         found = vzip.recover_paths(r)
         total = len(r.entries)
     out.parent.mkdir(parents=True, exist_ok=True)
-    with open(out, "w") as f:
+    with open(out, "w", encoding="utf-8", newline="\n") as f:
         f.write("name\tpath\n")
         for name, p in sorted(found.items(), key=lambda kv: kv[1]):
             f.write(f"{name}\t{p}\n")
@@ -389,7 +391,7 @@ def cmd_vzip_extract(args: argparse.Namespace) -> int:
         chosen = list({e.index: e for e in chosen}.values())
         print(f"Extracting {len(chosen):,} files, {_gib(sum(e.size for e in chosen))}, to {out}", file=sys.stderr)
         out.mkdir(parents=True, exist_ok=True)
-        with open(out / "index.tsv", "w") as listing:
+        with open(out / "index.tsv", "w", encoding="utf-8", newline="\n") as listing:
             listing.write("file\tname\tkey\tsize\ttype\taliases\n")
             for e in chosen:
                 data = r.read(e, max_size=1 << 62)
@@ -712,15 +714,15 @@ def cmd_roadmap(args: argparse.Namespace) -> int:
         return 1
     doc = Path(args.doc) if args.doc else root / "docs" / "roadmap.md"
     out = Path(args.out) if args.out else root / "docs" / "roadmap.svg"
-    milestones = roadmap.parse(doc.read_text())
+    milestones = roadmap.parse(doc.read_text(encoding="utf-8"))
     svg = roadmap.render_svg(milestones)
     if args.check:
-        if out.is_file() and out.read_text() == svg:
+        if out.is_file() and out.read_text(encoding="utf-8") == svg:
             print(f"{out} matches {doc}")
             return 0
         print(f"{out} does not match {doc}. Run: uv run siicl roadmap", file=sys.stderr)
         return 1
-    out.write_text(svg)
+    out.write_text(svg, encoding="utf-8", newline="\n")
     print(f"Wrote {out}: {roadmap.summary(milestones)}")
     return 0
 
@@ -903,6 +905,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        # Game text a console's encoding lacks (cp1252 on Windows, say) is escaped, not an error.
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)

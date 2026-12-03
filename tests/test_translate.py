@@ -153,6 +153,20 @@ def test_untranslatable_instruction():
         translate.translate(prog.instructions, INFO)
 
 
+def test_blocks_up_to_the_switch_limit(tmp_path):
+    # Each EXIT but the last ends a basic block. SPIR-V allows an OpSwitch 16,383 cases.
+    prog = interp.Program(program(*[exit_()] * 16383), INFO)
+    validate(translate.translate(prog.instructions, INFO), tmp_path)
+
+
+def test_too_many_blocks_for_one_switch():
+    prog = interp.Program(program(*[exit_()] * 16384), INFO)
+    with pytest.raises(
+        translate.Unsupported, match=r"^16384 basic blocks, more than one SPIR-V switch holds \(16383\)$"
+    ):
+        translate.translate(prog.instructions, INFO)
+
+
 # A jump table as the compiler builds one: lanes take case tid % 4, whose address BRX reads from
 # constant buffer 1, the program's own constant data. Case 3 shares case 1's code, and the word after
 # the table is not an instruction's address. Each case leaves a different value.
