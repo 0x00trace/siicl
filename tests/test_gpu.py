@@ -2,9 +2,9 @@
 
 import struct
 
-from siicl import gpu, mme
+from siicl import gpu, gpucopy, mme
 from siicl.gpfifo import INCREASING, NON_INCREASING, header
-from siicl.mme import IMM, LOAD0, OUT_ALU0, OUT_IMM0, OUT_IMM1, ZERO, Out
+from siicl.mme import IMM, IMMPAIR, LOAD0, OUT_ALU0, OUT_IMM0, OUT_IMM1, ZERO, Out
 from tests.test_mme import alu, emit_method, emit_reg, inst, program
 
 THREE_D, COMPUTE = 0, 1  # the subchannels the tests bind
@@ -109,6 +109,38 @@ def test_a_macro_reads_its_parameters_from_memory():
     assert (engine.state(0x1A00), engine.state(0x1A04)) == (21, 22) and not engine.caller.starved
     executor.run(call(4, 1, 0x1000))
     assert "MME read of 2 words at 0x100001000 not mapped" in executor.stats()
+
+
+def test_a_macro_waits_for_the_firmware_call_it_made():
+    # Clear the scratch register, make the call, then loop until the register reads 1.
+    scratch = gpu.SET_MME_SHADOW_SCRATCH
+    macro = program(
+        inst(alu(mme.ADD, imm=emit_method(scratch)), out0=Out(OUT_IMM0, OUT_ALU0)),
+        inst(alu(mme.ADD, imm=emit_method(gpu.SET_FALCON04)), out0=Out(OUT_IMM0, OUT_ALU0)),
+        inst(alu(mme.STATE, 1, ZERO, IMM, imm=scratch >> 2), alu(mme.ADD, 2, 2, IMM, 1)),
+        inst(alu(mme.BEQ, ZERO, 1, IMMPAIR, -1 & 0x1FFF), alu(mme.ADD, imm=1)),  # branch back while r1 != 1
+        inst(alu(mme.ADD, ZERO, 2, ZERO), alu(mme.ADD, imm=emit_method(0x1A08)), Out(OUT_IMM1, OUT_ALU0)),
+    )  # fmt: skip
+    executor, _ = run(upload(6, macro), call(6, 0))
+    assert three_d(executor).state(0x1A08) == 1  # one pass of the loop
+
+
+def test_a_macro_loop_feeds_a_whole_inline_upload():
+    # LINE_LENGTH_IN = 4 * count, one line, to 0x5000; then `count` passes that emit a data word each.
+    # The loop's back branch carries the end mark, as the last instruction but one.
+    macro = program(
+        inst(alu(mme.ADD, 0, LOAD0), alu(mme.ADD, imm=emit_method(gpucopy.LINE_LENGTH_IN, 1)), Out(OUT_IMM1)),
+        inst(alu(mme.SLL, 1, 0, IMM, 2), alu(mme.ADD, imm=1), Out(0, OUT_ALU0), Out(0, OUT_IMM1)),
+        inst(alu(mme.ADD, imm=0), alu(mme.ADD, imm=0x5000), Out(0, OUT_IMM0), Out(0, OUT_IMM1)),
+        inst(alu(mme.ADD, imm=emit_method(gpucopy.LAUNCH_DMA)), alu(mme.ADD, imm=1), Out(OUT_IMM0, OUT_IMM1)),
+        inst(alu(mme.ADD, imm=emit_method(gpucopy.LOAD_INLINE_DATA)), out0=Out(OUT_IMM0)),
+        inst(alu(mme.ADD, 0, 0, IMM, -1), out0=Out(0, OUT_ALU0)),
+        inst(alu(mme.BEQ, ZERO, 0, ZERO, -1 & 0x1FFF)),  # branch back while r0 != 0
+    )  # fmt: skip
+    written = {}
+    executor, _ = run(upload(7, macro), call(7, 3), write=lambda address, data: written.update({address: data}) or True)
+    assert written == {0x5000: struct.pack("<3I", 2, 1, 0)}
+    assert "cut short" not in executor.stats()
 
 
 def test_a_clear_reports_its_values_and_targets():

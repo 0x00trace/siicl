@@ -30,6 +30,8 @@ TRACK, TRACK_WITH_FILTER, PASSTHROUGH, REPLAY = range(4)
 SET_MME_MEM_ADDRESS_A, SET_MME_MEM_ADDRESS_B = 0x550, 0x554
 MME_DMA_READ_FIFOED = 0x560  # reads words of memory into the running macro's parameters
 SET_INSTANCE_COUNT = 0x220
+SET_FALCON04 = 0x2310  # a firmware call; it sets SET_MME_SHADOW_SCRATCH to 1 when it is done
+SET_MME_SHADOW_SCRATCH = 0x3400
 DRAW_INDEX_BUFFER_BEGIN_END_A, DRAW_INDEX_BUFFER_BEGIN_END_B = 0x268, 0x26C
 DRAW_VERTEX_ARRAY_BEGIN_END_A, DRAW_VERTEX_ARRAY_BEGIN_END_B = 0x270, 0x274
 SET_COLOR_TARGET_A = 0x800  # + 64 per target: A, B (address), width, height, format, ...
@@ -232,6 +234,8 @@ class Engine3D(MacroEngine):
                 DRAW_VERTEX_ARRAY_BEGIN_END_B: self._begin_end(False, DRAW_VERTEX_ARRAY_BEGIN_END_A),
                 CLEAR_SURFACE: self._clear,
                 MME_DMA_READ_FIFOED: self._read_fifoed,
+                # The macro that makes the call loops until the firmware reports it done.
+                SET_FALCON04: lambda v: self.regs.__setitem__(SET_MME_SHADOW_SCRATCH, 1),
             }
         )
         for method in (DRAW_VERTEX_ARRAY_INSTANCE_FIRST, DRAW_VERTEX_ARRAY_INSTANCE_SUBSEQUENT):

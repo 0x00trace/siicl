@@ -245,10 +245,23 @@ def test_backward_branch_counts_down():
         inst(alu(mme.ADD, 0, LOAD0)),
         inst(alu(mme.ADD, 0, 0, IMM, -1), alu(mme.ADD, imm=emit_method(0x600)), Out(OUT_IMM1, OUT_ALU0)),
         inst(alu(mme.BEQ, ZERO, 0, ZERO, -1 & 0x1FFF)),  # branch back while r0 != 0 (expect false)
-        NOP,  # the end mark goes after the loop: a taken branch would run the delay slot and stop
+        NOP,
     )
     r.call(3)
     assert [v for _, v in r.emits] == [2, 1, 0]
+
+
+def test_an_end_mark_on_a_taken_branch_waits_for_the_fall_through():
+    r = Run(
+        inst(alu(mme.ADD, 0, LOAD0)),
+        inst(alu(mme.ADD, 0, 0, IMM, -1), alu(mme.ADD, imm=emit_method(0x600)), Out(OUT_IMM1, OUT_ALU0)),
+        inst(alu(mme.BEQ, ZERO, 0, ZERO, -1 & 0x1FFF), end=True),  # branch back while r0 != 0
+        emit_reg(0, 0x700),  # runs once, after the last pass, and ends the macro
+        emit_reg(0, 0x800),
+        end=False,
+    )
+    assert r.call(3).done
+    assert r.emits == [(0x600, 2), (0x600, 1), (0x600, 0), (0x700, 0)]
 
 
 def test_branch_stop_offset_ends_the_macro():

@@ -290,7 +290,9 @@ class MacroCall:
             if self.end_next or self.stop:
                 self.done = True
                 return
-            self.end_next = inst.end_next
+            # The end mark counts only when control falls through: a taken branch carries on, so a loop
+            # whose back branch is marked ends after the instruction that follows its last pass.
+            self.end_next = inst.end_next and self.next_ip == self.ip + 1
             if self.loop_count > 0 and self.ip == self.loop_end:
                 self.loop_count -= 1
                 self.next_ip = self.loop_start + 1
