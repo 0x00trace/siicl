@@ -131,10 +131,11 @@ def _index_range(raw: bytes, size: int, restart: int | None) -> tuple[int, int, 
 
 class _IndexRanges:
     """The _index_range results of the index buffers drawn last, kept while their bytes and the packed
-    indices fit in a budget. A buffer that doesn't fit alone is answered but not kept."""
+    indices fit in a budget, and their number in a limit (each entry costs Python objects besides its
+    bytes). A buffer that doesn't fit alone is answered but not kept."""
 
-    def __init__(self, budget: int) -> None:
-        self.budget, self.used = budget, 0
+    def __init__(self, budget: int, max_entries: int = 4096) -> None:
+        self.budget, self.max_entries, self.used = budget, max_entries, 0
         self.entries: OrderedDict[tuple[bytes, int, int | None], tuple[int, int, bytes, int] | None] = OrderedDict()
 
     @staticmethod
@@ -151,7 +152,7 @@ class _IndexRanges:
         if cost <= self.budget:
             self.entries[key] = found
             self.used += cost
-            while self.used > self.budget:
+            while self.used > self.budget or len(self.entries) > self.max_entries:
                 (old, _, _), dropped = self.entries.popitem(last=False)
                 self.used -= self._cost(old, dropped)
         return found
