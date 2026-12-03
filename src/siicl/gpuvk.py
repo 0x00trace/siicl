@@ -777,9 +777,9 @@ class VulkanBackend:
         uploaded when guest memory has changed, or why a draw that samples it is skipped.
 
         A depth-stencil format's depth and stencil are its components R and G, the stencil the one of
-        type UINT, and a header whose swizzle names that one, in any lane, samples the stencil. The
-        view of either aspect holds it in R: the sources naming that aspect's component read R, and
-        the ones naming the other's read zero."""
+        type UINT. A header samples the aspect whose component its swizzle names first, in lane order
+        (siicl doesn't know which lanes a program reads). The view of either aspect holds it in R: the
+        sources naming that aspect's component read R, and the ones naming the other's read zero."""
         header = surfaces.TextureHeader.parse(raw)
         if header.format is None:
             self.texture_counts[f"unknown format {header.components:#x}/{header.data_types[0]}"] += 1
@@ -794,7 +794,8 @@ class VulkanBackend:
         stencil = False
         if header.format.vk in _STENCIL_FORMATS:
             unsigned = {source: header.data_types[source - 2] == surfaces.UINT for source in (2, 3)}  # R, G
-            stencil = any(unsigned[source] for source in header.swizzle if source in unsigned)
+            named = [source for source in header.swizzle if source in unsigned]
+            stencil = bool(named) and unsigned[named[0]]
             if stencil and binding.shadow:
                 self.note("a depth comparison with a stencil texture")
                 return "draws skipped: depth comparison of a stencil texture"

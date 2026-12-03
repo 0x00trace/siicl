@@ -621,30 +621,53 @@ def test_the_stencil_of_a_depth_stencil_surface_is_sampled_as_an_unsigned_intege
     assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
 
 
-@pytest.mark.parametrize("aspect", ["stencil", "depth"])
-def test_a_z24s8_texture_in_guest_memory_has_its_stencil_in_the_low_byte(drawer, tmp_path, aspect):
+Z24S8_WORD, S8Z24_WORD = 0x3F1234 << 8 | 0x80, 0x80 << 24 | 0x3F1234  # depth 0x3F1234, stencil 0x80
+
+
+@pytest.mark.parametrize(
+    ("fmt", "word", "types", "swizzle", "colour"),
+    [
+        (
+            0x29,
+            Z24S8_WORD,
+            (s.UINT, s.UNORM),
+            (s.SOURCE_R, s.SOURCE_ZERO, s.SOURCE_ZERO, s.SOURCE_ONE_INT),
+            (0x80, 0, 0),
+        ),
+        (0x29, Z24S8_WORD, (s.UINT, s.UNORM), (s.SOURCE_G, s.SOURCE_G, s.SOURCE_G, s.SOURCE_ONE_FLOAT), (0x3F,) * 3),
+        (
+            0x2B,
+            S8Z24_WORD,
+            (s.UNORM, s.UINT),
+            (s.SOURCE_R, s.SOURCE_G, s.SOURCE_ZERO, s.SOURCE_ONE_FLOAT),
+            (0x3F, 0, 0),
+        ),
+    ],
+    ids=["z24s8-stencil", "z24s8-depth", "s8z24-depth-then-stencil"],
+)
+def test_a_depth_stencil_texture_in_guest_memory_samples_the_aspect_its_swizzle_names_first(
+    drawer, tmp_path, fmt, word, types, swizzle, colour
+):
     """Z24S8 keeps the stencil in the low byte of each word and the depth in the 24 bits above it,
-    the other way round from D24_UNORM_S8_UINT: a header naming its UINT component samples the low
-    byte, and one naming its UNORM component the depth."""
+    the other way round from S8Z24 and D24_UNORM_S8_UINT. A header samples the aspect its swizzle
+    names first: the stencil (the UINT component) as an integer, or the depth, which reads zero in
+    the lanes that name the stencil."""
     renderer = drawer
     if not renderer.gpu.format_features(s.VK_D24_UNORM_S8_UINT):
         pytest.skip(f"{renderer.gpu.name} has no D24_UNORM_S8_UINT")
     memory, read = texture_memory()
-    if aspect == "stencil":
+    if swizzle[3] == s.SOURCE_ONE_INT:  # the stencil: texture_memory's program would write its bits
         pixel = pixel_header({0: 0xAA}, 0xF, 0) + program(*stencil_program())
         memory[PIXEL_PROGRAM - MEMORY : PIXEL_PROGRAM - MEMORY + len(pixel)] = pixel
-        swizzle, colour = (s.SOURCE_R, s.SOURCE_ZERO, s.SOURCE_ZERO, s.SOURCE_ONE_INT), (0x80, 0, 0, 255)
-    else:  # texture_memory's program writes what it samples
-        swizzle, colour = (s.SOURCE_G, s.SOURCE_G, s.SOURCE_G, s.SOURCE_ONE_FLOAT), (0x3F, 0x3F, 0x3F, 255)
-    header = texture_header(TEXEL, 16, 16, 1, swizzle, fmt=0x29, types=(s.UINT, s.UNORM, s.UNORM, s.UNORM))
+    header = texture_header(TEXEL, 16, 16, 1, swizzle, fmt=fmt, types=(*types, s.UNORM, s.UNORM))
     memory[TIC + 32 * 3 - MEMORY : TIC + 32 * 4 - MEMORY] = header
-    texels = s.swizzle(struct.pack("<I", 0x3F1234 << 8 | 0x80) * 256, s.TextureHeader.parse(header).desc())
+    texels = s.swizzle(struct.pack("<I", word) * 256, s.TextureHeader.parse(header).desc())
     memory[TEXEL - MEMORY : TEXEL - MEMORY + len(texels)] = texels
     backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=1, read=read)
     executor = run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
     assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
     executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
-    black, inside = bytes((0, 0, 0, 255)), bytes(colour)
+    black, inside = bytes((0, 0, 0, 255)), bytes((*colour, 255))
     rows = [black * 64] * 8 + [black * 16 + inside * 32 + black * 16] * 16 + [black * 64] * 8
     assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
 
