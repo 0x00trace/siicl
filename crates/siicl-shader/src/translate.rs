@@ -65,9 +65,14 @@ use std::fmt::Write as _;
 
 use crate::nvshader::{ComputeInfo, GraphicsHeader};
 use crate::sass::{self, Instruction, Kind, Operand};
-use crate::spirv::dim;
+use crate::spirv::{self, Module, Op, capability, decoration, dim, glsl, storage};
 use crate::{Error, Result};
 
+#[allow(dead_code)] // until `emit` dispatches to the rules (M3)
+mod float;
+#[allow(dead_code)]
+mod integer;
+#[allow(dead_code)]
 mod memory;
 
 pub use memory::fswzadd_lanes;
@@ -783,4 +788,577 @@ pub(crate) fn operand_repr(op: &Operand) -> String {
         py(op.hidden)
     );
     out
+}
+
+// -- the translator's state ---------------------------------------------------------------
+
+/// The register file of a Function variable (the `kind` of Python's `var`): the general,
+/// predicate, uniform and uniform predicate registers, and the internal program counter and
+/// step counter of the dispatch loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // until `run` uses it (M3)
+enum RegFile {
+    R = 0,
+    P = 1,
+    Ur = 2,
+    Up = 3,
+    Pc = 4,
+    Steps = 5,
+}
+
+#[allow(dead_code)] // until `run` uses it (M3)
+impl RegFile {
+    /// The prefix of the variable's debug name.
+    const fn prefix(self) -> &'static str {
+        match self {
+            Self::R => "R",
+            Self::P => "P",
+            Self::Ur => "UR",
+            Self::Up => "UP",
+            Self::Pc => "pc",
+            Self::Steps => "steps",
+        }
+    }
+
+    /// Whether the registers of the file hold a bool rather than a 32-bit word.
+    const fn is_pred(self) -> bool {
+        matches!(self, Self::P | Self::Up)
+    }
+}
+
+/// The attribute of an Input or Output variable (the second half of Python's `attrs` keys):
+/// a generic attribute index, or a built-in's name such as `"position"` or `"FrontFacing"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // until `run` uses it (M3)
+enum Attr {
+    Generic(u32),
+    Named(&'static str),
+}
+
+/// The image variable of a surface: (variable, image type, dim).
+type SurfaceImage = (u32, u32, &'static str);
+
+/// The state of one translation (Python's `_Translator`): the module being built, the
+/// resources and interface variables, and the Function variable of each register used.
+#[allow(dead_code)] // until `run` uses it (M3)
+struct Translator<'a> {
+    ins: &'a [Instruction],
+    info: Option<&'a ComputeInfo<'a>>,
+    /// Constant buffer 1, which graphics programs read through their bindings.
+    constants: &'a [u8],
+    header: Option<&'a GraphicsHeader>,
+    stage: &'static str,
+    /// The clip distances written to ClipDistance (a mask).
+    clips: u8,
+    /// (storage class, attribute) -> Input or Output variable, in creation order.
+    attrs: Vec<(u32, Attr, u32)>,
+    step_limit: u32,
+    log: bool,
+    m: Module,
+    u32: u32,
+    u64: u32,
+    i32: u32,
+    f32: u32,
+    bool: u32,
+    uvec3: u32,
+    uvec4: u32,
+    vec4f: u32,
+    /// OpVariable words for the entry block.
+    vars: Vec<u32>,
+    /// The variable of each register below 256 of R, P, UR and UP, 0 when not created yet.
+    regs: [[u32; 256]; 4],
+    /// The variables of pc and steps.
+    internal: [u32; 2],
+    /// The variables of registers the arrays above don't hold: (file, n, variable).
+    more_regs: Vec<(RegFile, u32, u32)>,
+    /// The variable that writes to a clip distance that is not enabled go to, 0 when not created.
+    clip_sink: u32,
+    interface: Vec<u32>,
+    bindings: Vec<Binding>,
+    /// The storage buffer of each constant bank, 0 for a bank without one.
+    cbuf_vars: [u32; 256],
+    /// Surface handle -> (variable, type, dim), in creation order.
+    images: Vec<((i64, i64), SurfaceImage)>,
+    /// Compute built-in name -> Input variable, in creation order.
+    builtins: Vec<(&'static str, u32)>,
+    /// The storage buffer block types already decorated (Python's `_blocks`).
+    blocks: Vec<u32>,
+    /// The status buffer.
+    status: u32,
+    /// (bank, offset, offset2, dim, shadow) -> (variable, sampled image type, image type).
+    textures: Vec<(TextureUse, (u32, u32, u32))>,
+    shared_words: u32,
+    /// The Workgroup array of shared memory, 0 when the program has none.
+    shared: u32,
+    /// The index of the instruction being translated.
+    index: usize,
+}
+
+#[allow(dead_code)] // until `run` uses it (M3)
+impl<'a> Translator<'a> {
+    /// A translator of `instructions`, with the capabilities and types every module declares.
+    fn new(
+        instructions: &'a [Instruction],
+        info: Option<&'a ComputeInfo<'a>>,
+        step_limit: u32,
+        log: bool,
+        header: Option<&'a GraphicsHeader>,
+        stage: &'static str,
+        constants: &'a [u8],
+    ) -> Self {
+        let mut m = Module::new();
+        for cap in [
+            capability::Shader,
+            capability::Int64,
+            capability::ImageQuery,
+            capability::SignedZeroInfNanPreserve,
+        ] {
+            m.capability(cap);
+        }
+        let u32 = m.uint();
+        let u64 = m.int(64, false);
+        let i32 = m.int(32, true);
+        let f32 = m.float(32);
+        let bool = m.bool();
+        let uvec3 = m.vector(u32, 3);
+        let uvec4 = m.vector(u32, 4);
+        let vec4f = m.vector(f32, 4);
+        Self {
+            ins: instructions,
+            info,
+            constants: info.map_or(constants, |info| info.constants),
+            header,
+            stage,
+            clips: header.map_or(0, GraphicsHeader::clip_distances),
+            attrs: Vec::new(),
+            step_limit,
+            log,
+            m,
+            u32,
+            u64,
+            i32,
+            f32,
+            bool,
+            uvec3,
+            uvec4,
+            vec4f,
+            vars: Vec::new(),
+            regs: [[0; 256]; 4],
+            internal: [0; 2],
+            more_regs: Vec::new(),
+            clip_sink: 0,
+            interface: Vec::new(),
+            bindings: Vec::new(),
+            cbuf_vars: [0; 256],
+            images: Vec::new(),
+            builtins: Vec::new(),
+            blocks: Vec::new(),
+            status: 0,
+            textures: Vec::new(),
+            shared_words: 0,
+            shared: 0,
+            index: 0,
+        }
+    }
+}
+
+#[allow(dead_code)] // until `run` uses it (M3)
+impl Translator<'_> {
+    /// The variable of register `n` of a file in the arrays, or 0 when it is kept in
+    /// `more_regs` or not created yet.
+    fn reg_slot(&self, file: RegFile, n: u32) -> u32 {
+        match file {
+            RegFile::R | RegFile::P | RegFile::Ur | RegFile::Up if n < 256 => {
+                self.regs[file as usize][n as usize]
+            }
+            RegFile::Pc | RegFile::Steps if n == 0 => self.internal[file as usize - 4],
+            _ => self
+                .more_regs
+                .iter()
+                .find(|&&(f, k, _)| f == file && k == n)
+                .map_or(0, |&(_, _, vid)| vid),
+        }
+    }
+
+    /// The Function variable for register `n` of a file: R, P, UR, UP, or an internal one
+    /// (Python's `var`).
+    fn var(&mut self, file: RegFile, n: u32) -> u32 {
+        let found = self.reg_slot(file, n);
+        if found != 0 {
+            return found;
+        }
+        let m = &mut self.m;
+        let ty = if file.is_pred() { self.bool } else { self.u32 };
+        let init = if file.is_pred() {
+            m.boolean(false)
+        } else {
+            m.u32(0)
+        };
+        let vid = m.id();
+        let ptr = m.pointer(storage::Function, ty);
+        spirv::encode(
+            &mut self.vars,
+            Op::Variable,
+            &[ptr, vid, storage::Function, init],
+        );
+        let mut name = String::with_capacity(8);
+        let _ = write!(name, "{}{n}", file.prefix());
+        m.name(vid, &name);
+        match file {
+            RegFile::R | RegFile::P | RegFile::Ur | RegFile::Up if n < 256 => {
+                self.regs[file as usize][n as usize] = vid;
+            }
+            RegFile::Pc | RegFile::Steps if n == 0 => self.internal[file as usize - 4] = vid,
+            _ => self.more_regs.push((file, n, vid)),
+        }
+        vid
+    }
+
+    /// The value of register `n` of a file.
+    fn load(&mut self, file: RegFile, n: u32) -> u32 {
+        let ty = if file.is_pred() { self.bool } else { self.u32 };
+        let var = self.var(file, n);
+        self.m.val(Op::Load, ty, &[var])
+    }
+
+    /// Store `value` to register `n` of a file.
+    fn store(&mut self, file: RegFile, n: u32, value: u32) {
+        let var = self.var(file, n);
+        self.m.op(Op::Store, &[var, value]);
+    }
+}
+
+// -- small helpers -------------------------------------------------------------------------
+
+#[allow(dead_code)] // until `run` uses it (M3)
+impl Translator<'_> {
+    /// A result of type `ty`.
+    fn v(&mut self, op: Op, ty: u32, args: &[u32]) -> u32 {
+        self.m.val(op, ty, args)
+    }
+
+    /// The 32-bit unsigned constant `value`.
+    fn u(&mut self, value: u32) -> u32 {
+        self.m.u32(value)
+    }
+
+    /// A bool result.
+    fn b(&mut self, op: Op, args: &[u32]) -> u32 {
+        self.m.val(op, self.bool, args)
+    }
+
+    /// `cond ? a : b` on 32-bit words.
+    fn sel(&mut self, cond: u32, a: u32, b: u32) -> u32 {
+        self.m.val(Op::Select, self.u32, &[cond, a, b])
+    }
+
+    /// `cond ? a : b` on values of type `ty`.
+    fn sel_as(&mut self, ty: u32, cond: u32, a: u32, b: u32) -> u32 {
+        self.m.val(Op::Select, ty, &[cond, a, b])
+    }
+
+    /// The word `x` as a float.
+    fn as_f(&mut self, x: u32) -> u32 {
+        self.v(Op::Bitcast, self.f32, &[x])
+    }
+
+    /// The float `x` as a word.
+    fn as_u(&mut self, x: u32) -> u32 {
+        self.v(Op::Bitcast, self.u32, &[x])
+    }
+
+    /// A float operation that must not be contracted with another (no fused multiply-add).
+    fn fop(&mut self, op: Op, args: &[u32]) -> u32 {
+        let r = self.v(op, self.f32, args);
+        self.m.decorate(r, decoration::NoContraction, &[]);
+        r
+    }
+
+    /// Start a selection: code until `end_if` runs only when `cond` is true. Returns the
+    /// merge label.
+    fn if_(&mut self, cond: u32) -> u32 {
+        let m = &mut self.m;
+        let then = m.id();
+        let after = m.id();
+        m.op(Op::SelectionMerge, &[after, 0]);
+        m.op(Op::BranchConditional, &[cond, then, after]);
+        m.label(then);
+        after
+    }
+
+    /// End the selection that `if_` started.
+    fn end_if(&mut self, after: u32) {
+        self.m.op(Op::Branch, &[after]);
+        self.m.label(after);
+    }
+
+    /// The float word `x` with a denormal flushed to a zero of the same sign.
+    fn ftz(&mut self, x: u32) -> u32 {
+        let k = self.u(0x7F80_0000);
+        let exp = self.v(Op::BitwiseAnd, self.u32, &[x, k]);
+        let zero = self.u(0);
+        let sub = self.b(Op::IEqual, &[exp, zero]);
+        let k = self.u(0x8000_0000);
+        let sign = self.v(Op::BitwiseAnd, self.u32, &[x, k]);
+        self.sel(sub, sign, x)
+    }
+
+    /// Whether the float word `x` is a NaN.
+    fn is_nan(&mut self, x: u32) -> u32 {
+        let k = self.u(0x7FFF_FFFF);
+        let mag = self.v(Op::BitwiseAnd, self.u32, &[x, k]);
+        let inf = self.u(0x7F80_0000);
+        self.b(Op::UGreaterThan, &[mag, inf])
+    }
+
+    /// The float word `x` clamped to [0, 1], with a NaN giving 0.
+    fn sat(&mut self, x: u32) -> u32 {
+        let k = self.u(0x8000_0000);
+        let sign = self.v(Op::BitwiseAnd, self.u32, &[x, k]);
+        let zero = self.u(0);
+        let neg = self.b(Op::INotEqual, &[sign, zero]);
+        let nan = self.is_nan(x);
+        let to_zero = self.b(Op::LogicalOr, &[nan, neg]);
+        let zero = self.u(0);
+        let one = self.u(0x3F80_0000);
+        let low = self.m.ext(self.u32, glsl::UMin, &[x, one]);
+        self.sel(to_zero, zero, low)
+    }
+
+    /// The word `x` widened to 64 bits.
+    fn to64(&mut self, x: u32) -> u32 {
+        self.v(Op::UConvert, self.u64, &[x])
+    }
+
+    /// The low word of the 64-bit `x`.
+    fn lo32(&mut self, x: u32) -> u32 {
+        self.v(Op::UConvert, self.u32, &[x])
+    }
+
+    /// 1 when the bool `p` is true, else 0.
+    fn bit(&mut self, p: u32) -> u32 {
+        let one = self.u(1);
+        let zero = self.u(0);
+        self.sel(p, one, zero)
+    }
+}
+
+// -- operands -----------------------------------------------------------------------------
+
+#[allow(dead_code)] // until `run` uses it (M3)
+impl Translator<'_> {
+    /// The 32-bit value of a source operand, with its integer negation applied.
+    fn src(&mut self, op: &Operand) -> Result<u32> {
+        self.src_with(op, false, false)
+    }
+
+    /// The 32-bit value of a float source operand, with its absolute value and negation applied
+    /// to the sign bit.
+    fn src_fp(&mut self, op: &Operand) -> Result<u32> {
+        self.src_with(op, true, false)
+    }
+
+    /// The 32-bit value of a source operand (Python's `src` with its `fp` and `not_neg`
+    /// flags): a float operand's modifiers act on the sign bit, an integer operand's negation is
+    /// a bitwise not when `not_neg` is set and a two's complement negation otherwise.
+    fn src_with(&mut self, op: &Operand, fp: bool, not_neg: bool) -> Result<u32> {
+        let n = op.value;
+        if !op.suffix.is_empty() {
+            return Err(Error::unsupported(format!("operand suffix {}", op.suffix)));
+        }
+        let mut x = match op.kind {
+            Kind::Reg if n == 255 => self.u(0),
+            Kind::Reg => self.load(RegFile::R, n as u32),
+            Kind::Ureg if n == 63 => self.u(0),
+            Kind::Ureg => self.load(RegFile::Ur, n as u32),
+            Kind::Imm | Kind::Fimm => self.u(n as u32),
+            Kind::Cbuf => {
+                let bank = i64::from(op.bank);
+                match op.index {
+                    Some(index) if !index.is_zero() => {
+                        let base = self.src(&index.operand())?;
+                        let k = self.u(n as u32);
+                        let off = self.v(Op::IAdd, self.u32, &[base, k]);
+                        self.cbuf_bytes(bank, off, 4)?[0]
+                    }
+                    _ if n % 4 == 0 => {
+                        let index = self.u((n >> 2) as u32);
+                        self.cbuf_word(bank, index)?
+                    }
+                    _ => {
+                        let off = self.u(n as u32);
+                        self.cbuf_bytes(bank, off, 4)?[0]
+                    }
+                }
+            }
+            kind => return Err(Error::unsupported(format!("{} operand", kind.name()))),
+        };
+        if fp {
+            if op.abs {
+                let k = self.u(0x7FFF_FFFF);
+                x = self.v(Op::BitwiseAnd, self.u32, &[x, k]);
+            }
+            if op.neg {
+                let k = self.u(0x8000_0000);
+                x = self.v(Op::BitwiseXor, self.u32, &[x, k]);
+            }
+            return Ok(x);
+        }
+        if op.abs {
+            return Err(Error::unsupported("absolute value of an integer operand"));
+        }
+        if op.neg {
+            let negate = if not_neg { Op::Not } else { Op::SNegate };
+            x = self.v(negate, self.u32, &[x]);
+        }
+        Ok(x)
+    }
+
+    /// The bool value of a predicate operand, with its negation applied.
+    fn psrc(&mut self, op: &Operand) -> Result<u32> {
+        let file = match op.kind {
+            Kind::Pred => RegFile::P,
+            Kind::Upred => RegFile::Up,
+            kind => {
+                return Err(Error::unsupported(format!(
+                    "{} operand as a predicate",
+                    kind.name()
+                )));
+            }
+        };
+        let x = if op.value == 7 {
+            self.m.boolean(true)
+        } else {
+            self.load(file, op.value as u32)
+        };
+        Ok(if op.not {
+            self.b(Op::LogicalNot, &[x])
+        } else {
+            x
+        })
+    }
+
+    /// Store `value` to a destination register; writes to the zero register are dropped.
+    fn dst(&mut self, op: &Operand, value: u32) -> Result<()> {
+        self.dst_at(op, value, 0)
+    }
+
+    /// Store `value` to the register `index` after a destination register, as the later
+    /// words of a wide result go; registers past the last one are dropped.
+    fn dst_at(&mut self, op: &Operand, value: u32, index: i64) -> Result<()> {
+        let n = op.value + index;
+        match op.kind {
+            Kind::Reg => {
+                if op.value != 255 && n < 255 {
+                    self.store(RegFile::R, n as u32, value);
+                }
+            }
+            Kind::Ureg => {
+                if op.value != 63 && n < 63 {
+                    self.store(RegFile::Ur, n as u32, value);
+                }
+            }
+            kind => {
+                return Err(Error::unsupported(format!(
+                    "{} operand as a destination",
+                    kind.name()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Store the bool `value` to a destination predicate; writes to PT are dropped.
+    fn pdst(&mut self, op: &Operand, value: u32) -> Result<()> {
+        let file = match op.kind {
+            Kind::Pred => RegFile::P,
+            Kind::Upred => RegFile::Up,
+            kind => {
+                return Err(Error::unsupported(format!(
+                    "{} operand as a predicate destination",
+                    kind.name()
+                )));
+            }
+        };
+        if op.value != 7 {
+            self.store(file, op.value as u32, value);
+        }
+        Ok(())
+    }
+}
+
+// -- constant buffers ---------------------------------------------------------------------
+
+#[allow(dead_code)] // until `run` uses it (M3)
+impl Translator<'_> {
+    /// The storage buffer of a constant bank, or Python's `KeyError` when it has none.
+    fn cbuf_var(&self, bank: i64) -> Result<u32> {
+        match usize::try_from(bank)
+            .ok()
+            .and_then(|b| self.cbuf_vars.get(b))
+        {
+            Some(&buf) if buf != 0 => Ok(buf),
+            _ => Err(Error::new("KeyError", bank.to_string())),
+        }
+    }
+
+    /// Word `index` of a bank, or 0 outside it.
+    fn cbuf_word(&mut self, bank: i64, index: u32) -> Result<u32> {
+        let buf = self.cbuf_var(bank)?;
+        let length = self.v(Op::ArrayLength, self.u32, &[buf, 0]);
+        let inside = self.b(Op::ULessThan, &[index, length]);
+        let zero = self.u(0);
+        let safe = self.sel(inside, index, zero);
+        let ptr_ty = self.m.pointer(storage::StorageBuffer, self.u32);
+        let zero = self.u(0);
+        let ptr = self.v(Op::AccessChain, ptr_ty, &[buf, zero, safe]);
+        let word = self.v(Op::Load, self.u32, &[ptr]);
+        let zero = self.u(0);
+        Ok(self.sel(inside, word, zero))
+    }
+
+    /// `size` bytes (at most 8) at a byte offset of a bank, as 32-bit words; all zero unless
+    /// every byte is inside the bank. The words past `(size + 3) / 4` are 0.
+    fn cbuf_bytes(&mut self, bank: i64, offset: u32, size: u32) -> Result<[u32; 2]> {
+        debug_assert!((1..=8).contains(&size));
+        let buf = self.cbuf_var(bank)?;
+        let words = self.v(Op::ArrayLength, self.u32, &[buf, 0]);
+        let length = self.to64(words);
+        let start = self.to64(offset);
+        let len = self.m.u64(u64::from(size));
+        let end = self.v(Op::IAdd, self.u64, &[start, len]);
+        let two = self.m.u64(2);
+        let bytes = self.v(Op::ShiftLeftLogical, self.u64, &[length, two]);
+        let inside = self.b(Op::ULessThanEqual, &[end, bytes]);
+        let three = self.u(3);
+        let low = self.v(Op::BitwiseAnd, self.u32, &[offset, three]);
+        let three = self.u(3);
+        let bits = self.v(Op::ShiftLeftLogical, self.u32, &[low, three]);
+        let shift = self.to64(bits);
+        let two = self.u(2);
+        let first = self.v(Op::ShiftRightLogical, self.u32, &[offset, two]);
+        let mut out = [0; 2];
+        for (k, slot) in out.iter_mut().enumerate().take(size.div_ceil(4) as usize) {
+            let k = self.u(k as u32);
+            let i = self.v(Op::IAdd, self.u32, &[first, k]);
+            let lo = self.cbuf_word(bank, i)?;
+            let one = self.u(1);
+            let next = self.v(Op::IAdd, self.u32, &[i, one]);
+            let hi = self.cbuf_word(bank, next)?;
+            let hi = self.to64(hi);
+            let k32 = self.m.u64(32);
+            let high = self.v(Op::ShiftLeftLogical, self.u64, &[hi, k32]);
+            let lo = self.to64(lo);
+            let pair = self.v(Op::BitwiseOr, self.u64, &[high, lo]);
+            let shifted = self.v(Op::ShiftRightLogical, self.u64, &[pair, shift]);
+            let word = self.lo32(shifted);
+            let zero = self.u(0);
+            *slot = self.sel(inside, word, zero);
+        }
+        if size < 4 {
+            let mask = self.u((1 << (8 * size)) - 1);
+            out[0] = self.v(Op::BitwiseAnd, self.u32, &[out[0], mask]);
+        }
+        Ok(out)
+    }
 }
