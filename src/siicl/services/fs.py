@@ -22,6 +22,7 @@ def fs_result(description: int) -> int:
 RESULT_PATH_NOT_FOUND = fs_result(1)
 RESULT_PATH_ALREADY_EXISTS = fs_result(2)
 RESULT_DIRECTORY_NOT_EMPTY = fs_result(8)
+RESULT_DIRECTORY_NOT_DELETABLE = fs_result(6031)  # the root folder, which can be emptied but not deleted
 RESULT_TARGET_NOT_FOUND = fs_result(1002)
 RESULT_OUT_OF_RANGE = fs_result(3005)
 RESULT_INVALID_PATH = fs_result(6001)
@@ -266,13 +267,25 @@ class FileSystem(Service):
     def CreateDirectory(self, call: Call) -> int:
         return self._run(call, lambda path: path.mkdir())
 
+    def _delete_directory(self, call: Call, delete) -> int:
+        """Delete the folder at the path with delete(path), unless it is the root folder: the console
+        refuses that, and CleanDirectoryRecursively empties it."""
+
+        def run(path: Path) -> int | None:
+            if path == self.root:
+                return RESULT_DIRECTORY_NOT_DELETABLE
+            delete(path)
+            return None
+
+        return self._run(call, run)
+
     @command(3)
     def DeleteDirectory(self, call: Call) -> int:
-        return self._run(call, lambda path: path.rmdir())
+        return self._delete_directory(call, Path.rmdir)
 
     @command(4)
     def DeleteDirectoryRecursively(self, call: Call) -> int:
-        return self._run(call, lambda path: shutil.rmtree(path))
+        return self._delete_directory(call, shutil.rmtree)
 
     def _rename(self, call: Call, is_kind) -> int:
         """Rename the entry at the first path to the second when is_kind(entry) holds; the console

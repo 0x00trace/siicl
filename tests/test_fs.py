@@ -351,6 +351,21 @@ def test_host_errors_are_answered_with_the_results_a_console_gives(tmp_path):
     assert response(msg)[0] == fs.RESULT_PATH_NOT_FOUND
 
 
+def test_the_root_folder_can_be_emptied_but_not_deleted(tmp_path):
+    p = process()
+    p.save_root = tmp_path
+    save = Requests(p, opened(p, open_save(p)[1]))
+    root = save.session.obj.root
+    (root / "dir").mkdir()
+    (root / "a.bin").write_bytes(b"x")
+    for command in (3, 4):  # DeleteDirectory and DeleteDirectoryRecursively
+        for path in ("/", "", "/./"):
+            assert response(save(command, b"", path)[1])[0] == fs.RESULT_DIRECTORY_NOT_DELETABLE, (command, path)
+    assert sorted(f.name for f in root.iterdir()) == ["a.bin", "dir"]
+    assert response(save(13, b"", "/")[1])[0] == 0  # CleanDirectoryRecursively
+    assert root.is_dir() and list(root.iterdir()) == []
+
+
 def test_sizes_and_entry_kinds_are_checked_before_anything_changes(tmp_path):
     p = process()
     p.save_root = tmp_path
