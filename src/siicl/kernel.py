@@ -254,6 +254,7 @@ class Process:
         self.queues: dict[int, list[Thread]] = {c: [] for c in self.cores}
         self.services: dict[str, object] = {}  # state the services keep for the process
         self.romfs = None  # the game's romfs image (siicl.romfs.RomFsImage), if it has one
+        self.save_root = None  # the host folder that holds the game's save data (a pathlib.Path), if any
         self.stub_unknown = False  # answer unknown service commands with success instead of ending the run
         self.stubbed: list[str] = []
         self.condvar_waiters: list[Thread] = []

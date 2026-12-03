@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import struct
 import sys
 import time
@@ -180,6 +181,9 @@ def cmd_boot(args: argparse.Namespace) -> int:
     reader = nup.NupReader(source) if not source.is_dir() else None
     if reader is not None:
         process.romfs = _romfs_image(reader)
+    # The game's save data, which each boot starts without, as a console that has never run the game.
+    process.save_root = out_dir / "save"
+    shutil.rmtree(process.save_root, ignore_errors=True)
     with log_path.open("w") as log:
         print(
             f"siicl boot log for {source.name}" + (f", title {title_id:016X}" if title_id is not None else ""), file=log

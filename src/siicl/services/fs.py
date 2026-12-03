@@ -2,9 +2,23 @@
 
 from __future__ import annotations
 
+import shutil
+import struct
+from pathlib import Path
+
 from siicl.services.base import Call, Service, command, service, stub
 
-RESULT_OUT_OF_RANGE = (3005 << 9) | 2  # fs module (2), description 3005
+
+def fs_result(description: int) -> int:
+    return (description << 9) | 2  # the fs module is 2
+
+
+RESULT_PATH_NOT_FOUND = fs_result(1)
+RESULT_PATH_ALREADY_EXISTS = fs_result(2)
+RESULT_TARGET_NOT_FOUND = fs_result(1002)
+RESULT_OUT_OF_RANGE = fs_result(3005)
+RESULT_INVALID_PATH = fs_result(6001)
+RESULT_DIRECTORY_NOT_EMPTY = fs_result(6201)
 
 
 class Storage(Service):
@@ -36,6 +50,232 @@ class Storage(Service):
     Flush = stub(2, "Flush")
 
 
+class File(Service):
+    """An IFile over a host file. Its mode is a bit set: 1 read, 2 write, 4 append (writes may grow it)."""
+
+    name = "fs IFile"
+
+    def __init__(self, process, path: Path, mode: int, label: str) -> None:
+        super().__init__(process)
+        self.path, self.mode, self.label = path, mode, label
+
+    @command(0)
+    def Read(self, call: Call) -> int:
+        """Arguments: an option word, then the offset and size; the data goes to a receive buffer and
+        the reply holds the number of bytes read."""
+        _, offset, size = call.args("I4xqq")
+        out = call.out_buffer(0)
+        if offset < 0 or size < 0:
+            return RESULT_OUT_OF_RANGE
+        with self.path.open("rb") as f:
+            f.seek(offset)
+            data = f.read(min(size, out.size))
+        call.write(out, data)
+        call.note(f"{self.label}, offset {offset:#x}, size {size:#x}: {len(data):#x}")
+        call.push("q", len(data))
+        return 0
+
+    @command(1)
+    def Write(self, call: Call) -> int:
+        _, offset, size = call.args("I4xqq")
+        data = call.in_buffer(0)[: max(size, 0)]
+        call.note(f"{self.label}, offset {offset:#x}, size {size:#x}")
+        if offset < 0 or size < 0:
+            return RESULT_OUT_OF_RANGE
+        with self.path.open("r+b") as f:
+            f.seek(offset)
+            f.write(data)
+        return 0
+
+    Flush = stub(2, "Flush")
+
+    @command(3)
+    def SetSize(self, call: Call) -> int:
+        (size,) = call.args("q")
+        call.note(f"{self.label}, {size:#x}")
+        with self.path.open("r+b") as f:
+            f.truncate(size)
+        return 0
+
+    @command(4)
+    def GetSize(self, call: Call) -> int:
+        call.push("q", self.path.stat().st_size)
+        return 0
+
+
+class Directory(Service):
+    """An IDirectory: the entries of a host folder, read in 0x310-byte records (a NUL-terminated name
+    of up to 0x300 bytes, an attribute byte, the type at 0x304, 0 for a folder and 1 for a file, and
+    the size at 0x308). The filter is a bit set: 1 folders, 2 files."""
+
+    name = "fs IDirectory"
+    ENTRY = 0x310
+
+    def __init__(self, process, path: Path, filter: int) -> None:
+        super().__init__(process)
+        self.entries = [
+            e for e in sorted(path.iterdir()) if (filter & 1 and e.is_dir()) or (filter & 2 and e.is_file())
+        ]
+        self.next = 0
+
+    @command(0)
+    def Read(self, call: Call) -> int:
+        out = call.out_buffer(0)
+        records = []
+        while self.next < len(self.entries) and (len(records) + 1) * self.ENTRY <= out.size:
+            entry = self.entries[self.next]
+            record = bytearray(self.ENTRY)
+            name = entry.name.encode()[:0x300]
+            record[: len(name)] = name
+            struct.pack_into(
+                "<bxxxq", record, 0x304, 0 if entry.is_dir() else 1, 0 if entry.is_dir() else entry.stat().st_size
+            )
+            records.append(bytes(record))
+            self.next += 1
+        call.write(out, b"".join(records))
+        call.push("q", len(records))
+        return 0
+
+    @command(1)
+    def GetEntryCount(self, call: Call) -> int:
+        call.push("q", len(self.entries))
+        return 0
+
+
+class FileSystem(Service):
+    """An IFileSystem over a host folder, for the game's save data. Paths come as NUL-terminated
+    strings in send statics (0x301 bytes), absolute within the file system, such as "/data/a.bin"."""
+
+    name = "fs IFileSystem"
+    SPACE = 1 << 30  # the free and total space siicl reports, in bytes
+
+    def __init__(self, process, root: Path, label: str) -> None:
+        super().__init__(process)
+        self.root, self.label = root, label
+
+    def _path(self, call: Call, index: int = 0) -> tuple[Path | None, str]:
+        """The host path for the path in send static index, and the path as the game gave it; None if
+        it leaves the file system."""
+        text = call.in_buffer(index).split(b"\0", 1)[0].decode("utf-8", "replace")
+        parts = [part for part in text.replace("\\", "/").split("/") if part not in ("", ".")]
+        if ".." in parts:
+            return None, text
+        return self.root.joinpath(*parts), text
+
+    def _run(self, call: Call, action, *, paths: int = 1) -> int:
+        targets = [self._path(call, i) for i in range(paths)]
+        call.note(f"{self.label} " + " -> ".join(repr(text) for _, text in targets))
+        if any(path is None for path, _ in targets):
+            return RESULT_INVALID_PATH
+        try:
+            return action(*(path for path, _ in targets)) or 0
+        except FileNotFoundError:
+            return RESULT_PATH_NOT_FOUND
+        except FileExistsError:
+            return RESULT_PATH_ALREADY_EXISTS
+        except OSError as error:
+            if error.errno == 39:  # ENOTEMPTY
+                return RESULT_DIRECTORY_NOT_EMPTY
+            raise
+
+    @command(0)
+    def CreateFile(self, call: Call) -> int:
+        """Arguments: an option word (bit 0 asks for a large file) and the size."""
+        _, size = call.args("I4xq")
+
+        def create(path: Path) -> None:
+            if not path.parent.is_dir():
+                raise FileNotFoundError
+            with path.open("xb") as f:
+                f.truncate(size)
+
+        return self._run(call, create)
+
+    @command(1)
+    def DeleteFile(self, call: Call) -> int:
+        return self._run(call, lambda path: path.unlink())
+
+    @command(2)
+    def CreateDirectory(self, call: Call) -> int:
+        return self._run(call, lambda path: path.mkdir())
+
+    @command(3)
+    def DeleteDirectory(self, call: Call) -> int:
+        return self._run(call, lambda path: path.rmdir())
+
+    @command(4)
+    def DeleteDirectoryRecursively(self, call: Call) -> int:
+        return self._run(call, lambda path: shutil.rmtree(path))
+
+    @command(5)
+    def RenameFile(self, call: Call) -> int:
+        def rename(old: Path, new: Path) -> None:
+            if new.exists():
+                raise FileExistsError
+            old.rename(new)
+
+        return self._run(call, rename, paths=2)
+
+    @command(6)
+    def RenameDirectory(self, call: Call) -> int:
+        return self.RenameFile(call)
+
+    @command(7)
+    def GetEntryType(self, call: Call) -> int:
+        def entry_type(path: Path) -> None:
+            if not path.exists():
+                raise FileNotFoundError
+            call.push("I", 0 if path.is_dir() else 1)
+
+        return self._run(call, entry_type)
+
+    @command(8)
+    def OpenFile(self, call: Call) -> int:
+        (mode,) = call.args("I")
+
+        def open_file(path: Path) -> None:
+            if not path.is_file():
+                raise FileNotFoundError
+            call.push_object(File(self.process, path, mode, f"{self.label} {path.relative_to(self.root)}"))
+
+        return self._run(call, open_file)
+
+    @command(9)
+    def OpenDirectory(self, call: Call) -> int:
+        (filter,) = call.args("I")
+
+        def open_directory(path: Path) -> None:
+            if not path.is_dir():
+                raise FileNotFoundError
+            call.push_object(Directory(self.process, path, filter))
+
+        return self._run(call, open_directory)
+
+    Commit = stub(10, "Commit")
+
+    @command(11)
+    def GetFreeSpaceSize(self, call: Call) -> int:
+        call.push("q", self.SPACE)
+        return 0
+
+    @command(12)
+    def GetTotalSpaceSize(self, call: Call) -> int:
+        call.push("q", self.SPACE)
+        return 0
+
+    @command(13)
+    def CleanDirectoryRecursively(self, call: Call) -> int:
+        def clean(path: Path) -> None:
+            for entry in path.iterdir():
+                shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
+
+        return self._run(call, clean)
+
+
+SAVE_SPACES = {0: "system", 1: "user", 2: "SD system", 3: "temporary", 4: "SD user"}
+SAVE_TYPES = {0: "system", 1: "account", 2: "BCAT", 3: "device", 4: "temporary", 5: "cache", 6: "system BCAT"}
+
+
 @service("fsp-srv")
 class FileSystemProxy(Service):
     name = "fsp-srv"
@@ -46,6 +286,26 @@ class FileSystemProxy(Service):
     OutputAccessLogToSdCard = stub(1006, "OutputAccessLogToSdCard")
     GetProgramIndexForAccessLog = stub(1011, "GetProgramIndexForAccessLog", None, "II", 0, 1)
     FlushAccessLogOnSdCard = stub(1016, "FlushAccessLogOnSdCard")
+
+    @command(51)
+    def OpenSaveDataFileSystem(self, call: Call) -> int:
+        """Arguments: the save data space (a byte, padded to 8), then the save data attribute: the
+        program ID (0 for the caller), the user ID (16 bytes), a system save data ID, the type, the
+        rank and an index. siicl keeps each save in a folder of process.save_root and creates it when
+        the game first opens it, as the console creates the save data a game declares when it starts."""
+        space, program, user_lo, user_hi, system_id, kind, rank, index = call.args("B7xQQQQBBH")
+        name = f"{SAVE_TYPES.get(kind, f'type {kind}')} save"
+        call.note(
+            f"{SAVE_SPACES.get(space, f'space {space}')} space, {name}, program {program:#x}, "
+            f"user {user_hi:016x}{user_lo:016x}, system ID {system_id:#x}, rank {rank}, index {index}"
+        )
+        root = getattr(self.process, "save_root", None)
+        if root is None:
+            return RESULT_TARGET_NOT_FOUND
+        folder = root / f"{space}-{kind}-{program:016x}-{user_hi:016x}{user_lo:016x}-{system_id:016x}-{index}"
+        folder.mkdir(parents=True, exist_ok=True)
+        call.push_object(FileSystem(self.process, folder, name))
+        return 0
 
     @command(200)
     def OpenDataStorageByCurrentProcess(self, call: Call) -> int:

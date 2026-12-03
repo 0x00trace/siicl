@@ -117,7 +117,7 @@ Services so far, each with the commands the sample has used:
 | `aoc:u` | Add-on content: none |
 | `ectx:aw` | Error contexts: accepted and dropped |
 | `time:u`, `time:a`, `time:s` | Clocks that start at 2026-01-01 00:00:00 UTC, a UTC time zone, and the time shared memory |
-| `fsp-srv` | The game's romfs, as a RomFS image built from the NUP container |
+| `fsp-srv` | The game's romfs, as a RomFS image built from the NUP container. Save data, as a folder `save` next to the boot log that each boot empties, so every boot starts as a console that has never run the game: OpenSaveDataFileSystem creates a folder for each save and answers a file system whose files, folders and listings are the folder's |
 | `nifm:u` | Network requests, which fail: siicl has no network |
 | `bsd:u`, `bsd:s` | Socket clients register. Sockets connect only to each other, through loopback: Socket, Bind, Listen, Connect, Accept, GetSockName and Close |
 | `acc:u0` | One user account |
