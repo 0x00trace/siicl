@@ -719,3 +719,13 @@ def test_ending_use_of_the_camera_resource_is_answered_with_success():
     text, msg = send(p, session, cmif(651))
     assert text.startswith("applet ICommonStateGetter EndUsingCameraResource")
     assert response(msg)[0] == 0
+
+
+def test_play_report_discards_a_saved_report_and_answers_success():
+    from siicl.services import misc
+
+    p = process()
+    session = services.Session(misc.PlayReport(p))
+    text, msg = send(p, session, cmif(10107, bytes(range(16)), pid=0))
+    assert text.startswith("prepo SaveReportWithUser(")
+    assert response(msg)[0] == 0

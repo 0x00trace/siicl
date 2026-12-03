@@ -171,3 +171,17 @@ class Chat(Service):
         call.write(buffer, bytes(buffer.size))
         call.note(f"{buffer.size:#x} bytes, nobody chatting")
         return 0
+
+
+@service("prepo:u", "prepo:a", "prepo:a2", "prepo:m", "prepo:s")
+class PlayReport(Service):
+    """The play report service: a game saves reports of what its player does, and the console uploads them
+    later. siicl discards the reports and answers each command with success, as a console does offline.
+
+    The SDK's nn::prepo::PlayReport::Save(uid) sends command 10107 with a user ID, the process ID, a pointer
+    buffer (X) and a map-alias buffer (A) holding the report. The command numbers differ from the Switch 1's.
+    """
+
+    name = "prepo"
+
+    SaveReportWithUser = stub(10107, "SaveReportWithUser")
