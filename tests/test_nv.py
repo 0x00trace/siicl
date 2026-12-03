@@ -158,3 +158,96 @@ def test_gpu_memory_unmap_and_destroy_remove_mappings_and_signal():
     assert sync.signaled
     assert memory.cpu_address(1, 0x105_0000_0010) is None
     assert handle not in memory.handles
+
+
+def request(direction, kind, number, size):
+    """A Linux ioctl request: direction (1 write, 2 read, 3 both), size, type and number."""
+    return direction << 30 | size << 16 | ord(kind) << 8 | number
+
+
+def test_a_channel_binds_to_an_address_space_and_a_scheduling_group(driver):
+    p, session = driver
+    _, (as_fd, _) = open_device(p, session, "/dev/nvhost-as-gpu")
+    _, (tsg_fd, _) = open_device(p, session, "/dev/nvhost-tsg-gpu")
+    _, (channel_fd, _) = open_device(p, session, "/dev/nvhost-gpu")
+    fds = nv.state(p)["fds"]
+    tsg, channel = fds[tsg_fd], fds[channel_fd]
+
+    _, error, _, _ = call_ioctl(p, session, channel_fd, request(1, "H", 32, 4), struct.pack("<I", 1))
+    assert error == 0 and channel.runlist == 1
+    _, error, _, _ = call_ioctl(p, session, as_fd, request(1, "A", 1, 4), struct.pack("<i", channel_fd))
+    assert error == 0 and channel.address_space is fds[as_fd]
+    _, error, _, _ = call_ioctl(p, session, as_fd, request(1, "A", 1, 4), struct.pack("<i", tsg_fd))
+    assert error == nv.NV_BAD_PARAMETER
+
+    bind_ex = struct.pack("<iI", channel_fd, 3) + bytes(16)
+    text, error, _, _ = call_ioctl(p, session, tsg_fd, request(3, "T", 11, 0x18), bind_ex)
+    assert error == 0 and tsg.channels == [channel_fd] and channel.tsg is tsg and channel.subcontext == 3
+    assert text.endswith(f"channel fd {channel_fd}, subcontext 3)")
+    _, error, _, _ = call_ioctl(p, session, tsg_fd, request(1, "T", 2, 4), struct.pack("<i", channel_fd))
+    assert error == 0 and tsg.channels == []
+    _, error, _, _ = call_ioctl(p, session, tsg_fd, request(1, "T", 2, 4), struct.pack("<i", channel_fd))
+    assert error == nv.NV_BAD_PARAMETER
+    _, error, _, _ = call_ioctl(p, session, tsg_fd, request(1, "T", 1, 4), struct.pack("<i", channel_fd))
+    assert error == 0 and tsg.channels == [channel_fd]
+    _, error, _, _ = call_ioctl(p, session, tsg_fd, request(1, "T", 1, 4), struct.pack("<i", as_fd))
+    assert error == nv.NV_BAD_PARAMETER
+
+
+def test_a_scheduling_group_keeps_its_timeslice_and_settings(driver):
+    p, session = driver
+    _, (fd, _) = open_device(p, session, "/dev/nvhost-tsg-gpu")
+    tsg = nv.state(p)["fds"][fd]
+    _, error, arg, _ = call_ioctl(p, session, fd, request(2, "T", 10, 4), bytes(4))
+    assert error == 0 and struct.unpack("<I", arg)[0] == nv.NvHostTsgGpu.TIMESLICE_US
+    call_ioctl(p, session, fd, request(1, "T", 9, 4), struct.pack("<I", 2000))
+    _, _, arg, _ = call_ioctl(p, session, fd, request(2, "T", 10, 4), bytes(4))
+    assert struct.unpack("<I", arg)[0] == 2000
+    for number, value in ((8, 5), (13, 7)):
+        _, error, _, _ = call_ioctl(p, session, fd, request(3, "T", number, 4), struct.pack("<I", value))
+        assert error == 0
+    _, error, _, _ = call_ioctl(p, session, fd, request(1, "T", 7, 8), struct.pack("<II", 1, 2))
+    assert (error, tsg.interleave, tsg.l2_max_ways) == (0, 5, 7)
+
+
+def test_channel_setup_allocates_a_gpfifo_with_a_syncpoint_and_engine_objects(driver):
+    p, session = driver
+    _, (fd, _) = open_device(p, session, "/dev/nvhost-gpu")
+    _, (other, _) = open_device(p, session, "/dev/nvhost-gpu")
+    channel = nv.state(p)["fds"][fd]
+
+    alloc = request(3, "H", 26, 0x20)
+    _, error, arg, _ = call_ioctl(p, session, fd, alloc, struct.pack("<III", 64, 2, 1) + bytes(20))
+    assert error == 0 and (channel.gpfifo_entries, channel.inflight_jobs, channel.gpfifo_flags) == (64, 2, 1)
+    assert struct.unpack_from("<II", arg, 12) == (1, 0)  # the fence: the channel's syncpoint, at 0
+    _, _, arg, _ = call_ioctl(p, session, other, alloc, struct.pack("<III", 16, 1, 0) + bytes(20))
+    assert struct.unpack_from("<II", arg, 12) == (2, 0)
+    _, error, _, _ = call_ioctl(p, session, other, alloc, bytes(0x20))
+    assert error == nv.NV_BAD_PARAMETER
+
+    for class_number, obj_id in ((0x1234, 1), (0x5678, 2)):
+        _, error, arg, _ = call_ioctl(p, session, fd, request(3, "H", 9, 0x10), struct.pack("<IIQ", class_number, 0, 0))
+        assert error == 0 and struct.unpack_from("<Q", arg, 8)[0] == obj_id
+    assert channel.objects == [(0x1234, 0), (0x5678, 0)]
+
+
+def test_channel_settings_are_recorded(driver):
+    p, session = driver
+    _, (fd, _) = open_device(p, session, "/dev/nvhost-gpu")
+    channel = nv.state(p)["fds"][fd]
+    calls = [
+        (request(3, "H", 12, 0x18), struct.pack("<QQII", 0x40, 0x1000, 9, 0)),
+        (request(1, "G", 20, 8), struct.pack("<Q", 0x1234_5678_9000)),
+        (request(1, "H", 3, 4), struct.pack("<I", 500)),
+        (request(1, "H", 13, 4), struct.pack("<I", 2)),
+        (request(3, "H", 31, 8), struct.pack("<II", 1, 4)),
+        (request(3, "H", 11, 0x10), struct.pack("<QII", 0x10_0000_0000, 1, 0)),
+    ]
+    for req, data in calls:
+        _, error, _, _ = call_ioctl(p, session, fd, req, data)
+        assert error == 0
+    assert channel.error_notifier == (9, 0x40, 0x1000)
+    assert (channel.user_data, channel.timeout_ms, channel.priority) == (0x1234_5678_9000, 500, 2)
+    assert channel.preemption_modes == (1, 4) and channel.zcull == (0x10_0000_0000, 1)
+    _, error, arg, _ = call_ioctl(p, session, fd, request(2, "G", 21, 8), bytes(8))
+    assert error == 0 and struct.unpack("<Q", arg)[0] == 0x1234_5678_9000

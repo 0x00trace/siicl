@@ -217,10 +217,28 @@ After command 204, the client checks a header that the supervisor should have wr
 
 - 'A' 9, InitializeEx: flags (bit 2 asks for one range shared by small and big pages), the big page size (0 for the default, 128 KiB), and the range of GPU addresses.
 - 'A' 8, GetVaRegions: with a shared range, siicl reports small (4 KiB) and big pages over all of it. Otherwise it reports small pages below the split the game asked for, or below 16 GiB, and big pages above. Ioctl3 also returns the regions in its second output.
+- 'A' 1, BindChannel as in Linux `nvgpu`: the fd of a channel that uses the address space.
 
 The SDK keeps its own model of each GPU address space (`nn::gpu::sdk::util`'s "virtual machine"). It answers AllocSpace and the other address-space ioctls itself, within the partitions the supervisor reported, and sends only some of them to `nvsrv`.
 
 `/dev/nvhost-ctrl`, the host1x control device: the game opens it, and siicl answers none of its ioctls yet.
+
+`/dev/nvhost-tsg-gpu`, a task scheduling group (TSG): channels the GPU schedules together. Each open makes a new group. Its ioctls have the numbers of Linux `nvgpu`'s TSG ioctls (type 'T'):
+
+- 'T' 1, BindChannel, a channel's fd, and 'T' 11, BindChannelEx, a channel's fd and its subcontext. NVN uses the second when the TSG interface level allows it.
+- 'T' 2, UnbindChannel.
+- 'T' 8, 9 and 13: the runlist interleave, the timeslice in microseconds and the L2 ways kept for evict-last data. siicl stores them. 'T' 10 reads the timeslice back; before the game sets one it is 1024 µs, siicl's choice.
+- 'T' 7, EventIdControl: accepted.
+
+`/dev/nvhost-gpu`, a GPU channel. Its ioctls have the Switch 1's numbers (type 'H', and 'G' for user data):
+
+- 'H' 32: the runlist the channel runs on, an ID from GetEngineInfo. NVN sends it only at interface level 0x20 or higher.
+- 'H' 26, AllocGpfifoEx2: the number of GPFIFO entries, jobs in flight and flags, as in Linux `nvgpu`. It returns a fence, made of the channel's syncpoint and its value. siicl hands out syncpoints from 1, at value 0.
+- 'H' 9, AllocObjCtx: an engine class and flags. It returns an object ID; siicl numbers the objects of each channel from 1.
+- 'H' 12, SetErrorNotifier: an offset, a size and an nvmap handle. siicl records them; its channels never fault.
+- 'H' 3, SetTimeout (milliseconds), 'H' 13, SetPriority, 'H' 11, ZcullBind (a GPU address and a mode), and 'G' 20 and 21, SetUserData and GetUserData: siicl stores them.
+- 'H' 31: two u32 whose shape and values match Linux `nvgpu`'s SET_PREEMPTION_MODE, a graphics mode and a compute mode. The meaning is inferred.
+- 'H' 27, the GPFIFO submit, is not answered yet. NVN sends it through Ioctl2: the 0x18-byte argument holds the entry count, flags and a fence, and the 8-byte GPFIFO entries come inline in the second input. Each entry points to a run of pushbuffer words in GPU memory.
 
 `/dev/nvhost-prof-gpu`, the GPU profiler: Open fails, as on a retail console.
 
