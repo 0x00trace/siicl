@@ -499,11 +499,11 @@ class Gpu:
         for dev in devices:
             props = C.create_string_buffer(4096)
             vk.GetPhysicalDeviceProperties(dev, props)
-            dtype = struct.unpack_from("<I", props.raw, 16)[0]
+            vendor, _, dtype = struct.unpack_from("<III", props.raw, 8)
             name = props.raw[20:276].split(b"\0")[0].decode()
             if best is None or dtype == DEVICE_TYPE_DISCRETE:
-                best = (dev, name)
-        self.physical, self.name = best
+                best = (dev, name, vendor)
+        self.physical, self.name, self.vendor = best  # vendor: the PCI vendor ID
         nfam = c_uint32()
         vk.GetPhysicalDeviceQueueFamilyProperties(self.physical, byref(nfam), None)
         families = (QueueFamilyProperties * nfam.value)()

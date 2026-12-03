@@ -32,6 +32,13 @@ FLUSHING_GPUS_MAY_FLUSH = {
 }
 
 
+NVIDIA = 0x10DE
+
+
+def is_nan(bits):
+    return bits & 0x7F800000 == 0x7F800000 and bits & 0x7FFFFF != 0
+
+
 @pytest.mark.parametrize("name", ["float", "int", "shared"])
 def test_gpu_matches_the_interpreter(name, gpu):
     lines, cbufs, info = PROGRAMS[name]
@@ -43,13 +50,19 @@ def test_gpu_matches_the_interpreter(name, gpu):
     assert gpu.run(tr, on_gpu).status == 0
     inputs = struct.unpack("<64I", cbufs[3]) if cbufs else ()
     threads = info.local_size[0]
+    # Only NVIDIA's NaN results must match the console bit for bit; other GPUs may answer any NaN.
+    any_nan = gpu.vendor != NVIDIA
+
+    def same(want, have):
+        return want == have or (any_nan and is_nan(want) and is_nan(have))
+
     for handle, surf in cpu.surfaces.items():
         got = on_gpu.surfaces[handle].data
         flushed = FLUSHING_GPUS_MAY_FLUSH.get(handle[1]) if name == "float" else None
         bad = []
         for t in range(threads):
             want, have = surf.data[4 * t], got[4 * t]
-            if want != have and not (flushed and have == flushed(inputs[2 * t], inputs[2 * t + 1])):
+            if not (same(want, have) or (flushed and same(flushed(inputs[2 * t], inputs[2 * t + 1]), have))):
                 bad.append((t, f"{want:#010x}", f"{have:#010x}"))
         text = next(ln[0] for ln in lines if ln[0].startswith("SUST") and ln[2][40] == handle[1])
         assert not bad, f"{text}: thread, cpu, gpu = {bad[:6]}"
