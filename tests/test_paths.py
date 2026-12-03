@@ -41,3 +41,21 @@ def test_windows_loads_lz4_from_build_native_and_says_how_to_build_it(monkeypatc
     monkeypatch.setenv("SIICL_LZ4", str(tmp_path / "lz4.dll"))
     with pytest.raises(OSError, match=r"lz4\.dll .*native/"):
         lz4.decompress_block(b"\x10a", 1)
+
+
+def test_output_inside_another_checkout_is_refused(tmp_path):
+    # A worktree's guard knows its own tree; the main checkout around it, or another clone, is a
+    # SIICL checkout too.
+    other = tmp_path / "siicl"
+    other.mkdir()
+    (other / "pyproject.toml").write_text('[project]\nname = "siicl"\n', encoding="utf-8")
+    with pytest.raises(paths.OutputPathError, match="inside the SIICL repository"):
+        paths.ensure_outside_repo(other / "docs" / "out", tmp_path / "this")
+
+
+def test_output_inside_another_project_is_allowed(tmp_path):
+    project = tmp_path / "other"
+    project.mkdir()
+    (project / "pyproject.toml").write_text('[project]\nname = "other"\n', encoding="utf-8")
+    out = project / "out"
+    assert paths.ensure_outside_repo(out, tmp_path / "this") == out.resolve()
