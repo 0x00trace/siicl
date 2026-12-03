@@ -35,9 +35,10 @@ impl GuestMemory {
     /// mapped there. Returns false, and maps nothing, when the range runs past the last address.
     ///
     /// # Safety
-    /// `host` must point to `size` bytes that stay allocated, and that nothing else frees or
-    /// moves, until this range is unmapped. Nothing may write them while a `slice` of them is
-    /// borrowed, and Rust code must not reach them but through this table.
+    /// `host` must point to `size` bytes that are initialized, readable and writable, and that
+    /// stay so, allocated, and unfreed and unmoved by anything else, until this range is unmapped.
+    /// Nothing may write them while a `slice` of them is borrowed, and Rust code must not reach
+    /// them but through this table.
     pub unsafe fn map(&mut self, start: u64, size: u64, host: *mut u8) -> bool {
         if start.checked_add(size).is_none() {
             return false;
