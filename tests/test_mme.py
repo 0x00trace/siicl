@@ -313,16 +313,52 @@ def test_state_reads_registers_through_the_callback():
     assert r.reads == [4]  # the index wraps at 16 bits before it becomes a byte address
 
 
-def test_data_ram_is_shared_and_offset_by_the_immediate():
+def test_data_ram_is_shared_and_ignores_the_immediate():
     ram = MacroRam()
     Run(inst(alu(mme.DWRITE, ZERO, LOAD0, LOAD1, 4)), slot=1, start=0, ram=ram).call(10, 0x77)
-    assert ram.dram[14] == 0x77
-    r = Run(inst(alu(mme.DREAD, 0, LOAD0, ZERO, 0)), emit_reg(0), slot=2, start=40, ram=ram)
-    r.call(14)
+    assert ram.dram[10] == 0x77 and ram.dram[14] == 0
+    r = Run(inst(alu(mme.DREAD, 0, LOAD0, ZERO, 4)), emit_reg(0), slot=2, start=40, ram=ram)
+    r.call(10)
     assert r.emits[0][1] == 0x77
-    old = MacroRam(dram_offset=False)
+    # the address can be the immediate itself, which then counts once
+    ram.dram[0x123] = 0x55
+    r = Run(inst(alu(mme.DREAD, 0, IMM, ZERO, 0x123)), emit_reg(0), slot=3, start=80, ram=ram)
+    r.call(0)
+    assert r.emits[0][1] == 0x55
+    # a caller that still asks for the offset gets the same addressing
+    old = MacroRam(dram_offset=True)
     Run(inst(alu(mme.DWRITE, ZERO, LOAD0, LOAD1, 4)), ram=old).call(10, 0x77)
     assert old.dram[10] == 0x77
+
+
+def test_both_alu_slots_read_before_either_writes():
+    # slot 0 overwrites r0 while slot 1 shifts by the r0 of before the instruction
+    r = Run(
+        inst(alu(mme.ADD, 0, LOAD0), alu(mme.ADD, 5, LOAD1)),  # r0 = 3, r5 = 20
+        inst(alu(mme.DREAD, 0, 5, ZERO, 1), alu(mme.SLL, 1, IMMPAIR, 0)),  # r0 = [20], r1 = 1 << 3
+        emit_reg(0),
+        emit_reg(1),
+    )
+    r.ram.dram[20] = 9
+    assert r.call(3, 20).done
+    assert [value for _, value in r.emits] == [9, 8]
+    # slot 0 replaces the address register that slot 1's write still uses
+    r = Run(
+        inst(alu(mme.ADD, 5, LOAD0), alu(mme.ADD, 8, LOAD1)),  # r5 = 30, r8 = 0x61
+        inst(alu(mme.ADD, 5, LOAD0), alu(mme.DWRITE, ZERO, 5, 8)),  # r5 = 700, [30] = 0x61
+        emit_reg(5),
+    )
+    assert r.call(30, 0x61, 700).done
+    assert r.ram.dram[30] == 0x61 and r.ram.dram[700] == 0 and r.emits[0][1] == 700
+    # a swap needs no third register
+    r = Run(
+        inst(alu(mme.ADD, 0, LOAD0), alu(mme.ADD, 1, LOAD1)),
+        inst(alu(mme.ADD, 0, 1), alu(mme.ADD, 1, 0)),
+        emit_reg(0),
+        emit_reg(1),
+    )
+    assert r.call(1, 2).done
+    assert [value for _, value in r.emits] == [2, 1]
 
 
 def test_call_waits_for_parameters_and_resumes():

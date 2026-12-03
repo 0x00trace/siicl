@@ -35,8 +35,15 @@ value, in words, and an increment in bits 12-15) or emits the value to the curre
 moves on by the increment. Branches compare like the set ops and jump when the result equals bit 15 of
 the immediate, by the signed 13-bit offset in its low bits; offset -0x1000 stops the macro. LOOP repeats
 the next imm - 1 instructions x times, and skips them when x is 0 (the driver's macros pass 0 for an
-empty list and no parameters for its body). The data RAM (DREAD, DWRITE) is shared by all macros;
-on Ampere and later the immediate is added to the address.
+empty list and no parameters for its body). The data RAM (DREAD, DWRITE) is shared by all macros and
+addressed by the first source alone: the immediate is no part of the address in this class (it is from
+Blackwell on), so the other slot can use it through register 26.
+
+Both ALU slots read their sources before either writes its destination, so the second slot sees the
+value a register had before the instruction even when the first slot writes that register. The driver's
+macros rely on it: one instruction reads a table entry into the register that the other slot still uses
+as a shift count. Only the carry (and the high word of a product) passes from the first slot to the
+second within an instruction.
 
 These semantics follow Mesa's public MME64 simulator (MIT), which siicl only read.
 """
@@ -161,11 +168,12 @@ class Instruction:
 class MacroRam:
     """The instruction RAM, the start address of each slot and the data RAM."""
 
-    def __init__(self, dram_offset: bool = True) -> None:
+    def __init__(self, dram_offset: bool = False) -> None:
+        # `dram_offset` is ignored: it asked for the immediate to be added to data RAM addresses,
+        # which this class doesn't do. Callers should stop passing it.
         self.words = [0] * (INSTRUCTIONS * 3)
         self.starts = [0] * SLOTS
         self.dram = [0] * DATA_WORDS
-        self.dram_offset = dram_offset  # DREAD/DWRITE add the immediate (Ampere and later)
         self.pointer = 0  # in words
         self.slot = 0
         self._decoded: dict[int, Instruction] = {}
@@ -268,10 +276,13 @@ class MacroCall:
             self.next_ip = self.ip + 1
             self.stop = False
             mask = self._predicate(inst)
+            # Both slots read their sources before either writes its destination.
+            x0, y0 = self._reg(inst, inst.alu0.src0, 0), self._reg(inst, inst.alu0.src1, 0)
+            x1, y1 = self._reg(inst, inst.alu1.src0, 1), self._reg(inst, inst.alu1.src1, 1)
             if mask & 1:
-                self._alu(inst, 0)
+                self._alu(inst, 0, x0, y0)
             if mask & 2:
-                self._alu(inst, 1)
+                self._alu(inst, 1, x1, y1)
             if mask & 4:
                 self._out(inst, inst.out0)
             if mask & 8:
@@ -319,9 +330,9 @@ class MacroCall:
             return x <= y
         return x == y
 
-    def _alu(self, inst: Instruction, k: int) -> None:
+    def _alu(self, inst: Instruction, k: int, x: int, y: int) -> None:
         a = inst.alu1 if k else inst.alu0
-        op, x, y, imm = a.op, self._reg(inst, a.src0, k), self._reg(inst, a.src1, k), a.imm
+        op, imm = a.op, a.imm
         r = 0
         if op == ADD:
             r = (x + y) & M32
@@ -386,7 +397,7 @@ class MacroCall:
                 else:
                     self.next_ip = self.ip + offset
         elif op in (DREAD, DWRITE):
-            address = (x + (imm if self.ram.dram_offset else 0)) % DATA_WORDS
+            address = x % DATA_WORDS
             if op == DREAD:
                 r = self.ram.dram[address]
             else:
