@@ -88,3 +88,53 @@ def test_files_and_folders_are_created_written_read_and_listed(tmp_path):
     entry = p.cpu.read(data, 0x310)
     assert entry[:6] == b"c.bin\0" and struct.unpack_from("<bxxxq", entry, 0x304) == (1, 8)
     assert response(save(4, b"", "/data")[1])[0] == 0 and not (root / "data").exists()
+
+
+def save_key(user=USER):
+    """The name of the folder that holds the save open_save opens, in the save root and in the store."""
+    return f"1-1-{0:016x}-{user[1]:016x}{user[0]:016x}-{0:016x}-0"
+
+
+def test_a_save_starts_as_a_copy_of_its_folder_in_the_store(tmp_path):
+    p = process()
+    p.save_root, p.save_store = tmp_path / "work", tmp_path / "store"
+    (p.save_store / save_key() / "data").mkdir(parents=True)
+    (p.save_store / save_key() / "data" / "a.bin").write_bytes(b"seeded")
+    save = Requests(p, opened(p, open_save(p)[1]))
+    assert save.session.obj.root == p.save_root / save_key()
+
+    assert response(save(7, b"", "/data/a.bin")[1])[1][:4] == struct.pack("<I", 1)  # a file
+    file = Requests(p, opened(p, save(8, struct.pack("<I", 1), "/data/a.bin")[1]))
+    data = save.base + 0x1000
+    _, msg = file(0, struct.pack("<I4xqq", 0, 0, 0x10), receives=[ipc.Buffer(data, 0x10)])
+    assert response(msg)[1][:8] == struct.pack("<q", 6) and p.cpu.read(data, 6) == b"seeded"
+
+
+def test_what_the_game_commits_stays_in_the_store_and_what_it_does_not_commit_does_not(tmp_path):
+    p = process()
+    p.save_root, p.save_store = tmp_path / "work", tmp_path / "store"
+    store = p.save_store / save_key()
+    store.mkdir(parents=True)
+    (store / "old.bin").write_bytes(b"old")
+    save = Requests(p, opened(p, open_save(p)[1]))
+
+    assert response(save(0, struct.pack("<I4xq", 0, 4), "/new.bin")[1])[0] == 0
+    assert response(save(1, b"", "/old.bin")[1])[0] == 0
+    assert sorted(f.name for f in store.iterdir()) == ["old.bin"]  # not committed yet
+    text, msg = save(10)
+    assert response(msg)[0] == 0 and "Commit(account save)" in text
+    assert sorted(f.name for f in store.iterdir()) == ["new.bin"] and (store / "new.bin").read_bytes() == bytes(4)
+    assert sorted(f.name for f in p.save_store.iterdir()) == [save_key()]  # no staging folders are left
+
+    assert response(save(0, struct.pack("<I4xq", 0, 4), "/later.bin")[1])[0] == 0
+    assert not (store / "later.bin").exists()  # written after the commit, and never committed
+
+
+def test_without_a_store_a_commit_keeps_the_files_where_they_are(tmp_path):
+    p = process()
+    p.save_root = tmp_path
+    save = Requests(p, opened(p, open_save(p)[1]))
+    assert response(save(0, struct.pack("<I4xq", 0, 4), "/a.bin")[1])[0] == 0
+    assert response(save(10)[1])[0] == 0
+    assert sorted(f.name for f in tmp_path.iterdir()) == [save_key()]
+    assert (tmp_path / save_key() / "a.bin").exists()

@@ -172,3 +172,31 @@ def test_boot_command_says_when_the_dynarmic_library_is_missing(tmp_path, capsys
     monkeypatch.setattr(dynarmic, "_lib", None)
     assert cli.main(["boot", str(_game(tmp_path)), "--out", str(tmp_path / "out"), "--cpu", "dynarmic"]) == 2
     assert "missing.so" in capsys.readouterr().err
+
+
+def _boot_process(monkeypatch):
+    """Run boot.boot as usual and keep each process it boots in the list it returns."""
+    booted, real = [], boot.boot
+    monkeypatch.setattr(boot, "boot", lambda p, log, **kw: booted.append(p) or real(p, log, **kw))
+    return booted
+
+
+def test_boot_command_starts_each_boot_with_empty_save_data(tmp_path, monkeypatch):
+    booted, src, out = _boot_process(monkeypatch), _game(tmp_path), tmp_path / "out"
+    (out / "save" / "a-save").mkdir(parents=True)
+    assert cli.main(["boot", str(src), "--out", str(out)]) == 0
+    assert booted[0].save_root == out / "save" and booted[0].save_store is None
+    assert not (out / "save").exists()
+
+
+def test_boot_command_keeps_save_data_in_the_save_folder(tmp_path, monkeypatch):
+    booted, src, out, kept = _boot_process(monkeypatch), _game(tmp_path), tmp_path / "out", tmp_path / "kept"
+    (out / "save" / "a-save").mkdir(parents=True)
+    (kept / "a-save").mkdir(parents=True)
+    (kept / "a-save" / "a.bin").write_bytes(b"seeded")
+    assert cli.main(["boot", str(src), "--out", str(out), "--save", str(kept)]) == 0
+    assert booted[0].save_root == out / "save" and booted[0].save_store == kept.resolve()
+    assert not (out / "save").exists()  # the copy the game works on starts afresh
+    assert (kept / "a-save" / "a.bin").read_bytes() == b"seeded"
+    assert cli.main(["boot", str(src), "--out", str(out), "--save", str(tmp_path / "new")]) == 0
+    assert (tmp_path / "new").is_dir()

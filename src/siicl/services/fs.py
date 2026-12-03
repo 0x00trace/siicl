@@ -1,4 +1,4 @@
-"""The file system service, "fsp-srv": the game's romfs, and later its save data."""
+"""The file system service, "fsp-srv": the game's romfs and its save data."""
 
 from __future__ import annotations
 
@@ -149,9 +149,9 @@ class FileSystem(Service):
     name = "fs IFileSystem"
     SPACE = 1 << 30  # the free and total space siicl reports, in bytes
 
-    def __init__(self, process, root: Path, label: str) -> None:
+    def __init__(self, process, root: Path, label: str, store: Path | None = None) -> None:
         super().__init__(process)
-        self.root, self.label = root, label
+        self.root, self.label, self.store = root, label, store
 
     def _path(self, call: Call, index: int = 0) -> tuple[Path | None, str]:
         """The host path for the path in send static index, and the path as the game gave it; None if
@@ -251,7 +251,15 @@ class FileSystem(Service):
 
         return self._run(call, open_directory)
 
-    Commit = stub(10, "Commit")
+    @command(10)
+    def Commit(self, call: Call) -> int:
+        """Keep the files as they are now. The file system works on a copy of the save data (root);
+        with a store, a commit replaces the store's folder with a copy of root, so that what the game
+        commits stays for the next boot and what it writes without committing does not."""
+        call.note(self.label)
+        if self.store is not None:
+            commit_folder(self.root, self.store)
+        return 0
 
     @command(11)
     def GetFreeSpaceSize(self, call: Call) -> int:
@@ -274,6 +282,19 @@ class FileSystem(Service):
 
 SAVE_SPACES = {0: "system", 1: "user", 2: "SD system", 3: "temporary", 4: "SD user"}
 SAVE_TYPES = {0: "system", 1: "account", 2: "BCAT", 3: "device", 4: "temporary", 5: "cache", 6: "system BCAT"}
+
+
+def commit_folder(source: Path, target: Path) -> None:
+    """Replace the folder target with a copy of the folder source. The copy is written beside target
+    first, so that a run stopped on the way never leaves target with only some of the new files."""
+    staged, old = target.with_name(target.name + ".commit"), target.with_name(target.name + ".old")
+    shutil.rmtree(staged, ignore_errors=True)
+    shutil.copytree(source, staged)
+    shutil.rmtree(old, ignore_errors=True)
+    if target.exists():
+        target.rename(old)
+    staged.rename(target)
+    shutil.rmtree(old, ignore_errors=True)
 
 
 @service("fsp-srv")
@@ -302,9 +323,15 @@ class FileSystemProxy(Service):
         root = getattr(self.process, "save_root", None)
         if root is None:
             return RESULT_TARGET_NOT_FOUND
-        folder = root / f"{space}-{kind}-{program:016x}-{user_hi:016x}{user_lo:016x}-{system_id:016x}-{index}"
-        folder.mkdir(parents=True, exist_ok=True)
-        call.push_object(FileSystem(self.process, folder, name))
+        key = f"{space}-{kind}-{program:016x}-{user_hi:016x}{user_lo:016x}-{system_id:016x}-{index}"
+        folder, store = root / key, getattr(self.process, "save_store", None)
+        store = store / key if store is not None else None
+        if not folder.is_dir():
+            if store is not None and store.is_dir():
+                shutil.copytree(store, folder)
+            else:
+                folder.mkdir(parents=True)
+        call.push_object(FileSystem(self.process, folder, name, store))
         return 0
 
     @command(200)

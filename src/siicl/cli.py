@@ -197,9 +197,14 @@ def cmd_boot(args: argparse.Namespace) -> int:
     reader = nup.NupReader(source) if not source.is_dir() else None
     if reader is not None:
         process.romfs = _romfs_image(reader)
-    # The game's save data, which each boot starts without, as a console that has never run the game.
+    # The save data the game works on, a folder that each boot empties. Without --save the boot starts
+    # as a console that has never run the game; with it, each save starts as a copy of its folder in
+    # the --save folder, and the game's commits replace that folder.
     process.save_root = out_dir / "save"
     shutil.rmtree(process.save_root, ignore_errors=True)
+    if args.save:
+        process.save_store = paths.ensure_outside_repo(Path(args.save).expanduser())
+        process.save_store.mkdir(parents=True, exist_ok=True)
     with log_path.open("w") as log:
         print(
             f"siicl boot log for {source.name}" + (f", title {title_id:016X}" if title_id is not None else ""), file=log
@@ -717,6 +722,14 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["dynarmic", "unicorn"],
         help="the CPU emulator that runs the game's code (default: dynarmic if its library in native/ is built, "
         "otherwise unicorn)",
+    )
+    bt.add_argument(
+        "--save",
+        metavar="DIR",
+        help="keep the game's save data in DIR across boots, as a console does: each save the game opens starts "
+        "as a copy of its folder in DIR, and the game's commits write it back. A save's folder is named "
+        "SPACE-TYPE-PROGRAM-USER-SYSTEMID-INDEX, as the boot's own save folder shows. Default: each boot starts "
+        "with empty save data",
     )
     bt.add_argument(
         "--stub-unknown",
