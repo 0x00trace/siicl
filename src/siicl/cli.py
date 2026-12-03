@@ -197,7 +197,14 @@ def cmd_boot(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+    # The boot writes the log and the frames there and empties the frames folder of old frames: through
+    # a link that could be anywhere, including the repository.
     frames_dir, log_path = out_dir / "frames", out_dir / "boot.log"
+    for path in (frames_dir, log_path):
+        if path.is_symlink() or path.is_junction():
+            print(f"siicl: {path} is a link; siicl writes only to a folder or file of its own", file=sys.stderr)
+            return 2
+        paths.ensure_outside_repo(path)
     out_dir.mkdir(parents=True, exist_ok=True)
     backend = _cpu_backend(args.cpu)
     if backend is None:
@@ -212,7 +219,8 @@ def cmd_boot(args: argparse.Namespace) -> int:
     process.frames_dir = frames_dir
     process.max_frames, process.frame_step = args.frames, args.frame_step
     for old in frames_dir.glob("frame-*.png"):
-        old.unlink()
+        if old.is_file():
+            old.unlink()
     reader = nup.NupReader(source) if not source.is_dir() else None
     if reader is not None:
         process.romfs = _romfs_image(reader)

@@ -1,6 +1,6 @@
 # Booting a game
 
-`siicl boot <file.nup>` loads a game's executables, starts its main thread and runs the game's threads until the game needs something siicl does not implement yet. It writes what happened to `boot.log` in `~/.cache/siicl/<title id>/`.
+`siicl boot <file.nup>` loads a game's executables, starts its main thread and runs the game's threads until the game needs something siicl does not implement yet. It writes what happened to `boot.log` in `~/.cache/siicl/<title id>/`. It refuses to start when `boot.log` or the `frames` folder there is a symbolic link (or a junction on Windows), since it would write or delete files through it, wherever it leads.
 
 Options:
 

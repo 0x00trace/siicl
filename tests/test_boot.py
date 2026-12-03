@@ -218,6 +218,27 @@ def test_boot_command_keeps_save_data_in_the_save_folder(tmp_path, monkeypatch):
     assert (out / "save" / "a-save" / "a.bin").read_bytes() == b"kept"
 
 
+@pytest.mark.parametrize("name", ["frames", "boot.log"])
+def test_boot_command_refuses_a_frames_folder_or_a_log_that_is_a_link(tmp_path, capsys, name):
+    src, out, elsewhere = _game(tmp_path), tmp_path / "out", tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "frame-0001.png").write_bytes(b"not the boot's")
+    out.mkdir()
+    (out / name).symlink_to(elsewhere if name == "frames" else elsewhere / "boot.log")
+    assert cli.main(["boot", str(src), "--out", str(out)]) == 2
+    assert "is a link" in capsys.readouterr().err
+    assert sorted(f.name for f in elsewhere.iterdir()) == ["frame-0001.png"]
+
+
+def test_boot_command_removes_only_the_frame_files_of_earlier_boots(tmp_path):
+    src, frames = _game(tmp_path), tmp_path / "out" / "frames"
+    (frames / "frame-0002.png").mkdir(parents=True)  # a folder the boot did not make
+    (frames / "frame-0001.png").write_bytes(b"an earlier boot's frame")
+    (frames / "other.png").write_bytes(b"not a frame")
+    assert cli.main(["boot", str(src), "--out", str(tmp_path / "out")]) == 0
+    assert sorted(f.name for f in frames.iterdir()) == ["frame-0002.png", "other.png"]
+
+
 def test_boot_command_refuses_a_gpu_trace_folder_inside_the_repository(tmp_path, capsys, monkeypatch):
     inside = paths.project_root() / "trace-in-repo"
     monkeypatch.setenv("SIICL_GPU_TRACE", str(inside))
