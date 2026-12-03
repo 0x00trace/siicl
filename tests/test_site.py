@@ -296,13 +296,14 @@ def test_a_summary_over_the_same_account_keeps_its_advance_and_takes_the_new_wor
     ]
 
 
-def test_moving_a_sentence_between_summary_and_account_is_no_advance(tmp_path):
+def test_moving_sentences_between_summary_and_account_is_no_advance(tmp_path):
     r = Repo(tmp_path / "repo")
     doc = lambda note: roadmap_doc("Done", "Done", "In progress", note)  # noqa: E731
     r.commit("feat: start (#1)", {"docs/roadmap.md": doc("it starts. It draws.\n\nThe game starts.")})
     r.commit("docs: move a sentence (#2)", {"docs/roadmap.md": doc("it starts.\n\nIt draws. The game starts.")})
+    r.commit("docs: move one back (#3)", {"docs/roadmap.md": doc("it starts. The game starts.\n\nIt draws.")})
     progress = site.history(r.root)["progress"]
-    assert [(p["pr"], p["text"]) for p in progress] == [(1, "It starts.\n\nIt draws. The game starts.")]
+    assert [(p["pr"], p["text"]) for p in progress] == [(1, "It starts. The game starts.\n\nIt draws.")]
 
 
 def test_finishing_a_milestone_takes_its_new_summary_over_the_same_account(tmp_path):
@@ -359,8 +360,8 @@ def test_each_advance_marks_what_is_new_in_it(tmp_path):
     assert marks(progress[2]) == [
         [("It draws.", True)],
         [
-            ("The game starts. It opens the display", False),
-            ("and the window,", True),
+            ("The game starts. It opens the", False),
+            ("display and the window,", True),
             ("and then it stops at the camera service.", False),
         ],
         [("It draws a frame.", True)],
@@ -391,6 +392,12 @@ def test_each_advance_marks_what_is_new_in_it(tmp_path):
                     ("The game renders the menu.", True),
                 ]
             ],
+        ),
+        # A word whose punctuation changed is new, though the sentences are paired without it.
+        (
+            "It runs for .5 seconds.",
+            "It runs for 5 seconds.",
+            [[("It runs for", False), ("5", True), ("seconds.", False)]],
         ),
         # A new sentence like one the note keeps is not an edit of it.
         (

@@ -308,9 +308,15 @@ def _account(note: str) -> str:
 
 def _same_note(a: tuple[int, str], b: tuple[int, str]) -> bool:
     """Whether two progress notes say the same thing: a change of case, spacing or paragraph breaks is not an
-    advance, and neither is a new summary over the same account."""
-    words = (" ".join(note.split()).casefold() for _, note in (a, b))
-    return a[0] == b[0] and (next(words) == next(words) or _account(a[1]) == _account(b[1]))
+    advance, nor is moving sentences within the note, nor a new summary over the same account."""
+    if a[0] != b[0]:
+        return False
+    text, told, account = (
+        [" ".join(note.split()).casefold() for _, note in (a, b)],
+        [sorted(_norm(s) for p in note.split("\n\n") for s in sentences(p)) for _, note in (a, b)],
+        [_account(note) for _, note in (a, b)],
+    )
+    return text[0] == text[1] or told[0] == told[1] or account[0] == account[1]
 
 
 SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[.!?][)\"'`])\s+")
@@ -330,36 +336,48 @@ def _word(word: str) -> str:
     return word.strip(".,;:!?()\"'").casefold()
 
 
-def _keys(text: str) -> tuple[str, ...]:
-    return tuple(_word(w) for w in text.split())
+def _norm(sentence: str) -> str:
+    """A sentence as a note's sentences are told apart: casefolded, with single spaces."""
+    return " ".join(sentence.split()).casefold()
 
 
-def _edits(new: list[tuple[str, ...]], gone: list[tuple[str, ...]]) -> dict[tuple[str, ...], difflib.SequenceMatcher]:
+Edit = tuple[list[str], difflib.SequenceMatcher]
+"""A sentence gone from a note, as its words, and how a new sentence lines up with it."""
+
+
+def _edits(new: list[str], gone: list[str]) -> dict[str, Edit]:
     """Which new sentence is an edit of which sentence gone from the note: each pair alike (see SIMILAR), the
-    most alike first, and each sentence in one pair at most."""
+    most alike first, and each sentence in one pair at most. The sentences are given as _norm gives them, and
+    their words line up without the punctuation around them."""
+    gone_keys = [[_word(w) for w in was.split()] for was in gone]
     pairs = []
     for i, sentence in enumerate(new):
-        for j, was in enumerate(gone):
-            m = difflib.SequenceMatcher(None, was, sentence, autojunk=False)
+        keys = [_word(w) for w in sentence.split()]
+        for j, was in enumerate(gone_keys):
+            m = difflib.SequenceMatcher(None, was, keys, autojunk=False)
             if m.real_quick_ratio() >= SIMILAR and m.quick_ratio() >= SIMILAR and m.ratio() >= SIMILAR:
                 pairs.append((-m.ratio(), i, j, m))
-    edits: dict[tuple[str, ...], difflib.SequenceMatcher] = {}
+    edits: dict[str, Edit] = {}
     used: set[int] = set()
     for _, i, j, m in sorted(pairs, key=lambda p: p[:3]):
         if new[i] not in edits and j not in used:
-            edits[new[i]] = m
+            edits[new[i]] = (gone[j].split(), m)
             used.add(j)
     return edits
 
 
-def _new_words(count: int, edit: difflib.SequenceMatcher | None) -> list[bool]:
-    """Which words of a new sentence are new: those an edit changed, or all of them."""
-    new = [True] * count
-    for tag, _, _, j1, j2 in edit.get_opcodes() if edit else ():
-        if tag == "equal":
-            new[j1:j2] = [False] * (j2 - j1)
+def _new_words(words: list[str], edit: Edit | None) -> list[bool]:
+    """Which words of a new sentence, as _norm gives it, are new: those an edit changed, its punctuation
+    included, or all of them."""
+    new = [True] * len(words)
+    if edit is not None:
+        was, m = edit
+        for tag, i1, _, j1, j2 in m.get_opcodes():
+            if tag == "equal":
+                for k in range(j2 - j1):
+                    new[j1 + k] = was[i1 + k] != words[j1 + k]
     # A single old word between two changes, such as "the", reads as part of one change.
-    for i in range(1, count - 1):
+    for i in range(1, len(words) - 1):
         if new[i - 1] and new[i + 1]:
             new[i] = True
     return new
@@ -374,18 +392,18 @@ def marked(before: str | None, note: str) -> list[list[dict]]:
     the words it shares with the note before by chance, such as "the" or "GPU", don't break it up.
     """
     split = [[sentences(p) for p in text.split("\n\n")] if text is not None else [] for text in (before, note)]
-    old = dict.fromkeys(_keys(s) for p in split[0] for s in p)
-    now = dict.fromkeys(_keys(s) for p in split[1] for s in p)
-    edits = _edits([k for k in now if k not in old], [k for k in old if k not in now])
+    old = dict.fromkeys(_norm(s) for p in split[0] for s in p)
+    now = dict.fromkeys(_norm(s) for p in split[1] for s in p)
+    edits = _edits([s for s in now if s not in old], [s for s in old if s not in now])
     paragraphs = []
     for paragraph in split[1]:
         runs: list[dict] = []
         for sentence in paragraph:
-            words, keys = sentence.split(), _keys(sentence)
-            if before is None or keys in old:
+            words, key = sentence.split(), _norm(sentence)
+            if before is None or key in old:
                 marks = [False] * len(words)
             else:
-                marks = _new_words(len(words), edits.get(keys))
+                marks = _new_words(key.split(), edits.get(key))
             for word, new in zip(words, marks, strict=True):
                 if runs and runs[-1]["new"] == new:
                     runs[-1]["text"] += " " + word
