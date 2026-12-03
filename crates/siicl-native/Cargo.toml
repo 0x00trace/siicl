@@ -1,0 +1,17 @@
+[package]
+name = "siicl-native"
+description = "The C library the Python boot loads to run the GPU in Rust: guest memory, GPU memory, submits, presents and the window."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "siicl_gpu"
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
