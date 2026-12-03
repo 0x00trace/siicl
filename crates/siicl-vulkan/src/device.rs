@@ -63,6 +63,8 @@ unsafe extern "system" fn on_validation(
 pub struct GpuOptions {
     /// Turn the Khronos validation layer on.
     pub validation: bool,
+    /// Turn on the extensions a window's swapchain needs, where the loader and device have them.
+    pub window: bool,
 }
 
 /// Optional features that draws use when the device has them, as `siicl.vk.OPTIONAL_FEATURES`.
@@ -119,6 +121,15 @@ impl Buffer {
     }
 }
 
+/// An image with its own device memory.
+pub struct Image {
+    pub handle: vk::Image,
+    pub memory: vk::DeviceMemory,
+    pub format: vk::Format,
+    pub extent: vk::Extent3D,
+    pub layers: u32,
+}
+
 /// A Vulkan 1.3 device with one queue that does graphics and compute.
 pub struct Gpu {
     pub entry: ash::Entry,
@@ -134,6 +145,8 @@ pub struct Gpu {
     /// In the vendor's own encoding.
     pub driver_version: u32,
     pub features: Features,
+    /// Whether the device can present to a window (it was opened with `GpuOptions::window`).
+    pub swapchain: bool,
     memory: vk::PhysicalDeviceMemoryProperties,
     pool: vk::CommandPool,
     messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
@@ -154,11 +167,31 @@ impl Gpu {
         } else {
             vec![]
         };
-        let extensions: Vec<*const c_char> = if options.validation {
-            vec![ash::ext::debug_utils::NAME.as_ptr()]
-        } else {
-            vec![]
-        };
+        let mut extensions: Vec<*const c_char> = Vec::new();
+        if options.validation {
+            extensions.push(ash::ext::debug_utils::NAME.as_ptr());
+        }
+        if options.window {
+            // SAFETY: a plain query of the loader.
+            let offered =
+                unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
+            let has = |name: &CStr| {
+                offered
+                    .iter()
+                    .any(|e| e.extension_name_as_c_str() == Ok(name))
+            };
+            for name in [
+                ash::khr::surface::NAME,
+                ash::khr::win32_surface::NAME,
+                ash::khr::xlib_surface::NAME,
+                ash::khr::xcb_surface::NAME,
+                ash::khr::wayland_surface::NAME,
+            ] {
+                if has(name) {
+                    extensions.push(name.as_ptr());
+                }
+            }
+        }
         let mut messenger_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
             .message_severity(
                 vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
@@ -194,7 +227,7 @@ impl Gpu {
         } else {
             None
         };
-        match Self::open(entry, instance) {
+        match Self::open(entry, instance, options.window) {
             Ok(mut gpu) => {
                 gpu.messenger = messenger;
                 Ok(gpu)
@@ -216,6 +249,7 @@ impl Gpu {
     fn open(
         entry: ash::Entry,
         instance: ash::Instance,
+        window: bool,
     ) -> std::result::Result<Gpu, (ash::Instance, VulkanError)> {
         macro_rules! fail {
             ($e:expr) => {
@@ -292,8 +326,21 @@ impl Gpu {
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&priority)];
+        // SAFETY: a plain query of a live device.
+        let offered =
+            unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+        let swapchain = window
+            && offered
+                .iter()
+                .any(|e| e.extension_name_as_c_str() == Ok(ash::khr::swapchain::NAME));
+        let device_extensions: Vec<*const c_char> = if swapchain {
+            vec![ash::khr::swapchain::NAME.as_ptr()]
+        } else {
+            vec![]
+        };
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
+            .enabled_extension_names(&device_extensions)
             .enabled_features(&enabled)
             .push_next(&mut v12)
             .push_next(&mut v13);
@@ -328,6 +375,7 @@ impl Gpu {
             api_version: props.api_version,
             driver_version: props.driver_version,
             features,
+            swapchain,
             memory,
             pool,
             messenger: None,
@@ -446,6 +494,81 @@ impl Gpu {
         unsafe {
             self.device.destroy_buffer(buffer.handle, None);
             self.device.free_memory(buffer.memory, None);
+        }
+    }
+
+    /// A 2D image of `layers` layers in device memory, in the undefined layout.
+    pub fn image_2d(
+        &self,
+        format: vk::Format,
+        width: u32,
+        height: u32,
+        layers: u32,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Image> {
+        let d = &self.device;
+        let extent = vk::Extent3D {
+            width,
+            height,
+            depth: 1,
+        };
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(extent)
+            .mip_levels(1)
+            .array_layers(layers)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: a live device; the image is destroyed on every failure path.
+        unsafe {
+            let handle = d.create_image(&info, None).check("vkCreateImage")?;
+            let reqs = d.get_image_memory_requirements(handle);
+            let memory = self
+                .memory_type(
+                    reqs.memory_type_bits,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                    vk::MemoryPropertyFlags::empty(),
+                )
+                .and_then(|kind| {
+                    let alloc = vk::MemoryAllocateInfo::default()
+                        .allocation_size(reqs.size)
+                        .memory_type_index(kind);
+                    d.allocate_memory(&alloc, None).check("vkAllocateMemory")
+                });
+            let memory = match memory {
+                Ok(m) => m,
+                Err(err) => {
+                    d.destroy_image(handle, None);
+                    return Err(err);
+                }
+            };
+            if let Err(err) = d
+                .bind_image_memory(handle, memory, 0)
+                .check("vkBindImageMemory")
+            {
+                d.destroy_image(handle, None);
+                d.free_memory(memory, None);
+                return Err(err);
+            }
+            Ok(Image {
+                handle,
+                memory,
+                format,
+                extent,
+                layers,
+            })
+        }
+    }
+
+    /// Free an image. The GPU must be done with it.
+    pub fn destroy_image(&self, image: Image) {
+        // SAFETY: the caller says the GPU no longer uses it; the handles came from this device.
+        unsafe {
+            self.device.destroy_image(image.handle, None);
+            self.device.free_memory(image.memory, None);
         }
     }
 

@@ -229,7 +229,10 @@ mod tests {
     fn gpu() -> Option<Gpu> {
         // SIICL_VALIDATION=1 turns the validation layer on, which then fails the test on any message.
         let validation = std::env::var_os("SIICL_VALIDATION").is_some();
-        match Gpu::new(GpuOptions { validation }) {
+        match Gpu::new(GpuOptions {
+            validation,
+            window: false,
+        }) {
             Ok(gpu) => Some(gpu),
             Err(err) => {
                 eprintln!("skipped: no Vulkan device: {err}");

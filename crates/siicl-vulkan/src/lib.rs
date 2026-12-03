@@ -5,5 +5,6 @@
 
 pub mod device;
 pub mod tiling;
+pub mod window;
 
-pub use device::{Buffer, Gpu, GpuOptions, Memory, VulkanError, validation_errors};
+pub use device::{Buffer, Gpu, GpuOptions, Image, Memory, VulkanError, validation_errors};

@@ -12,3 +12,4 @@ workspace = true
 
 [dependencies]
 ash = "0.38"
+winit = "0.30"
