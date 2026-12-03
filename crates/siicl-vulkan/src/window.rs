@@ -7,7 +7,9 @@
 //! On Linux, winit loads libxkbcommon for the keyboard, and on X11 libxkbcommon-x11 too (pacman
 //! packages `libxkbcommon` and `libxkbcommon-x11`): `Window::open` fails when one is missing.
 
+use std::cell::RefCell;
 use std::ffi::CStr;
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +26,12 @@ use winit::raw_window_handle::{
 use winit::window::{Window as WinitWindow, WindowId};
 
 use crate::device::{Gpu, Result, VulkanError};
+
+thread_local! {
+    /// winit makes one event loop a process: a window opened after another is closed reuses it,
+    /// on the thread that made it.
+    static EVENT_LOOP: RefCell<Option<EventLoop<()>>> = const { RefCell::new(None) };
+}
 
 /// What happened to the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,9 +50,9 @@ struct App {
     resized: bool,
 }
 
-impl ApplicationHandler for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+impl App {
+    fn make_window(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() || self.error.is_some() {
             return;
         }
         let attributes = WinitWindow::default_attributes()
@@ -55,8 +63,22 @@ impl ApplicationHandler for App {
             Err(err) => self.error = Some(err.to_string()),
         }
     }
+}
 
-    fn window_event(&mut self, _event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.make_window(event_loop);
+    }
+
+    /// A reused event loop isn't resumed again: its next window is made here.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.make_window(event_loop);
+    }
+
+    fn window_event(&mut self, _event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.window.as_ref().is_none_or(|w| w.id() != id) {
+            return; // a window closed before, on a reused event loop
+        }
         match event {
             WindowEvent::CloseRequested => self.events.push(Event::Close),
             WindowEvent::Resized(_) => self.resized = true,
@@ -75,31 +97,32 @@ impl ApplicationHandler for App {
 
 /// A window, pumped by its owner.
 pub struct Window {
-    event_loop: EventLoop<()>,
+    /// Always there but in Drop, which hands it on to the next window.
+    event_loop: Option<EventLoop<()>>,
     app: App,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.app.window = None; // the native window goes, unless a presenter still holds it
+        if let Some(event_loop) = self.event_loop.take() {
+            let _ = EVENT_LOOP.try_with(|slot| *slot.borrow_mut() = Some(event_loop));
+        }
+    }
 }
 
 impl Window {
     /// Open a window whose inner area is `width` by `height` logical pixels. Fails without a
     /// display (no DISPLAY or WAYLAND_DISPLAY on Linux), or without the libraries winit loads.
+    /// Windows after the first open on the thread that opened the first (winit has one event loop
+    /// a process).
     pub fn open(title: &str, width: u32, height: u32) -> std::result::Result<Window, String> {
-        #[cfg(all(unix, not(target_os = "macos")))]
-        check_libraries()?;
-        let mut builder = EventLoop::builder();
-        // The boot owns the window from whatever thread it runs on (and tests run on others).
-        #[cfg(windows)]
-        winit::platform::windows::EventLoopBuilderExtWindows::with_any_thread(&mut builder, true);
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            winit::platform::x11::EventLoopBuilderExtX11::with_any_thread(&mut builder, true);
-            winit::platform::wayland::EventLoopBuilderExtWayland::with_any_thread(
-                &mut builder,
-                true,
-            );
-        }
-        let event_loop = builder.build().map_err(|err| err.to_string())?;
+        let event_loop = match EVENT_LOOP.with(|slot| slot.borrow_mut().take()) {
+            Some(event_loop) => event_loop,
+            None => Self::event_loop()?,
+        };
         let mut window = Window {
-            event_loop,
+            event_loop: Some(event_loop),
             app: App {
                 title: title.into(),
                 size: (width, height),
@@ -121,10 +144,28 @@ impl Window {
         Err("the window did not open".into())
     }
 
+    fn event_loop() -> std::result::Result<EventLoop<()>, String> {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        check_libraries()?;
+        let mut builder = EventLoop::builder();
+        // The boot owns the window from whatever thread it runs on (and tests run on others).
+        #[cfg(windows)]
+        winit::platform::windows::EventLoopBuilderExtWindows::with_any_thread(&mut builder, true);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            winit::platform::x11::EventLoopBuilderExtX11::with_any_thread(&mut builder, true);
+            winit::platform::wayland::EventLoopBuilderExtWayland::with_any_thread(
+                &mut builder,
+                true,
+            );
+        }
+        builder.build().map_err(|err| err.to_string())
+    }
+
     fn pump(&mut self, timeout: Duration) {
-        let _ = self
-            .event_loop
-            .pump_app_events(Some(timeout), &mut self.app);
+        if let Some(event_loop) = &mut self.event_loop {
+            let _ = event_loop.pump_app_events(Some(timeout), &mut self.app);
+        }
     }
 
     /// Handle what the system sent the window; returns what happened since the last poll.
@@ -195,15 +236,19 @@ fn check_libraries() -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Make a Vulkan surface for the window.
-fn create_surface(gpu: &Gpu, window: &Window) -> Result<vk::SurfaceKHR> {
+/// Make a Vulkan surface for the window, on an instance made with `extensions`.
+pub(crate) fn create_surface(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    extensions: &[&CStr],
+    window: &Window,
+) -> Result<vk::SurfaceKHR> {
     let (display, handle) = window.handles().map_err(VulkanError)?;
-    let (entry, instance) = (gpu.entry(), gpu.instance());
     let failed =
         |err: vk::Result| VulkanError(format!("creating the window's surface failed: {err:?}"));
     // The loader may not have had the window system's extension, whose functions then panic.
     let need = |name: &CStr| {
-        if gpu.has_instance_extension(name) {
+        if extensions.contains(&name) {
             Ok(())
         } else {
             Err(VulkanError(format!(
@@ -213,7 +258,7 @@ fn create_surface(gpu: &Gpu, window: &Window) -> Result<vk::SurfaceKHR> {
         }
     };
     // SAFETY: the extension of each call is on, and the handles are live for as long as the
-    // window, which the presenter keeps for as long as the surface.
+    // window, which outlives the surface (the presenter keeps it for as long as its surface).
     unsafe {
         match (display, handle) {
             (_, RawWindowHandle::Win32(h)) => {
@@ -261,6 +306,14 @@ fn create_surface(gpu: &Gpu, window: &Window) -> Result<vk::SurfaceKHR> {
     }
 }
 
+/// The formats a frame can be in: those the Python window shows (`siicl.gpuvk._PNG_ORDER`).
+pub const FRAME_FORMATS: [vk::Format; 4] = [
+    vk::Format::R8G8B8A8_UNORM,
+    vk::Format::R8G8B8A8_SRGB,
+    vk::Format::B8G8R8A8_UNORM,
+    vk::Format::B8G8R8A8_SRGB,
+];
+
 /// Whether a format's texels are sRGB-encoded, which a blit decodes from and encodes to.
 pub fn is_srgb(format: vk::Format) -> bool {
     use vk::Format as F;
@@ -276,11 +329,33 @@ pub fn is_srgb(format: vk::Format) -> bool {
     .contains(&format)
 }
 
+/// Formats a blit from a frame (8-bit, UNORM or sRGB) can write besides the preferred ones:
+/// normalized or float colors, which an integer format, the other numeric class, isn't.
+const BLIT_TARGETS: [vk::Format; 12] = [
+    vk::Format::A2B10G10R10_UNORM_PACK32,
+    vk::Format::A2R10G10B10_UNORM_PACK32,
+    vk::Format::R16G16B16A16_UNORM,
+    vk::Format::R16G16B16A16_SFLOAT,
+    vk::Format::B10G11R11_UFLOAT_PACK32,
+    vk::Format::R5G6B5_UNORM_PACK16,
+    vk::Format::B5G6R5_UNORM_PACK16,
+    vk::Format::A1R5G5B5_UNORM_PACK16,
+    vk::Format::R8G8B8_UNORM,
+    vk::Format::B8G8R8_UNORM,
+    vk::Format::R8G8B8_SRGB,
+    vk::Format::B8G8R8_SRGB,
+];
+
 /// The swapchain format for frames in an sRGB format (`srgb`) or not. A blit converts between
 /// sRGB and linear values where its two formats differ in that, so they must not: then the
-/// frame's values reach the screen as they are, as the Python window shows a frame's bytes. None
-/// when the surface has no such format.
-fn choose_format(formats: &[vk::SurfaceFormatKHR], srgb: bool) -> Option<vk::SurfaceFormatKHR> {
+/// frame's values reach the screen as they are, as the Python window shows a frame's bytes. Only
+/// formats a blit can write (`blit_dst` says whether the device can) are taken. None when the
+/// surface has no such format.
+fn choose_format(
+    formats: &[vk::SurfaceFormatKHR],
+    srgb: bool,
+    blit_dst: impl Fn(vk::Format) -> bool,
+) -> Option<vk::SurfaceFormatKHR> {
     use vk::Format as F;
     let space = vk::ColorSpaceKHR::SRGB_NONLINEAR;
     let wanted = if srgb {
@@ -296,12 +371,15 @@ fn choose_format(formats: &[vk::SurfaceFormatKHR], srgb: bool) -> Option<vk::Sur
     if let [only] = formats
         && only.format == F::UNDEFINED
     {
-        return Some(vk::SurfaceFormatKHR {
-            format: wanted[0],
-            color_space: space,
-        });
+        return wanted
+            .into_iter()
+            .find(|&f| blit_dst(f))
+            .map(|format| vk::SurfaceFormatKHR {
+                format,
+                color_space: space,
+            });
     }
-    let usable = |f: &&vk::SurfaceFormatKHR| f.color_space == space && f.format != F::UNDEFINED;
+    let usable = |f: &&vk::SurfaceFormatKHR| f.color_space == space && blit_dst(f.format);
     wanted
         .iter()
         .find_map(|w| formats.iter().filter(usable).find(|f| f.format == *w))
@@ -309,9 +387,110 @@ fn choose_format(formats: &[vk::SurfaceFormatKHR], srgb: bool) -> Option<vk::Sur
             formats
                 .iter()
                 .filter(usable)
-                .find(|f| is_srgb(f.format) == srgb)
+                .find(|f| BLIT_TARGETS.contains(&f.format) && is_srgb(f.format) == srgb)
         })
         .copied()
+}
+
+/// Record the blit of `frame` to all of `target`, of `extent`, whose contents it replaces, and
+/// which it leaves in `target_layout`. Nearest texels are taken, as the Python window does when it
+/// scales a frame (and a linear filter would take texels outside the frame's rectangle at its
+/// edges).
+///
+/// # Safety
+/// `cb` is recording, on the device `d`; the frame is as `Presenter::present` requires, and
+/// `target` an image of the device made with `TRANSFER_DST` usage in a blittable format.
+unsafe fn record_blit(
+    d: &ash::Device,
+    cb: vk::CommandBuffer,
+    frame: &Frame,
+    target: vk::Image,
+    extent: vk::Extent2D,
+    target_layout: vk::ImageLayout,
+) {
+    let Frame {
+        image,
+        layout,
+        width,
+        height,
+        ..
+    } = *frame;
+    let color = vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1)
+        .layer_count(1);
+    let to_blit = [
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+            .old_layout(layout)
+            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .image(image)
+            .subresource_range(color),
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::BLIT)
+            .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .image(target)
+            .subresource_range(color),
+    ];
+    let layers = vk::ImageSubresourceLayers::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .layer_count(1);
+    let corner = |w: u32, h: u32| vk::Offset3D {
+        x: w as i32,
+        y: h as i32,
+        z: 1,
+    };
+    let region = [vk::ImageBlit::default()
+        .src_subresource(layers)
+        .src_offsets([vk::Offset3D::default(), corner(width, height)])
+        .dst_subresource(layers)
+        .dst_offsets([vk::Offset3D::default(), corner(extent.width, extent.height)])];
+    let after = [
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::BLIT)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+            .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .new_layout(layout)
+            .image(image)
+            .subresource_range(color),
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::BLIT)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ)
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(target_layout)
+            .image(target)
+            .subresource_range(color),
+    ];
+    // SAFETY: the caller promises it.
+    unsafe {
+        d.cmd_pipeline_barrier2(
+            cb,
+            &vk::DependencyInfo::default().image_memory_barriers(&to_blit),
+        );
+        d.cmd_blit_image(
+            cb,
+            image,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            target,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &region,
+            vk::Filter::NEAREST,
+        );
+        d.cmd_pipeline_barrier2(
+            cb,
+            &vk::DependencyInfo::default().image_memory_barriers(&after),
+        );
+    }
 }
 
 /// How the window shows the swapchain's alpha: not at all, as the Python window doesn't (a game
@@ -333,11 +512,15 @@ struct Chain {
     srgb: bool,
     /// One semaphore per image, signalled when its blit is done and waited on by its present.
     done: Vec<vk::Semaphore>,
+    /// With present fences: one per image, signalled when the presentation engine is done with
+    /// the image's last present and its semaphore; and which of them a present is to signal.
+    presented: Vec<vk::Fence>,
+    pending: Vec<bool>,
 }
 
 /// What to show: `width` by `height` pixels from the top left of layer 0 of `image`, which is in
-/// `layout` and goes back to it. `format` is the image's: the swapchain is chosen by it, so that
-/// the blit keeps the values of its texels.
+/// `layout` and goes back to it. `format` is the image's, one of `FRAME_FORMATS`: the swapchain
+/// is chosen by it, so that the blit keeps the values of its texels.
 #[derive(Debug, Clone, Copy)]
 pub struct Frame {
     pub image: vk::Image,
@@ -347,7 +530,8 @@ pub struct Frame {
     pub format: vk::Format,
 }
 
-/// Shows images in a window through a swapchain.
+/// Shows images in a window through a swapchain. It stays on the thread that made it, the window's:
+/// on Windows, destroying a swapchain can wait for the window's thread to handle a message.
 pub struct Presenter {
     gpu: Arc<Gpu>,
     /// The native window behind the surface, which must outlive it.
@@ -364,6 +548,7 @@ pub struct Presenter {
     rebuild: bool,
     /// Why presenting failed in a way the presenter couldn't recover from.
     failed: Option<String>,
+    _thread: PhantomData<*const ()>,
 }
 
 impl Presenter {
@@ -379,7 +564,12 @@ impl Presenter {
             .window
             .clone()
             .ok_or_else(|| VulkanError("no window".into()))?;
-        let surface = create_surface(gpu, window)?;
+        let surface = create_surface(
+            gpu.entry(),
+            gpu.instance(),
+            gpu.instance_extensions(),
+            window,
+        )?;
         let mut p = Presenter {
             gpu: gpu.clone(),
             _window: native,
@@ -393,6 +583,7 @@ impl Presenter {
             cb: vk::CommandBuffer::null(),
             rebuild: false,
             failed: None,
+            _thread: PhantomData,
         };
         // From here an error drops p, which destroys what was made: Vulkan's destroy calls take
         // the null handles of what wasn't.
@@ -441,15 +632,30 @@ impl Presenter {
         Ok(p)
     }
 
+    /// Retire the chain. Its blits are done once the device is idle. Its presents may still use
+    /// their semaphores, which core Vulkan doesn't say a device wait covers: with present fences
+    /// they are waited on; without, this relies on drivers finishing them first, as they do.
     fn drop_chain(&mut self) {
         if let Some(chain) = self.chain.take() {
-            // The fence wait in blit() leaves nothing of the chain in flight but its presents,
-            // which the device wait covers.
             let _ = self.gpu.wait_idle();
-            // SAFETY: the device is idle, and the chain's objects are this device's.
+            let d = self.gpu.device();
+            let pending: Vec<vk::Fence> = chain
+                .presented
+                .iter()
+                .zip(&chain.pending)
+                .filter_map(|(&f, &p)| p.then_some(f))
+                .collect();
+            // SAFETY: the device is idle, the presents that were enqueued are done, and the
+            // chain's objects are this device's.
             unsafe {
+                if !pending.is_empty() {
+                    let _ = d.wait_for_fences(&pending, true, u64::MAX);
+                }
+                for f in chain.presented {
+                    d.destroy_fence(f, None);
+                }
                 for s in chain.done {
-                    self.gpu.device().destroy_semaphore(s, None);
+                    d.destroy_semaphore(s, None);
                 }
                 self.swapchain_loader
                     .destroy_swapchain(chain.swapchain, None);
@@ -479,7 +685,14 @@ impl Presenter {
                 .surface_loader
                 .get_physical_device_surface_present_modes(physical, self.surface)
                 .map_err(failed("vkGetPhysicalDeviceSurfacePresentModesKHR"))?;
-            let format = choose_format(&formats, srgb).ok_or_else(|| {
+            let instance = self.gpu.instance();
+            let blit_dst = |format| {
+                instance
+                    .get_physical_device_format_properties(physical, format)
+                    .optimal_tiling_features
+                    .contains(vk::FormatFeatureFlags::BLIT_DST)
+            };
+            let format = choose_format(&formats, srgb, blit_dst).ok_or_else(|| {
                 VulkanError(format!(
                     "the window has no {} format, which the frames need to keep their colors",
                     if srgb { "sRGB" } else { "linear" }
@@ -543,7 +756,8 @@ impl Presenter {
             self.drop_chain();
             let swapchain = made.map_err(failed("vkCreateSwapchainKHR"))?;
             let d = self.gpu.device();
-            let mut done = Vec::new();
+            let fences = self.gpu.present_fences();
+            let (mut done, mut presented) = (Vec::new(), Vec::new());
             let images = self
                 .swapchain_loader
                 .get_swapchain_images(swapchain)
@@ -554,6 +768,12 @@ impl Presenter {
                             d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
                                 .map_err(failed("vkCreateSemaphore"))?,
                         );
+                        if fences {
+                            presented.push(
+                                d.create_fence(&vk::FenceCreateInfo::default(), None)
+                                    .map_err(failed("vkCreateFence"))?,
+                            );
+                        }
                     }
                     Ok(images)
                 });
@@ -563,10 +783,14 @@ impl Presenter {
                     for s in done {
                         d.destroy_semaphore(s, None);
                     }
+                    for f in presented {
+                        d.destroy_fence(f, None);
+                    }
                     self.swapchain_loader.destroy_swapchain(swapchain, None);
                     return Err(err);
                 }
             };
+            let pending = vec![false; presented.len()];
             self.chain = Some(Chain {
                 swapchain,
                 images,
@@ -574,6 +798,8 @@ impl Presenter {
                 format: format.format,
                 srgb,
                 done,
+                presented,
+                pending,
             });
         }
         self.rebuild = false;
@@ -581,18 +807,21 @@ impl Presenter {
     }
 
     /// Show `frame` in the window. Returns false when nothing was shown (the window has no area,
-    /// as when it is minimised).
+    /// as when it is minimised). Before it returns, the GPU has finished the blit of the frame
+    /// before, whatever it returns.
     ///
     /// # Safety
     /// `frame.image` must be an image of this presenter's device, made with `frame.format` and
     /// `TRANSFER_SRC` usage and at least `width` by `height` texels, which is in `frame.layout`
     /// once the work submitted to the device's queue before is done. The GPU reads it after this
-    /// returns: it must stay alive, and unwritten, until the next present or until the presenter
-    /// is dropped.
+    /// returns: it must stay alive, and unwritten, until the next present returns or the
+    /// presenter is dropped.
     pub unsafe fn present(&mut self, window: &mut Window, frame: &Frame) -> Result<bool> {
-        if let Some(why) = &self.failed {
+        self.finish_last()?;
+        if !FRAME_FORMATS.contains(&frame.format) {
             return Err(VulkanError(format!(
-                "presenting failed before, and the presenter could not recover: {why}"
+                "frames in {:?} aren't shown",
+                frame.format
             )));
         }
         let size = window.size();
@@ -628,8 +857,33 @@ impl Presenter {
         Ok(false)
     }
 
+    /// Wait for the last blit, which reads its frame until it is done.
+    fn finish_last(&mut self) -> Result<()> {
+        if let Some(why) = &self.failed {
+            // The fence may have been reset with nothing to signal it: wait for the device.
+            let why = why.clone();
+            let _ = self.gpu.wait_idle();
+            return Err(VulkanError(format!(
+                "presenting failed before, and the presenter could not recover: {why}"
+            )));
+        }
+        // SAFETY: the fence is this device's, and signalled or to be signalled by a submission.
+        let waited = unsafe {
+            self.gpu
+                .device()
+                .wait_for_fences(&[self.fence], true, u64::MAX)
+        };
+        if let Err(err) = waited {
+            let _ = self.gpu.wait_idle();
+            return Err(VulkanError(format!(
+                "waiting for the last present failed: {err:?}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Blit the frame to the chain's next image and present that. Ok(true) when the chain is
-    /// suboptimal for the window.
+    /// suboptimal for the window. When the present fails, the chain goes.
     ///
     /// # Safety
     /// As for present().
@@ -648,25 +902,64 @@ impl Presenter {
                 vk::Fence::null(),
             )?
         };
+        let i = index as usize;
         // The image is ours and the semaphore is to be signalled: on a failure, give both back.
+        // The image's last present is done with its semaphore before the blit signals it again.
+        let chain = self.chain.as_mut().expect("made by present");
+        let reused = match chain.presented.get(i) {
+            Some(&f) if chain.pending[i] => {
+                // SAFETY: a fence of this device, which an enqueued present signals.
+                let r = unsafe {
+                    d.wait_for_fences(&[f], true, u64::MAX)
+                        .and_then(|()| d.reset_fences(&[f]))
+                };
+                chain.pending[i] = r.is_err();
+                r
+            }
+            _ => Ok(()),
+        };
         // SAFETY: as above, and the caller promises what the blit needs of the frame.
-        if let Err(err) = unsafe { self.submit_blit(index, frame) } {
+        if let Err(err) = reused.and_then(|()| unsafe { self.submit_blit(index, frame) }) {
             self.recover();
             return Err(err);
         }
-        let chain = self.chain.as_ref().expect("made by present");
+        let chain = self.chain.as_mut().expect("made by present");
         let swapchains = [chain.swapchain];
         let indices = [index];
-        let waits = [chain.done[index as usize]];
-        let info = vk::PresentInfoKHR::default()
+        let waits = [chain.done[i]];
+        let fences: Vec<vk::Fence> = chain.presented.get(i).copied().into_iter().collect();
+        let mut fence_info = vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
+        let mut info = vk::PresentInfoKHR::default()
             .wait_semaphores(&waits)
             .swapchains(&swapchains)
             .image_indices(&indices);
+        if !fences.is_empty() {
+            info = info.push_next(&mut fence_info);
+        }
         // SAFETY: the image was acquired, and its blit signals the semaphore waited on.
         let presented = self
             .gpu
-            .with_queue(|queue| unsafe { self.swapchain_loader.queue_present(queue, &info) })?;
-        Ok(presented || acquire_suboptimal)
+            .with_queue(|queue| unsafe { self.swapchain_loader.queue_present(queue, &info) });
+        // These errors still enqueue the present, which then signals its fence.
+        let enqueued = matches!(
+            presented,
+            Ok(_)
+                | Err(vk::Result::ERROR_OUT_OF_DATE_KHR
+                    | vk::Result::ERROR_SURFACE_LOST_KHR
+                    | vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT)
+        );
+        if let Some(p) = chain.pending.get_mut(i) {
+            *p = enqueued;
+        }
+        match presented {
+            Ok(suboptimal) => Ok(suboptimal || acquire_suboptimal),
+            Err(err) => {
+                // An image not presented stays acquired: retire the chain, which gives it back,
+                // rather than acquire more from it.
+                self.drop_chain();
+                Err(err)
+            }
+        }
     }
 
     /// Record the blit of `frame` to image `index` of the chain, and submit it.
@@ -674,19 +967,11 @@ impl Presenter {
     /// # Safety
     /// As for blit(), with the image acquired and the fence signalled.
     unsafe fn submit_blit(&self, index: u32, frame: &Frame) -> std::result::Result<(), vk::Result> {
-        let Frame {
-            image,
-            layout,
-            width,
-            height,
-            ..
-        } = *frame;
         let chain = self.chain.as_ref().expect("made by present");
         let d = self.gpu.device();
-        let target = chain.images[index as usize];
         let cb = self.cb;
         // SAFETY: the fence says the GPU is done with the command buffer; present() has the
-        // presenter, and so its command pool, to itself.
+        // presenter, and so its command pool, to itself; the caller promises the rest.
         unsafe {
             d.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())?;
             d.begin_command_buffer(
@@ -694,80 +979,13 @@ impl Presenter {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
-            let color = vk::ImageSubresourceRange::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .level_count(1)
-                .layer_count(1);
-            let to_blit = [
-                vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
-                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
-                    .old_layout(layout)
-                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                    .image(image)
-                    .subresource_range(color),
-                vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::BLIT)
-                    .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
-                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .image(target)
-                    .subresource_range(color),
-            ];
-            d.cmd_pipeline_barrier2(
+            record_blit(
+                d,
                 cb,
-                &vk::DependencyInfo::default().image_memory_barriers(&to_blit),
-            );
-            let layers = vk::ImageSubresourceLayers::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .layer_count(1);
-            let corner = |w: u32, h: u32| vk::Offset3D {
-                x: w as i32,
-                y: h as i32,
-                z: 1,
-            };
-            let region = [vk::ImageBlit::default()
-                .src_subresource(layers)
-                .src_offsets([vk::Offset3D::default(), corner(width, height)])
-                .dst_subresource(layers)
-                .dst_offsets([
-                    vk::Offset3D::default(),
-                    corner(chain.extent.width, chain.extent.height),
-                ])];
-            d.cmd_blit_image(
-                cb,
-                image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                target,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &region,
-                vk::Filter::LINEAR,
-            );
-            let after = [
-                vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::BLIT)
-                    .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
-                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                    .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
-                    .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                    .new_layout(layout)
-                    .image(image)
-                    .subresource_range(color),
-                vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::BLIT)
-                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
-                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
-                    .image(target)
-                    .subresource_range(color),
-            ];
-            d.cmd_pipeline_barrier2(
-                cb,
-                &vk::DependencyInfo::default().image_memory_barriers(&after),
+                frame,
+                chain.images[index as usize],
+                chain.extent,
+                vk::ImageLayout::PRESENT_SRC_KHR,
             );
             d.end_command_buffer(cb)?;
             let wait = [vk::SemaphoreSubmitInfo::default()
@@ -839,7 +1057,7 @@ impl Drop for Presenter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::GpuOptions;
+    use crate::device::{GpuOptions, Memory};
 
     fn formats(list: &[vk::Format]) -> Vec<vk::SurfaceFormatKHR> {
         list.iter()
@@ -854,8 +1072,9 @@ mod tests {
     fn the_swapchain_format_keeps_the_frames_values() {
         use vk::Format as F;
         let both = formats(&[F::B8G8R8A8_SRGB, F::B8G8R8A8_UNORM]);
-        let pick =
-            |list: &[vk::SurfaceFormatKHR], srgb| choose_format(list, srgb).map(|f| f.format);
+        let pick = |list: &[vk::SurfaceFormatKHR], srgb| {
+            choose_format(list, srgb, |_| true).map(|f| f.format)
+        };
         assert_eq!(pick(&both, false), Some(F::B8G8R8A8_UNORM));
         assert_eq!(pick(&both, true), Some(F::B8G8R8A8_SRGB));
         // not the first format offered, which would convert
@@ -871,6 +1090,19 @@ mod tests {
         hdr[0].color_space = vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT;
         assert_eq!(pick(&hdr, false), None);
         assert!(is_srgb(F::R8G8B8A8_SRGB) && !is_srgb(F::R8G8B8A8_UNORM));
+        // an integer format, which a blit from a UNORM frame can't write
+        assert_eq!(pick(&formats(&[F::A2B10G10R10_UINT_PACK32]), false), None);
+        // nor one the device can't blit to
+        let no_blit = |f| f != F::B8G8R8A8_UNORM;
+        let pick_blit =
+            |list: &[vk::SurfaceFormatKHR]| choose_format(list, false, no_blit).map(|f| f.format);
+        let fallback = formats(&[F::B8G8R8A8_UNORM, F::A2B10G10R10_UNORM_PACK32]);
+        assert_eq!(pick_blit(&fallback), Some(F::A2B10G10R10_UNORM_PACK32));
+        assert_eq!(pick_blit(&formats(&[F::B8G8R8A8_UNORM])), None);
+        assert_eq!(
+            pick_blit(&formats(&[F::UNDEFINED])),
+            Some(F::R8G8B8A8_UNORM)
+        );
     }
 
     #[test]
@@ -892,6 +1124,117 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_shows_no_texels_outside_its_rectangle() {
+        let validation = std::env::var_os("SIICL_VALIDATION").is_some();
+        let gpu = match Gpu::new(GpuOptions {
+            validation,
+            window: false,
+        }) {
+            Ok(gpu) => gpu,
+            Err(err) => {
+                eprintln!("skipped: no Vulkan device: {err}");
+                return;
+            }
+        };
+        let usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        let format = vk::Format::R8G8B8A8_UNORM;
+        let source = gpu.image_2d(format, 4, 2, 1, usage).unwrap();
+        let target = gpu.image_2d(format, 7, 5, 1, usage).unwrap();
+        // red on the left half, which is the frame, and green on the right
+        let mut texels = gpu.buffer(4 * 2 * 4, Memory::Upload).unwrap();
+        for (i, texel) in texels.bytes_mut().chunks_mut(4).enumerate() {
+            texel.copy_from_slice(if i % 4 < 2 {
+                &[255, 0, 0, 255]
+            } else {
+                &[0, 255, 0, 255]
+            });
+        }
+        let shown = gpu.buffer(7 * 5 * 4, Memory::Readback).unwrap();
+        let general = vk::ImageLayout::GENERAL;
+        let frame = Frame {
+            image: source.handle(),
+            layout: general,
+            width: 2,
+            height: 2,
+            format,
+        };
+        let d = gpu.device();
+        let layers = vk::ImageSubresourceLayers::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .layer_count(1);
+        let copy = |width, height| {
+            [vk::BufferImageCopy::default()
+                .image_subresource(layers)
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })]
+        };
+        gpu.submit(|cb| {
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(1);
+            let to_general = [vk::ImageMemoryBarrier::default()
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(general)
+                .image(source.handle())
+                .subresource_range(range)];
+            let to_host = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)];
+            // SAFETY: cb is recording; the images and buffers are this device's and outlive the
+            // submit, which waits for the GPU.
+            unsafe {
+                d.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &to_general,
+                );
+                d.cmd_copy_buffer_to_image(
+                    cb,
+                    texels.handle(),
+                    source.handle(),
+                    general,
+                    &copy(4, 2),
+                );
+                let extent = vk::Extent2D {
+                    width: 7,
+                    height: 5,
+                };
+                let layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+                record_blit(d, cb, &frame, target.handle(), extent, layout);
+                d.cmd_copy_image_to_buffer(
+                    cb,
+                    target.handle(),
+                    layout,
+                    shown.handle(),
+                    &copy(7, 5),
+                );
+                d.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &to_host,
+                    &[],
+                    &[],
+                );
+            }
+        })
+        .unwrap();
+        let bytes = shown.bytes();
+        assert!(bytes.chunks(4).all(|t| t == [255, 0, 0, 255]), "{bytes:?}");
+        assert_eq!(crate::validation_errors(), 0);
+    }
+
+    #[test]
     fn an_image_is_presented_to_a_window() {
         let mut window = match Window::open("siicl test", 320, 180) {
             Ok(w) => w,
@@ -901,10 +1244,11 @@ mod tests {
             }
         };
         let validation = std::env::var_os("SIICL_VALIDATION").is_some();
-        let gpu = match Gpu::new(GpuOptions {
+        let options = GpuOptions {
             validation,
             window: true,
-        }) {
+        };
+        let gpu = match Gpu::for_window(options, &window) {
             Ok(gpu) => gpu,
             Err(err) => {
                 eprintln!("skipped: no Vulkan device: {err}");
@@ -912,6 +1256,13 @@ mod tests {
             }
         };
         let mut presenter = Presenter::new(&gpu, &window).unwrap();
+        let frame = |image: &crate::Image| Frame {
+            image: image.handle(),
+            layout: vk::ImageLayout::GENERAL,
+            width: 64,
+            height: 36,
+            format: image.format(),
+        };
         let usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
         let general = vk::ImageLayout::GENERAL;
         let images = [vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB]
@@ -955,20 +1306,25 @@ mod tests {
         .unwrap();
         for i in [0, 0, 1] {
             let image = &images[i];
-            let frame = Frame {
-                image: image.handle(),
-                layout: general,
-                width: 64,
-                height: 36,
-                format: image.format(),
-            };
             // SAFETY: the image is this device's, cleared and in the general layout, and outlives
             // the presenter.
-            assert!(unsafe { presenter.present(&mut window, &frame) }.unwrap());
+            assert!(unsafe { presenter.present(&mut window, &frame(image)) }.unwrap());
             let shown = presenter.format().unwrap();
             assert_eq!(is_srgb(shown), is_srgb(image.format()), "{shown:?}");
             window.poll();
         }
+        // a frame in a format the window doesn't show
+        let mut other = frame(&images[0]);
+        other.format = vk::Format::R8G8B8A8_UINT;
+        // SAFETY: as above; nothing is blitted.
+        assert!(unsafe { presenter.present(&mut window, &other) }.is_err());
+        drop(presenter);
+        drop(window);
+        // winit's one event loop serves a window opened after the first is closed
+        let mut window = Window::open("siicl test", 160, 90).unwrap();
+        let mut presenter = Presenter::new(&gpu, &window).unwrap();
+        // SAFETY: as above.
+        assert!(unsafe { presenter.present(&mut window, &frame(&images[0])) }.unwrap());
         drop(presenter);
         drop(images);
         assert_eq!(crate::validation_errors(), 0);
