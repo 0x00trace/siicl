@@ -2,6 +2,7 @@
 
 `siicl roadmap` writes the drawing, and `siicl roadmap --check` reports whether it matches the tables.
 tests/test_roadmap.py runs the check, so the drawing changes in the same commit as the tables.
+details() and current() read the rest of the document for the progress site (siicl.site).
 """
 
 from __future__ import annotations
@@ -58,6 +59,110 @@ def _cells(line: str) -> list[str]:
     if len(parts) < 3 or parts[0].strip() or parts[-1].strip():
         raise RoadmapError(f"not a table row: {line!r}")
     return [p.strip() for p in parts[1:-1]]
+
+
+@dataclass(frozen=True)
+class Details:
+    """The text of a roadmap around the stage statuses. Each part holds what the document has, and no more."""
+
+    goals: dict[int, str]
+    """Milestone number: its goal, from the table under `## Milestones`."""
+    cells: dict[tuple[int, int], dict[str, str]]
+    """(milestone number, stage number): the stage row's cells as plain text, by column name."""
+    progress: dict[int, str]
+    """Milestone number: what its progress paragraph says about the sample, as plain text (see sample_text)."""
+
+
+PROGRESS_LEAD = "Progress on the sample:"
+# Older versions of the roadmap gave a milestone's progress on the sample at the end of its `Status:` paragraph.
+STATUS_LEAD = "Status:"
+OLD_SAMPLE_LEAD = re.compile(r"\bOn the sample,\s*")
+RULE_CELL = re.compile(r":?-+:?")
+HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
+
+
+def sample_text(paragraph: str) -> str | None:
+    """What a progress paragraph says about the sample, as plain text in sentence case on one line, or None.
+
+    The roadmap has written it in two forms: `Progress on the sample: the game starts.`, and earlier
+    `Status: stage 1 is done. On the sample, the game starts.`, whose text about the sample follows
+    "On the sample,".
+    """
+    if paragraph.startswith(PROGRESS_LEAD):
+        text = paragraph[len(PROGRESS_LEAD) :]
+    elif paragraph.startswith(STATUS_LEAD) and (m := OLD_SAMPLE_LEAD.search(paragraph)):
+        text = paragraph[m.end() :]
+    else:
+        return None
+    text = " ".join(plain(text).split())
+    return _sentence_case(text) if text else None
+
+
+def details(text: str) -> Details:
+    """The goals, stage cells and progress paragraphs of a roadmap document.
+
+    Unlike parse, this never raises: it reads old forms of the document too, and skips a row or a table it
+    can't read.
+    """
+    goals: dict[int, str] = {}
+    cells: dict[tuple[int, int], dict[str, str]] = {}
+    progress: dict[int, str] = {}
+    section: int | str | None = None
+    in_stages = False
+    header: list[str] | None = None
+    paragraph: list[str] | None = None
+
+    for line in [*text.splitlines(), ""]:
+        if paragraph is not None:
+            # A heading ends the paragraph without a blank line before it, and is read below as a heading.
+            if line.strip() and not HEADING.match(line):
+                paragraph.append(line.strip())
+                continue
+            if isinstance(section, int) and (note := sample_text(" ".join(paragraph))):
+                progress.setdefault(section, note)
+            paragraph = None
+        if line.startswith("## "):
+            m = MILESTONE_HEADING.match(line)
+            section = int(m.group(1)) if m else "milestones" if line.strip() == "## Milestones" else None
+            in_stages, header = False, None
+            continue
+        if line.startswith("### "):
+            in_stages, header = line.strip() == "### Stages", None
+            continue
+        if isinstance(section, int) and line.startswith((PROGRESS_LEAD, STATUS_LEAD)):
+            paragraph = [line.strip()]
+            continue
+        if not line.startswith("|"):
+            header = None
+            continue
+        try:
+            row = _cells(line)
+        except RoadmapError:
+            continue
+        if header is None:
+            header = row
+            continue
+        if all(RULE_CELL.fullmatch(c) for c in row) or len(row) != len(header):
+            continue
+        m = STAGE_CELL.match(plain(row[0]))
+        if not m:
+            continue
+        if section == "milestones":
+            goals[int(m.group(1))] = plain(row[header.index("Goal")] if "Goal" in header else row[-1])
+        elif isinstance(section, int) and in_stages:
+            cells[(section, int(m.group(1)))] = {name: plain(cell) for name, cell in zip(header, row, strict=True)}
+    return Details(goals, cells, progress)
+
+
+def current(milestones: list[Milestone]) -> Milestone:
+    """The milestone the work is on: the first with a stage in progress, else the first with a stage not done."""
+    for m in milestones:
+        if m.count(IN_PROGRESS):
+            return m
+    for m in milestones:
+        if m.count(DONE) < len(m.stages):
+            return m
+    return milestones[-1]
 
 
 def parse(text: str) -> list[Milestone]:

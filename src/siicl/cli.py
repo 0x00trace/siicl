@@ -1,4 +1,4 @@
-"""Command-line interface: `siicl info` and `siicl scan`."""
+"""Command-line interface: `siicl info`, `siicl scan`, `siicl boot`, `siicl vzip`, `siicl roadmap` and `siicl site`."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ from siicl import (
     roadmap,
     romfs,
     sass,
+    site,
     vipr,
     vzip,
 )
@@ -636,6 +637,17 @@ def cmd_roadmap(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_site(args: argparse.Namespace) -> int:
+    root = paths.project_root()
+    if root is None:
+        print("siicl: run this in a siicl checkout", file=sys.stderr)
+        return 1
+    out = Path(args.out) if args.out else root / "build" / "site"
+    data = site.build(root, out, args.repo_url)
+    print(f"Wrote {out / 'index.html'}: {len(data['commits'])} commits of history, from {data['roadmap_path']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="siicl", description="Research tools toward a Switch 2 compatibility layer.")
     sub = p.add_subparsers(dest="command", required=True)
@@ -752,6 +764,14 @@ def build_parser() -> argparse.ArgumentParser:
     rm.add_argument("--doc", help="the roadmap document (default docs/roadmap.md in this checkout)")
     rm.add_argument("--out", help="the drawing to write (default docs/roadmap.svg in this checkout)")
     rm.set_defaults(func=cmd_roadmap)
+
+    st = sub.add_parser("site", help="build the progress site from docs/roadmap.md and the history of main")
+    st.add_argument("--out", help="the folder to write the site to (default build/site in this checkout)")
+    st.add_argument(
+        "--repo-url",
+        help="the repository's web address for links (default: from GitHub Actions, or the remote origin)",
+    )
+    st.set_defaults(func=cmd_site)
     return p
 
 
@@ -772,6 +792,7 @@ def main(argv: list[str] | None = None) -> int:
         kernel.ProcessError,
         cpu.CpuError,
         roadmap.RoadmapError,
+        site.SiteError,
         KeyError,
     ) as e:
         print(f"siicl: {e}", file=sys.stderr)
