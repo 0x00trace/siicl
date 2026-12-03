@@ -80,6 +80,9 @@ OLD_SAMPLE_LEAD = re.compile(r"\bOn the sample,\s*")
 RULE_CELL = re.compile(r":?-+:?")
 # A line that ends a progress note: a heading, a table row or a list item.
 NOTE_END = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|\||[-*+][ \t]|\d+[.)][ \t])")
+# A line that ends a paragraph of the note with no blank line before it: the same, except that, as in Markdown,
+# only an ordered list that starts at 1 interrupts a paragraph.
+PARAGRAPH_END = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|\||[-*+][ \t]|1[.)][ \t])")
 
 
 def sample_text(paragraph: str) -> str | None:
@@ -139,7 +142,7 @@ def details(text: str) -> Details:
         if paragraph is not None:
             # A heading, table row or list item ends the paragraph without a blank line before it, and is read
             # below as what it is.
-            if line.strip() and not NOTE_END.match(line):
+            if line.strip() and not PARAGRAPH_END.match(line):
                 paragraph.append(line.strip())
                 continue
             note.append(" ".join(paragraph))

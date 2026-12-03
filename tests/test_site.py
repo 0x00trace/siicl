@@ -379,6 +379,19 @@ def test_each_advance_marks_what_is_new_in_it(tmp_path):
         # Another paragraph's sentence, and a change of case or spacing, are not new.
         ("It starts.\n\nIt stops.", "It  STOPS. It starts.", [[("It STOPS. It starts.", False)]]),
         (None, "It starts.", [[("It starts.", False)]]),
+        # Each removed sentence is the edit of one new sentence at most: the one most like it.
+        (
+            "The game renders the loading screen and displays the menu.",
+            "The game renders the updated loading screen and displays the menu. The game renders the menu.",
+            [
+                [
+                    ("The game renders the", False),
+                    ("updated", True),
+                    ("loading screen and displays the menu.", False),
+                    ("The game renders the menu.", True),
+                ]
+            ],
+        ),
         # A new sentence like one the note keeps is not an edit of it.
         (
             "The GPU clears the target.",

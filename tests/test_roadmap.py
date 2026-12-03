@@ -188,6 +188,15 @@ def test_details_ends_a_progress_note_at_a_table_right_after_it():
     assert d.cells[(1, 1)]["Work"] == "Place the modules"
 
 
+def test_details_reads_a_wrapped_line_that_starts_with_a_number_as_text():
+    # Only an ordered list that starts at 1 interrupts a paragraph; after a blank line any list ends the note.
+    doc = "## Milestone 0: groundwork\n\nProgress on the sample: it answers command\n212. It draws.\n\nIt waits\n"
+    doc += "for command\n7) It scans.\n1. Not the note.\n"
+    assert roadmap.details(doc).progress == {
+        0: "It answers command 212. It draws.\n\nIt waits for command 7) It scans."
+    }
+
+
 def test_details_reads_what_parse_refuses():
     assert roadmap.details(DOC.replace("| Planned |", "| Started |")).cells[(1, 1)]["Status"] == "Started"
     assert roadmap.details("") == roadmap.Details({}, {}, {})

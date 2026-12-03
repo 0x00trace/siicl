@@ -334,23 +334,32 @@ def _keys(text: str) -> tuple[str, ...]:
     return tuple(_word(w) for w in text.split())
 
 
-def _new_words(words: list[str], old: set[tuple[str, ...]], gone: list[tuple[str, ...]]) -> list[bool]:
-    """Which words of a sentence are new: none when it is one of the old sentences, the words that changed when
-    it is like one of the old sentences gone from the note (see SIMILAR), and else all of them."""
-    keys = tuple(_word(w) for w in words)
-    if keys in old:
-        return [False] * len(words)
-    best, ratio = None, SIMILAR
-    for sentence in gone:
-        m = difflib.SequenceMatcher(None, sentence, keys, autojunk=False)
-        if m.real_quick_ratio() >= ratio and m.quick_ratio() >= ratio and m.ratio() >= ratio:
-            best, ratio = m, m.ratio()
-    new = [True] * len(words)
-    for tag, _, _, j1, j2 in best.get_opcodes() if best else ():
+def _edits(new: list[tuple[str, ...]], gone: list[tuple[str, ...]]) -> dict[tuple[str, ...], difflib.SequenceMatcher]:
+    """Which new sentence is an edit of which sentence gone from the note: each pair alike (see SIMILAR), the
+    most alike first, and each sentence in one pair at most."""
+    pairs = []
+    for i, sentence in enumerate(new):
+        for j, was in enumerate(gone):
+            m = difflib.SequenceMatcher(None, was, sentence, autojunk=False)
+            if m.real_quick_ratio() >= SIMILAR and m.quick_ratio() >= SIMILAR and m.ratio() >= SIMILAR:
+                pairs.append((-m.ratio(), i, j, m))
+    edits: dict[tuple[str, ...], difflib.SequenceMatcher] = {}
+    used: set[int] = set()
+    for _, i, j, m in sorted(pairs, key=lambda p: p[:3]):
+        if new[i] not in edits and j not in used:
+            edits[new[i]] = m
+            used.add(j)
+    return edits
+
+
+def _new_words(count: int, edit: difflib.SequenceMatcher | None) -> list[bool]:
+    """Which words of a new sentence are new: those an edit changed, or all of them."""
+    new = [True] * count
+    for tag, _, _, j1, j2 in edit.get_opcodes() if edit else ():
         if tag == "equal":
             new[j1:j2] = [False] * (j2 - j1)
     # A single old word between two changes, such as "the", reads as part of one change.
-    for i in range(1, len(words) - 1):
+    for i in range(1, count - 1):
         if new[i - 1] and new[i + 1]:
             new[i] = True
     return new
@@ -360,20 +369,23 @@ def marked(before: str | None, note: str) -> list[list[dict]]:
     """The paragraphs of a progress note, each as runs of its words, with whether each run is new: not in the
     note before it. With no note before it, nothing is new.
 
-    A sentence the note before has, in any paragraph, is old. A sentence like one of the note before that the
-    note no longer has is that one edited, and the words that changed are new. Any other sentence is new as a
-    whole, so the words it shares with the note before by chance, such as "the" or "GPU", don't break it up.
+    A sentence the note before has, in any paragraph, is old. A new sentence like one that the note no longer has
+    is that one edited (see _edits), and the words that changed are new. Any other sentence is new as a whole, so
+    the words it shares with the note before by chance, such as "the" or "GPU", don't break it up.
     """
     split = [[sentences(p) for p in text.split("\n\n")] if text is not None else [] for text in (before, note)]
-    old = {_keys(s) for p in split[0] for s in p}
-    kept = {_keys(s) for p in split[1] for s in p}
-    gone = [k for k in dict.fromkeys(_keys(s) for p in split[0] for s in p) if k not in kept]
+    old = dict.fromkeys(_keys(s) for p in split[0] for s in p)
+    now = dict.fromkeys(_keys(s) for p in split[1] for s in p)
+    edits = _edits([k for k in now if k not in old], [k for k in old if k not in now])
     paragraphs = []
     for paragraph in split[1]:
         runs: list[dict] = []
         for sentence in paragraph:
-            words = sentence.split()
-            marks = [False] * len(words) if before is None else _new_words(words, old, gone)
+            words, keys = sentence.split(), _keys(sentence)
+            if before is None or keys in old:
+                marks = [False] * len(words)
+            else:
+                marks = _new_words(len(words), edits.get(keys))
             for word, new in zip(words, marks, strict=True):
                 if runs and runs[-1]["new"] == new:
                     runs[-1]["text"] += " " + word
