@@ -24,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import astuple, dataclass, replace
 from pathlib import Path
 
-from siicl import drawstate, gpu, gputrace, interp, nvshader, png, sass, surfaces, translate, vk, vkdraw
+from siicl import drawstate, gpu, gputrace, interp, nvshader, png, sass, spirv, surfaces, translate, vk, vkdraw
 from siicl.surfaces import SurfaceDesc
 
 # The layout siicl assumes for a window image it reads from memory, when the GPU has not written it.
@@ -79,7 +79,7 @@ _STORE_FORMATS = {
 HALF_MAX = 65504.0
 _DEFAULT_ATTRIBUTE = struct.pack("<4f", 0.0, 0.0, 0.0, 1.0)  # what a vertex program reads from an unset attribute
 _FLOAT4 = 109  # VK_FORMAT_R32G32B32A32_SFLOAT
-_OP_DECORATE, _DESCRIPTOR_SET = 71, 34  # SPIR-V
+_OP_CAPABILITY, _OP_DECORATE, _DESCRIPTOR_SET = 17, 71, 34  # SPIR-V
 _RESTART = 0xFFFFFFFF
 
 
@@ -94,6 +94,7 @@ class Shader:
     inputs: tuple[int, ...] = ()  # vertex programs: the attribute locations they read
     targets: tuple[int, ...] = ()  # pixel programs: the component mask of each colour target they write
     textures: bool = False  # it samples textures
+    clips: bool = False  # it writes clip distances, which need the device's shaderClipDistance
     error: str = ""
 
 
@@ -132,6 +133,7 @@ def translate_program(data: bytes, kind: str, clip_enable: int = 0xFF, constants
         inputs=tuple(i for i, mask in enumerate(header.inputs) if mask),
         targets=tuple(header.targets),
         textures=any(b.kind == "texture" for b in tr.bindings),
+        clips=spirv.CAPABILITY["ClipDistance"] in capabilities(tr.spirv),
     )
 
 
@@ -233,6 +235,15 @@ def surface_words(data: bytes, vk_format: int, channels: int) -> list[int]:
     if channels != n:
         return [words[i + c] if c < n else 0 for i in range(0, len(words), n) for c in range(channels)]
     return words.tolist()
+
+
+def capabilities(module: bytes) -> set[int]:
+    """The capabilities a SPIR-V module declares (its OpCapability instructions, which come first)."""
+    words, found, i = array("I", module), set(), 5
+    while i < len(words) and words[i] & 0xFFFF == _OP_CAPABILITY:
+        found.add(words[i + 1])
+        i += max(words[i] >> 16, 1)
+    return found
 
 
 def with_descriptor_set(spirv: bytes, number: int) -> bytes:
@@ -535,6 +546,9 @@ class VulkanBackend:
         shaders = {kind: self.shader(p, clip_enable, self._bank1(state, p)) for kind, p in programs.items()}
         if any(s.error for s in shaders.values()):
             return "draws skipped: untranslated program"
+        if any(s.clips for s in shaders.values()) and not self.renderer.gpu.features.get("shaderClipDistance"):
+            self.note("a vertex program writes clip distances, and the device has no shaderClipDistance")
+            return "draws skipped: clip distances not supported"
         textures = self.texture_bindings(event.regs, state, shaders)
         if isinstance(textures, str):
             return textures

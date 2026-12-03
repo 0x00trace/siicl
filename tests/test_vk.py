@@ -61,6 +61,10 @@ def test_a_vulkan_1_2_loader_opens_without_the_entry_points_of_draws(monkeypatch
         functions.NoSuchFunction  # noqa: B018
 
 
+def test_shader_clip_distance_is_enabled_when_the_device_has_it():
+    assert vk.OPTIONAL_FEATURES["shaderClipDistance"] == 37  # its index in VkPhysicalDeviceFeatures
+
+
 @pytest.fixture(scope="module")
 def gpu():
     try:

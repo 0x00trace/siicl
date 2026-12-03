@@ -34,6 +34,7 @@ OPTIONAL_FEATURES = {
     "multiViewport": 18,
     "vertexPipelineStoresAndAtomics": 25,  # the translated shaders write their status buffer
     "fragmentStoresAndAtomics": 26,
+    "shaderClipDistance": 37,  # vertex programs that write clip distances (draws with them are skipped without)
 }
 DEVICE_TYPE_DISCRETE = 2
 

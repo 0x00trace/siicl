@@ -297,6 +297,25 @@ def test_the_output_components_a_vertex_program_does_not_write_are_0_0_0_1(rende
     assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
 
 
+@pytest.mark.parametrize("supported", [True, False], ids=["supported", "unsupported"])
+def test_a_program_that_writes_clip_distances_needs_shader_clip_distance(renderer, monkeypatch, supported):
+    memory, read = quad_memory()
+    header = bytearray(vertex_header([0xF, 0xF], [0xF]))
+    header[0x48] |= 1  # writes clip distance 0
+    lines = [*PASS_THROUGH[:4], mov_imm(8, 0x3F800000), ast(0x2C0, 8, ""), exit_(), bra_self(7)]
+    code = bytes(header) + program(*lines)
+    memory[VERTEX_PROGRAM - MEMORY : VERTEX_PROGRAM - MEMORY + len(code)] = code
+    assert gpuvk.translate_program(code, "vertex", 1).clips and not gpuvk.translate_program(code, "vertex", 0).clips
+    monkeypatch.setitem(renderer.gpu.features, "shaderClipDistance", supported)
+    backend = gpuvk.VulkanBackend(renderer, read=read)
+    run(backend, *red_clear(), *quad_state(), write(THREE_D, gpuvk.USER_CLIP_ENABLE, 1), *indexed_quad())
+    if supported:
+        assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
+    else:
+        assert backend.counts == {"clears": 1, "draws skipped: clip distances not supported": 1}
+        assert any("shaderClipDistance" in note for note in backend.notes)
+
+
 def test_a_program_that_cannot_be_translated_skips_its_draws_and_is_noted_once(renderer):
     memory, read = quad_memory()
     memory[PIXEL_PROGRAM - MEMORY : PIXEL_PROGRAM - MEMORY + 4] = bytes(4)  # not a pixel program header
