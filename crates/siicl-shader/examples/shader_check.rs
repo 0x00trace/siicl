@@ -29,7 +29,8 @@
 //!   no `mismatches.tsv`.
 //! - `--validate`: run `spirv-val --target-env vulkan1.2` on the Rust SPIR-V of each case where
 //!   Python has SPIR-V too, and count the failures.
-//! - `--write`: save the Rust SPIR-V of each mismatch as `rust/<n>.spv` in the folder.
+//! - `--write`: save the Rust SPIR-V of each mismatch as `rust/<n>.spv` in the folder, and remove
+//!   the one an earlier run saved for a case that has none now.
 //!
 //! It exits with 1 when a case differs or a Rust module is invalid, and with 2 when it can't run,
 //! when `spirv-val` can't run for `--validate`, when it selects no case, or when the manifest changes
@@ -639,13 +640,21 @@ fn check(options: &Options) -> Result<bool, String> {
             let _ = write!(mismatches, "{}\t{}\t{group}\t", case.n, case.call);
             escape(detail, &mut mismatches);
             mismatches.push('\n');
-            if options.write
-                && let Some(spirv) = &rust.spirv
-            {
-                write_file(&dir.join("rust").join(format!("{}.spv", case.n)), spirv)?;
-            }
         } else {
             tally.matches += 1;
+        }
+        if options.write {
+            // A module of an earlier run would pass for this one's.
+            let path = dir.join("rust").join(format!("{}.spv", case.n));
+            match (&difference, &rust.spirv) {
+                (Some(_), Some(spirv)) => write_file(&path, spirv)?,
+                _ => match fs::remove_file(&path) {
+                    Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                        return Err(format!("{}: {err}", path.display()));
+                    }
+                    _ => {}
+                },
+            }
         }
         if options.validate
             && expected_spirv.is_some()

@@ -167,14 +167,17 @@ def main(argv: list[str] | None = None) -> int:
     stages: Counter[str] = Counter()
     calls: Counter[str] = Counter()
     lines = []
+    written: set[str] = set()
     with ProcessPoolExecutor(args.jobs) as pool:
         for stage, found in pool.map(cases, binaries, chunksize=4):
             stages[stage] += 1
             for call, program, options, spv, result in found:
                 n = len(lines)
                 name = hashlib.sha1(program).hexdigest() + ".bin"
-                if not (out / "programs" / name).exists():
+                # Written again each run: a file left by an earlier one may not hold these bytes.
+                if name not in written:
                     paths.write_file(out / "programs" / name, program)
+                    written.add(name)
                 if spv is not None:
                     paths.write_file(out / "expected" / f"{n}.spv", spv)
                 else:
