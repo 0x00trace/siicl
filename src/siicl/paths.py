@@ -17,12 +17,15 @@ class OutputPathError(ValueError):
 
 
 def is_checkout(folder: Path) -> bool:
-    """Whether folder is a SIICL source tree, a clone, worktree or copy: its pyproject.toml names siicl."""
+    """Whether folder is a SIICL source tree, a clone, worktree or copy: its pyproject.toml names siicl.
+    One it has but can't read counts, so that output stays out of a folder it can't tell."""
     pyproject = folder / "pyproject.toml"
     try:
         return 'name = "siicl"' in pyproject.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    except FileNotFoundError, NotADirectoryError:
         return False
+    except OSError:
+        return True
 
 
 def project_root() -> Path | None:

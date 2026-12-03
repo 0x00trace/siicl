@@ -154,9 +154,6 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         paths.ensure_outside_repo(folder)
         folder.mkdir(parents=True, exist_ok=True)
-    # The manifest goes last: until it does, no old one pairs its cases with the new modules.
-    (out / "manifest.tsv").unlink(missing_ok=True)
-
     reader = vzip.VzipReader.open(args.nup)
     binaries = []
     for entry in reader.unique_data():
@@ -164,6 +161,8 @@ def main(argv: list[str] | None = None) -> int:
             break
         if reader.head(entry, 4) == nvshader.MAGIC_BYTES:
             binaries.append(reader.read(entry))
+    # The manifest goes last: until it does, no old one pairs its cases with the new modules.
+    (out / "manifest.tsv").unlink(missing_ok=True)
     stages: Counter[str] = Counter()
     calls: Counter[str] = Counter()
     lines = []

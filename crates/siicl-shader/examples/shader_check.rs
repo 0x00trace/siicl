@@ -128,10 +128,16 @@ fn cache_dir() -> Result<PathBuf, String> {
     Ok(base.join("siicl"))
 }
 
-/// Whether `folder` is a SIICL source tree, a clone, worktree or copy (`paths.is_checkout`).
+/// Whether `folder` is a SIICL source tree, a clone, worktree or copy (`paths.is_checkout`). One
+/// with a pyproject.toml it can't read counts, so that output stays out of a folder it can't tell.
 fn is_checkout(folder: &Path) -> bool {
-    fs::read(folder.join("pyproject.toml"))
-        .is_ok_and(|pyproject| String::from_utf8_lossy(&pyproject).contains("name = \"siicl\""))
+    match fs::read(folder.join("pyproject.toml")) {
+        Ok(pyproject) => String::from_utf8_lossy(&pyproject).contains("name = \"siicl\""),
+        Err(err) => !matches!(
+            err.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ),
+    }
 }
 
 /// The folder, resolved, unless it is inside a SIICL checkout (`paths.ensure_outside_repo`): the one
