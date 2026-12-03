@@ -327,6 +327,29 @@ def test_the_supervisor_hands_the_chat_library_a_session_with_an_event():
     assert text == "gsv chat session command 103('name', slot 1)"
 
 
+def test_the_supervisor_hands_the_camera_library_a_session_with_no_camera_connected():
+    from siicl.kernel import ReadableEvent
+    from siicl.services import gfx
+
+    p = process()
+    supervisor = services.Session(gfx.GraphicsSupervisor(p))
+    send(p, supervisor, tipc(601))
+    assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 16), 8) == (0,)
+    _, msg = send(p, supervisor, tipc(602, struct.pack("<Q", 1)))
+    camera = p.handles.get(msg.move_handles[0]).obj
+    assert isinstance(camera, gfx.CameraUserInterface)
+    text, msg = send(p, services.Session(camera), cmif(3, b"Name\0\0\0\0" + bytes(8)))
+    assert text == "camera UserInterface command 3 (open by name)('Name')"
+    result, payload, _ = response(msg)
+    assert (result, struct.unpack_from("<Q", payload)) == (0, (1,))
+    _, msg = send(p, services.Session(camera), cmif(21, struct.pack("<Q", 1)))
+    assert response(msg)[0] == 0
+    event = p.handles.get(msg.copy_handles[0])
+    assert isinstance(event, ReadableEvent) and not event.signaled
+    send(p, supervisor, tipc(603))
+    assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 16), 8) == (0,)
+
+
 def test_the_display_session_opens_the_default_display():
     from siicl.services import gfx
 

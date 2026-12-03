@@ -158,6 +158,9 @@ Supervisor:
 | 1201 | `nn::chat::gsv::Initialize` | Nothing | Result |
 | 1202 | the same | Nothing | Handle: a session for the chat library (see below) |
 | 1203 | the chat library's finalization | Nothing | Result |
+| 601 | `nn::camera::sdk::CreateCameraContext`, from `nn::camera::Initialize` | Nothing | Result |
+| 602 | the same, after 601 | A u64 (1 in the sample) | Handle: a session for the camera service (see below) |
+| 603 | the same when 602 fails, and `nn::camera::sdk::DestroyCameraContext` | Nothing | Result |
 | 1510 | the window system's image setup | An image preference of 16 u32s (0, a version, (width - 1) and (height - 1) as two u16s, a format code, a usage mask, flags, zeros) and a u32, probably the number of images | The size and the alignment the image's memory needs, two u64s after the result. The client raises the alignment to at least 0x1000 and rounds the size up to it. siicl answers for 4 bytes a pixel in the GPU's block-linear layout (the height rounded up to 128 rows) and a 4 KiB alignment, until it knows the formats. The window system checks each image of a window against this answer: it refuses the window when the image's memory pool is smaller than the size, or when the image's offset in the pool is not a multiple of the alignment. The sample puts its window images one page into their pools, so the alignment is a page at most. |
 | 435 | the window system's insert-texture, for each window image (the SDK's native image size calculation) | The same arguments as command 1510, with 1 in the version word | The size of the image's memory, one u64 after the result. The client makes the image from the game's memory with this size. siicl answers the size it answers to command 1510. |
 | 111 | `nn::gs::sdk::CreateNativeMemoryWithGpukMemHandle`, for each window image | A byte (a kind, 3 in the sample) and a u64 at the fourth byte, the size | A u32 after the result, the number the client names the native memory object by. siicl numbers them from 1. |
@@ -168,6 +171,11 @@ Supervisor:
 The session from 202: command 1 returns a u32, which must be below 0x400; command 21 sends it back, capped at 63. siicl answers 63.
 
 The session from 1202 (its client is `nn::chat::gsv`): command 1 returns a u32, which must be below 0x400, and command 11 sends it and returns an event, which the client attaches as a system event and polls. siicl answers 0 and never signals the event. Command 103 sends a short name (up to 8 bytes) and the index of a slot the client takes from its own bitmap; the client reads only the result.
+
+The session from 602 (its client is a CMIF proxy of `nn::camera::UserInterface`, so unlike the others it speaks CMIF):
+
+- Command 3 (from `nn::camera::Initialize`) sends a 16-byte name, "Default" padded with zeros, and returns a u64 the library keeps as its client number. The client also accepts one error code here and goes on uninitialized. siicl answers success and the number 1, as a console whose camera service is there with no camera in use.
+- Command 21 (from `nn::camera::GetDeviceConnectionChangedEvent`) sends the client number and returns an event, which the client attaches as a system event. siicl never signals it: no camera is connected.
 
 The session from 497 (its clients are in `nn::gpu::sdk`):
 

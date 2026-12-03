@@ -13,6 +13,8 @@ number and by what the sample sends:
 - 1402: no arguments; the response carries one handle, a session for the GPU driver service
   (`nn::nvsrv`)
 - 1201, 1203: no arguments (the chat library, `nn::chat::gsv`, initializing and finalizing)
+- 601, 603: no arguments (the camera library, `nn::camera::sdk`, creating and destroying its context)
+- 602: a u64 (1 in the sample); the response carries one handle, a session for the camera service
 - 1202: no arguments; the response carries one handle, the chat library's session
 - 1510: an image preference (64 bytes) and a u32; the response carries the image's size and alignment
 - 435: the same arguments; the response carries the image's size
@@ -165,6 +167,39 @@ class ChatSession(Service):
     def Command103(self, call: Call) -> int:
         name, index = call.args("8sI")
         call.note(f"{name.rstrip(b'\0').decode('ascii', 'replace')!r}, slot {index}")
+        return 0
+
+
+class CameraUserInterface(Service):
+    """The session supervisor command 602 hands out, the camera library's context. Its client is a CMIF
+    proxy of `nn::camera::UserInterface`. siicl learns its commands as the sample sends them."""
+
+    name = "camera UserInterface"
+
+    def __init__(self, process) -> None:
+        super().__init__(process)
+        self.connection_event: Event | None = None
+
+    @command(3, "command 3 (open by name)")
+    def OpenByName(self, call: Call) -> int:
+        """`nn::camera::Initialize` sends a 16-byte name ("Default", zero-padded) and keeps the u64 of the
+        response in a global, the camera library's number for the client. The client also accepts one
+        error code here and goes on uninitialized, but siicl answers as a console whose camera service
+        is there, with no camera in use: success and the number 1."""
+        name = call.args("16s")[0].rstrip(b"\0").decode("ascii", "replace")
+        call.note(f"{name!r}")
+        call.push("Q", 1)
+        return 0
+
+    @command(21, "command 21 (device connection event)")
+    def GetDeviceConnectionChangedEvent(self, call: Call) -> int:
+        """`nn::camera::GetDeviceConnectionChangedEvent` sends the client's number from command 3 and attaches
+        the handle of the response to a system event. No camera is ever connected, so siicl never signals it."""
+        (client,) = call.args("Q")
+        call.note(f"client {client}")
+        if self.connection_event is None:
+            self.connection_event = Event("camera connection event")
+        call.copy(self.connection_event.readable)
         return 0
 
 
@@ -752,6 +787,25 @@ class GraphicsSupervisor(Service):
 
     @command(1203, "command 1203 (chat)")
     def Command1203(self, call: Call) -> int:
+        return 0
+
+    # The camera library's context (`nn::camera::sdk::CreateCameraContext`, from `nn::camera::Initialize`):
+    # 601 with no arguments, then 602 with a u64 (1 in the sample), whose response carries one handle at
+    # offset 12 and the result at 16. The client keeps the handle as a session to the camera service. When
+    # 602 fails, and in DestroyCameraContext, the client sends 603 with no arguments.
+    @command(601, "command 601 (camera context)")
+    def CreateCameraContext(self, call: Call) -> int:
+        return 0
+
+    @command(602, "command 602 (camera session)")
+    def OpenCameraSession(self, call: Call) -> int:
+        (value,) = call.args("Q")
+        call.note(f"{value}")
+        call.move(Session(CameraUserInterface(self.process)))
+        return 0
+
+    @command(603, "command 603 (camera context)")
+    def DestroyCameraContext(self, call: Call) -> int:
         return 0
 
     # The memory a window image needs, for the window system's image setup. The preference is 16 u32s:
