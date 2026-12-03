@@ -268,7 +268,9 @@ class Window:
             self.api.EndPaint(self.handle, byref(ps))
             return 0
         if message == WM_DPICHANGED:  # moved to a monitor of another DPI: the same client area there
-            self._resize(self.width, self.height)
+            client = W.RECT()
+            self.api.GetClientRect(self.handle, byref(client))
+            self._resize(client.right, client.bottom)
             return 0
         if message == WM_ERASEBKGND and self.frame is not None:
             return 1  # the frame covers the window: erasing first only flickers
