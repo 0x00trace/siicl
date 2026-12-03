@@ -178,6 +178,29 @@ def test_mapping_over_mapped_addresses_replaces_that_part_of_the_mapping():
     assert memory.mappings[1] == {} and memory.extent(1, 0x10_1800) is None
 
 
+def test_an_empty_gpu_mapping_leaves_the_mapping_under_it():
+    memory = gfx.GpuMemory()
+    a, b = memory.create(0x1000_0000, 0x1_0000), memory.create(0x2000_0000, 0x1_0000)
+    memory.map(1, 0x10_0000, 0x4000, a, 0)
+    memory.map(1, 0x10_1000, 0, b, 0)
+    memory.unmap(1, 0x10_2000, 0)
+    assert memory.mappings[1] == {0x10_0000: (0x4000, a, 0)}
+    assert memory.extent(1, 0x10_1000) == (0x1000_1000, 0x3000)
+
+
+def test_unmapping_many_mappings_keeps_the_parts_around_the_range():
+    memory = gfx.GpuMemory()
+    handle = memory.create(0x1000_0000, 0x100_0000)
+    for i in range(1000):
+        memory.map(1, i * 0x1000, 0x1000, handle, i * 0x1000)
+    memory.unmap(1, 0x800, 998 * 0x1000)  # from inside the first mapping to inside the one before the last
+    assert sorted(memory.mappings[1]) == [0, 998 * 0x1000 + 0x800, 999 * 0x1000]
+    assert memory._starts[1] == sorted(memory.mappings[1])
+    assert memory.extent(1, 0x7FF) == (0x1000_07FF, 1)
+    assert memory.extent(1, 0x800) is None and memory.extent(1, 998 * 0x1000 + 0x7FF) is None
+    assert memory.extent(1, 998 * 0x1000 + 0x800) == (0x1000_0000 + 998 * 0x1000 + 0x800, 0x800)
+
+
 def test_gpu_memory_unmap_and_destroy_remove_mappings_and_signal():
     p = process()
     spaces = gfx.Session497(p)

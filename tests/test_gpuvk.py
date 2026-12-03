@@ -260,6 +260,22 @@ def red_clear():
     ]
 
 
+def test_the_index_ranges_kept_stay_within_their_byte_budget():
+    ranges = gpuvk._IndexRanges(budget=100)
+    raw = array("H", [3, 1, 2]).tobytes()  # 6 bytes, and 12 packed
+    assert ranges.get(raw, 2, None) == (1, 3, array("I", [3, 1, 2]).tobytes(), 3)
+    assert ranges.get(bytes(200), 1, None)[:2] == (0, 0)  # larger than the budget: answered, not kept
+    assert ranges.used == 18 and list(ranges.entries) == [(raw, 2, None)]
+    for n in range(20):
+        ranges.get(array("H", [n]).tobytes(), 2, None)  # 6 bytes each
+    assert (raw, 2, None) not in ranges.entries
+    assert ranges.used == sum(ranges._cost(r, found) for (r, _, _), found in ranges.entries.items()) <= 100
+    few = gpuvk._IndexRanges(budget=1 << 20, max_entries=3)
+    for n in range(5):
+        few.get(array("H", [n]).tobytes(), 2, None)
+    assert [r for r, _, _ in few.entries] == [array("H", [n]).tobytes() for n in (2, 3, 4)]
+
+
 def test_an_indexed_quad_is_drawn_from_guest_memory(drawer, tmp_path):
     memory, read = quad_memory()
     backend = gpuvk.VulkanBackend(drawer, frames_dir=tmp_path, max_frames=1, frame_step=1, read=read)
