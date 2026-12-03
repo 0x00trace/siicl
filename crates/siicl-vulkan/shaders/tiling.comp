@@ -1,0 +1,55 @@
+// Moves one level of one layer between block-linear bytes and a padded linear image, on the GPU.
+// The linear image's rows are gobs_x GOBs (64 bytes each) wide, and each depth slice holds whole
+// rows of blocks; it is what surfaces.py's _blocklinear reads and writes. Each invocation moves the
+// 16 bytes at one place of the linear image: a GOB keeps 16-byte runs whole in both orders.
+// Rebuild tiling.spv after a change, and note the compiler that did:
+// glslc -O --target-env=vulkan1.3 tiling.comp -o tiling.spv && glslc --version > tiling.glslc-version
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Words {
+    uvec4 v[];
+};
+
+layout(push_constant) uniform Params {
+    Words tiled;   // the block-linear bytes of the level, from its first block
+    Words linear;  // the padded linear image, from its first row
+    uint gobs_x;   // GOBs across the image (and blocks across a row of blocks)
+    uint blocks_y; // rows of blocks in a depth slice
+    uint bh;       // log2 of the GOBs a block has vertically
+    uint bd;       // log2 of the GOBs a block has in depth
+    uint total;    // 16-byte pieces in the linear image
+    uint flags;    // bit 0: to the linear image (else to the block-linear bytes); bit 1: the older GOB order
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    if (i >= p.total) {
+        return;
+    }
+    uint per_row = p.gobs_x * 4u;
+    uint rows_per_slice = (p.blocks_y * 8u) << p.bh;
+    uint x = (i % per_row) * 16u;      // byte column
+    uint row = (i / per_row) % rows_per_slice;
+    uint z = i / (per_row * rows_per_slice);
+    uint gx = x / 64u, xin = x % 64u;   // GOB column, byte column inside it
+    uint gy = row / 8u, yin = row % 8u; // GOB row, row inside it
+    uint by = gy >> p.bh, g = gy & ((1u << p.bh) - 1u);
+    uint bz = z >> p.bd, zz = z & ((1u << p.bd) - 1u);
+    uint gob;
+    if ((p.flags & 2u) != 0u) {
+        gob = (xin / 32u) * 256u + (yin / 2u) * 64u + (xin % 32u / 16u) * 32u + (yin % 2u) * 16u;
+    } else {
+        gob = (xin / 32u) * 256u + (yin / 4u) * 128u + (xin % 32u / 16u) * 64u + (yin % 4u) * 16u;
+    }
+    uint block = ((bz * p.blocks_y + by) * p.gobs_x + gx) << (p.bh + p.bd); // its first GOB
+    // In 16-byte pieces, which reach 64 GiB, where a byte offset would wrap at 4 GiB.
+    uint t = (block + ((zz << p.bh) | g)) * 32u + gob / 16u;
+    if ((p.flags & 1u) != 0u) {
+        p.linear.v[i] = p.tiled.v[t];
+    } else {
+        p.tiled.v[t] = p.linear.v[i];
+    }
+}
