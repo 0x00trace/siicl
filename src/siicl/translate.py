@@ -163,12 +163,43 @@ def _guards_agree(writer: sass.Instruction, use: sass.Instruction) -> bool:
     return u is not None and (g.kind, g.value, g.not_) == (u.kind, u.value, u.not_)
 
 
+def _mentions(ins: sass.Instruction, p: sass.Operand) -> bool:
+    return any(o.kind == p.kind and o.value == p.value for o in ins.operands)
+
+
+def _vote_implies(instructions: list[sass.Instruction], j: int, use: int) -> bool:
+    """Whether the writer at j runs in every thread that runs the instruction at use, because a vote
+    sets the writer's guard from the use's.
+
+    VOTEU.ALL UPd, Ps clears UPd in each thread when Ps is false in any of them, so a thread that runs
+    a use guarded by !Ps also runs a writer guarded by !UPd. VOTEU.ANY sets UPd when Ps is true in any,
+    so a use guarded by Ps implies a writer guarded by UPd. Neither predicate may change in between: no
+    other instruction names UPd between the vote and the writer, or Ps between the vote and the use."""
+    g, u = instructions[j].guard, instructions[use].guard
+    if g is None or u is None or g.kind != "upred" or g.value == 7 or u.kind != "pred" or u.value == 7:
+        return False
+    k = next((k for k in range(j - 1, -1, -1) if _mentions(instructions[k], g)), None)
+    if k is None:
+        return False
+    vote = instructions[k]
+    if vote.name != "VOTEU" or vote.guard is not None or not _same_reg(vote.operands[1], g):
+        return False
+    p = vote.operands[2]
+    if vote.mods == ["ALL"]:
+        implied = g.not_ and u.not_ != p.not_
+    elif vote.mods == ["ANY"]:
+        implied = not g.not_ and u.not_ == p.not_
+    else:
+        return False
+    return implied and p.value == u.value and not any(_mentions(i, p) for i in instructions[k + 1 : use])
+
+
 def _trace(
-    instructions: list[sass.Instruction], index: int, op: sass.Operand, use: sass.Instruction, depth: int = 0
+    instructions: list[sass.Instruction], index: int, op: sass.Operand, use: int, depth: int = 0
 ) -> sass.Operand | list[tuple[int, int]]:
     """The value of op before instruction index: an immediate operand, or the cbuf words (bank, byte
-    offset) whose OR it is. use is the instruction the value is traced for (its guard must hold where the
-    loads are guarded)."""
+    offset) whose OR it is. use is the index of the instruction the value is traced for (its guard must
+    hold where the loads are guarded)."""
     if op.kind == "imm":
         return op
     if op.kind == "cbuf":
@@ -179,7 +210,7 @@ def _trace(
         raise Unsupported(f"a traced {op.kind} operand")
     j = _writer(instructions, index, op)
     w = instructions[j]
-    if not _guards_agree(w, use):
+    if not _guards_agree(w, instructions[use]) and not _vote_implies(instructions, j, use):
         raise Unsupported(f"a traced value written under another guard at {j * 16:#x}")
     mods = {m for m in w.mods if m}
     if w.name in ("MOV", "UMOV") and not mods:
@@ -216,7 +247,7 @@ def texture_handle(instructions: list[sass.Instruction], index: int) -> TextureH
         traced = ops[4]
     else:
         return TextureHandle(ops[4].value, ops[5].value * 4)
-    words = _trace(instructions, index, traced, ins)
+    words = _trace(instructions, index, traced, index)
     if not isinstance(words, list) or len(words) > 2 or len({bank for bank, _ in words}) != 1:
         raise Unsupported(f"{ins.name} with a handle traced to {words}")
     offsets = sorted({offset for _, offset in words})
@@ -1931,7 +1962,7 @@ def _tex_offset(t: _Translator, ins: sass.Instruction, n: int) -> int:
     reg = ins.operands[3]
     value = 0
     if not sass._is_zero_reg(reg):
-        traced = _trace(t.ins, t.index, reg, ins)
+        traced = _trace(t.ins, t.index, reg, t.index)
         if not isinstance(traced, sass.Operand):
             raise Unsupported(f"{ins.name}.AOFFI with an offset computed at run time")
         value = traced.value & 0xFFFFFFFF

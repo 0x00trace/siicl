@@ -562,6 +562,68 @@ def test_bindless_handle_loaded_under_another_guard_is_unsupported():
         translate.translate_graphics(texture_program(*coords, ldc(3, 0x40, 0), sample), header, "fragment")
 
 
+def voteu(mode: int, up: int, p: int, not_: int = 0):
+    """VOTEU.ALL (mode 0), .ANY (1) or .EQ (2) URZ, UPup, Pp (!Pp when not_)."""
+    return raw(0x886, {16: 63, 72: mode, 81: up, 87: p, 90: not_})
+
+
+ISETP_P0 = raw(
+    0xA0C, {24: 4, 38: 0x20, 54: 2, 76: 6, 81: 0, 84: 7, 87: 7}
+)  # ISETP.GE.U32.AND P0, PT, R4, c[0x2][0x20], PT
+
+
+def voted_handle(mode: int, writer_guard: int, use_guard: int, between=(), not_: int = 0):
+    """A pixel program whose TEX handle UR6 is the OR of UR4 and UR5 when the vote leaves UP0 so."""
+    ulop3 = raw(0x292, {16: 6, 24: 4, 32: 5, 64: 63, 72: 0xFC, 81: 7, 87: 7}, writer_guard)
+    sample = tex("TEX", 0, 4, 5, 255, 6, handle="ureg")
+    lines = [ISETP_P0, uldc(4, 0x30), uldc(5, 0x34), voteu(mode, 0, 0, not_), ulop3, *between]
+    return texture_program(*lines, raw(*sample[1:], use_guard))
+
+
+@pytest.mark.parametrize(
+    ("mode", "writer_guard", "use_guard", "not_"),
+    [(0, 8, 8, 0), (1, 0, 0, 0), (0, 8, 0, 1), (1, 0, 8, 1)],
+    ids=["all", "any", "all-of-not", "any-of-not"],
+)
+def test_handle_written_under_a_voted_guard_is_traced(tmp_path, mode, writer_guard, use_guard, not_):
+    """VOTEU.ALL UP0, P0 then @!UP0 writes the handle: each thread that runs @!P0 TEX saw !UP0.
+
+    VOTEU.ANY UP0, P0 then @UP0 writes it: each thread that runs @P0 TEX saw UP0."""
+    header = GraphicsHeader.parse(pixel_header({}, 0xF, 0))
+    tr = translate.translate_graphics(voted_handle(mode, writer_guard, use_guard, (), not_), header, "fragment")
+    validate(tr, tmp_path)
+    assert handles(tr) == [(2, 0x30, 0x34, "2D")]
+    assert has_traced_check(tr)
+
+
+@pytest.mark.parametrize(
+    ("mode", "writer_guard", "use_guard", "between"),
+    [(0, 8, 0, ()), (0, 0, 8, ()), (1, 8, 8, ()), (1, 0, 8, ()), (2, 8, 8, ()), (0, 8, 8, (ISETP_P0,))],
+    ids=["all-use-p", "all-writer-up", "any-writer-not", "any-use-not", "eq", "p-written-between"],
+)
+def test_handle_written_under_a_vote_that_does_not_imply_the_use_is_unsupported(mode, writer_guard, use_guard, between):
+    header = GraphicsHeader.parse(pixel_header({}, 0xF, 0))
+    with pytest.raises(translate.Unsupported, match="another guard"):
+        translate.translate_graphics(voted_handle(mode, writer_guard, use_guard, between), header, "fragment")
+
+
+@pytest.mark.parametrize("mode", [0, 1, 2])
+def test_votes_translate_to_subgroup_votes(tmp_path, mode):
+    vote = raw(0x806, {16: 255, 72: mode, 81: 1, 87: 0})  # VOTE.mode RZ, P1, P0
+    header = GraphicsHeader.parse(pixel_header({}, 0xF, 0))
+    tr = translate.translate_graphics(texture_program(ISETP_P0, vote, voteu(mode, 2, 1, 1)), header, "fragment")
+    validate(tr, tmp_path)
+    name = ["OpGroupNonUniformAll", "OpGroupNonUniformAny", "OpGroupNonUniformAllEqual"][mode]
+    assert sum(op == spirv.OPS[name] for op, _ in spirv_ops(tr.spirv)) == 2
+
+
+def test_vote_with_a_ballot_is_unsupported():
+    vote = raw(0x806, {16: 3, 72: 0, 81: 1, 87: 0})  # VOTE.ALL R3, P1, P0
+    header = GraphicsHeader.parse(pixel_header({}, 0xF, 0))
+    with pytest.raises(translate.Unsupported, match="VOTE.ALL writing reg 3"):
+        translate.translate_graphics(texture_program(vote), header, "fragment")
+
+
 def image_operands(binary: bytes, name: str) -> list[int]:
     """The image operand masks of each sample instruction called name."""
     return [words[4] for op, words in spirv_ops(binary) if op == spirv.OPS[name] and len(words) > 4]
