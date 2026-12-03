@@ -50,6 +50,12 @@ def test_aud_u_reaches_a_stereo_device_with_events_that_never_fire():
         assert isinstance(event, ReadableEvent) and not event.signaled
         events.append(event)
     assert len(set(map(id, events))) == 3
+    _, msg = send(p, device, cmif(20))
+    assert word(msg) & 0xFF == 0
+    _, msg = send(p, device, cmif(19, b"\x01" + b"\x4f\x43\x46" * 5))
+    assert response(msg)[0] == 0
+    _, msg = send(p, device, cmif(20))
+    assert word(msg) & 0xFF == 1
 
 
 def test_auddmg_u_lists_one_virtual_output_device():
@@ -112,6 +118,10 @@ def test_auddmg_u_accepts_every_stream_format_and_reports_a_profile_without_late
     profile = p.cpu.read(out, 0x228)
     assert struct.unpack_from("<QI", profile, audio.AudioDeviceManagerSession.PROFILE_LATENCY) == (0, 1)
     assert profile[: audio.AudioDeviceManagerSession.PROFILE_LATENCY] == bytes(0x218)
+    text, msg = send(p, manager, cmif(700, struct.pack("<II", 3, 1), sends=statics))
+    assert response(msg)[0] == 0
+    assert text.endswith("AttachStream(AudioBuiltInSpeakerOutput, stream 3, functionality 1)")
+    assert manager.obj.attached == {3: audio.AudioDevice.OUTPUT.decode()}
 
 
 def test_audsmx_u_opens_an_output_stream_whose_data_event_is_signaled():

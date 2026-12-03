@@ -39,6 +39,22 @@ class AudioDevice(Service):
         call.copy(self.process.services.setdefault(key, Event(key)).readable)
         return 0
 
+    auto_tune = False
+
+    @command(19)
+    def SetAudioDeviceOutputVolumeAutoTuneEnabled(self, call: Call) -> int:
+        """Stores the auto-tune flag (a bool, the first byte of the arguments)."""
+        (flag,) = call.args("B")
+        self.auto_tune = bool(flag)
+        call.note(str(self.auto_tune))
+        return 0
+
+    @command(20)
+    def IsAudioDeviceOutputVolumeAutoTuneEnabled(self, call: Call) -> int:
+        """Returns the stored auto-tune flag."""
+        call.out += struct.pack("<B", self.auto_tune)
+        return 0
+
     @command(4)
     def QueryAudioDeviceSystemEvent(self, call: Call) -> int:
         return self._event(call, "audio device system event")
@@ -163,6 +179,10 @@ class AudioDeviceManagerSession(Service):
     NAME_SIZE = 0x100  # bytes per device name, a zero-terminated string
     DEVICES = (AudioDevice.OUTPUT,)  # one virtual output device, the speakers aud:u's device reports
 
+    def __init__(self, process) -> None:
+        super().__init__(process)
+        self.attached: dict[int, str] = {}  # stream number -> device name
+
     @command(0)
     def ListVirtualDeviceNames(self, call: Call) -> int:
         """Lists the virtual devices that have a functionality (1 is output). The request holds a flag
@@ -184,6 +204,16 @@ class AudioDeviceManagerSession(Service):
         sample_format, channels, rate, functionality = call.args("IIII")
         name = call.in_buffer(0).split(b"\0")[0].decode(errors="replace")
         call.note(f"{name}, functionality {functionality}: format {sample_format}, {channels} channels, {rate} Hz")
+        return 0
+
+    @command(700)
+    def AttachStream(self, call: Call) -> int:
+        """Attaches a system mixer stream (the number audsmx:u's CreateStream returned) to a virtual
+        device (named in a send buffer) for a functionality. siicl notes the attachment."""
+        stream, functionality = call.args("II")
+        name = call.in_buffer(0).split(b"\0")[0].decode(errors="replace")
+        self.attached[stream] = name
+        call.note(f"{name}, stream {stream}, functionality {functionality}")
         return 0
 
     PROFILE_LATENCY = 0x218  # u64 nanoseconds of audio the device buffers at least
