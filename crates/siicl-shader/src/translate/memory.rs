@@ -1,5 +1,7 @@
 //! The memory, surface, texture and warp rules (`translate.py` lines 1833-2293).
 
+use super::Translator;
+use crate::sass::Instruction;
 use crate::{Error, Result};
 
 /// The operation of each quad lane of an FSWZADD mode: 0 a + b, 1 b - a, 2 a - b.
@@ -21,4 +23,88 @@ pub fn fswzadd_lanes(pattern: &str) -> Result<[u8; 4]> {
         )));
     }
     Ok(low)
+}
+
+/// LDS.
+pub(super) fn lds(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
+    let _ = t;
+    Err(Error::unsupported(format!("not ported yet: {}", ins.name)))
+}
+
+/// STS.
+pub(super) fn sts(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
+    let _ = t;
+    Err(Error::unsupported(format!("not ported yet: {}", ins.name)))
+}
+
+/// ATOMS.
+pub(super) fn atoms(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
+    let _ = t;
+    Err(Error::unsupported(format!("not ported yet: {}", ins.name)))
+}
+
+/// SUST.
+pub(super) fn sust(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
+    let _ = t;
+    Err(Error::unsupported(format!("not ported yet: {}", ins.name)))
+}
+
+/// SULD.
+pub(super) fn suld(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
+    let _ = t;
+    Err(Error::unsupported(format!("not ported yet: {}", ins.name)))
+}
+
+/// SURED.
+pub(super) fn sured(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
+    let _ = t;
+    Err(Error::unsupported(format!("not ported yet: {}", ins.name)))
+}
+
+/// SUATOM.
+pub(super) fn suatom(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
+    let _ = t;
+    Err(Error::unsupported(format!("not ported yet: {}", ins.name)))
+}
+
+/// TEX.
+pub(super) fn tex(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
+    let _ = t;
+    Err(Error::unsupported(format!("not ported yet: {}", ins.name)))
+}
+
+/// TLD.
+pub(super) fn tld(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
+    let _ = t;
+    Err(Error::unsupported(format!("not ported yet: {}", ins.name)))
+}
+
+/// TXD.
+pub(super) fn txd(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
+    let _ = t;
+    Err(Error::unsupported(format!("not ported yet: {}", ins.name)))
+}
+
+/// TXQ.
+pub(super) fn txq(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
+    let _ = t;
+    Err(Error::unsupported(format!("not ported yet: {}", ins.name)))
+}
+
+/// VOTE and VOTEU.
+pub(super) fn vote(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
+    let _ = t;
+    Err(Error::unsupported(format!("not ported yet: {}", ins.name)))
+}
+
+/// SHFL.
+pub(super) fn shfl(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
+    let _ = t;
+    Err(Error::unsupported(format!("not ported yet: {}", ins.name)))
+}
+
+/// FSWZADD.
+pub(super) fn fswzadd(t: &mut Translator<'_>, ins: &Instruction) -> Result<()> {
+    let _ = t;
+    Err(Error::unsupported(format!("not ported yet: {}", ins.name)))
 }
