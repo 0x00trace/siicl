@@ -124,7 +124,7 @@ Services so far, each with the commands the sample has used:
 | `ldr:ro` | Takes the process handle |
 | `hid` | Input: the applet resource and its shared memory, which stays zeroed, so no controllers are connected. The memory takes the size of its first mapping (0x40000 bytes in the sample, as on the Switch 1). |
 | Graphics supervisor | Reached with ISelfController GetGraphicsSupervisor, not through `sm:`. Its sessions include the display library's. See below. |
-| `nvsrv` | The GPU driver service, handed out by the graphics supervisor. Nothing is implemented yet. In the sample its commands 0, 12 and 2 fit `nvdrv`'s Open (a device path in a buffer), Ioctl3 and Close on the Switch 1. The first ioctl is 0xC0E04705: type 'G', number 5, which on the Switch 1 is the GPU characteristics query, here with a 0xE0-byte argument. |
+| `nvsrv` | The GPU driver service, handed out by the graphics supervisor. It speaks the commands of the Switch 1's `nvdrv`. See [The GPU driver](#the-gpu-driver). |
 
 ### The graphics supervisor
 
@@ -166,7 +166,9 @@ The GPU memory manager, from the 497 session's command 22:
 
 - Command 101 comes from `nn::gpu::sdk::CreateGpuAccessibleMemory`: the first and last address of the memory. It returns a u32 memory handle.
 - Command 211 comes from `nn::gpu::sdk::NormalMapGpuMemory4K`: the address space's index, the first and last GPU address, the memory handle, the offset into it, then permissions, cacheability and flags. The client then waits on that address space's sync event. siicl records the mapping (`siicl.services.gfx.GpuMemory`, which turns GPU addresses back into CPU addresses) and signals the event. In the sample the GPU address equals the CPU address.
-- Commands 213 and 102 undo 211 and 101 in the sample; siicl does not implement them yet.
+- Command 213 undoes 211: the address space's index, the first and last GPU address, a flag byte and an event index. siicl removes the mappings in the range, splitting those that cross its ends, and answers the size of the range.
+- Command 102 undoes 101: the memory handle and an event index. siicl forgets the handle and its mappings.
+- Both signal the event of the index they are given, as command 211 does.
 
 The display session from 305:
 
@@ -185,17 +187,21 @@ After command 204, the client checks a header that the supervisor should have wr
 
 `/dev/nvhost-ctrl-gpu`:
 
-- 'G' 5, GetCharacteristics, with a 0xE0-byte argument: the buffer size and address, then a 0xD0-byte characteristics structure (0xA0 bytes on the Switch 1). Up to 0x70, the structure has the Switch 1 fields (Linux `nvgpu`'s `nvgpu_gpu_characteristics`). NVN combines the architecture and implementation into a chip ID and looks it up in its table of supported chips: 0x17E is "GA10F", the Switch 2's GPU (the table also has the Switch 1's 0x12B and 0x12E). siicl describes architecture 0x170, implementation 0xE, and the Ampere engine classes (3D 0xC797, compute 0xC7C0, channel 0xC76F, copy 0xC7B5). At 0x70 come nine signed 16-bit values that NVN compares like `nvgpu`'s interface levels (the last ioctl number of each driver interface). It refuses a value at 0x78 below 6, and turns features on above 7, 0xA, 0x12, 0x1F, 0x24, 0x26 and 0x2A. siicl gives 0x40 to all but the first, which gets 0x12: from 0x13 on, NVN maps its SMs with the VsmsMapping ioctl and checks the answer, and siicl does not know that ioctl's format yet.
+- 'G' 5, GetCharacteristics, with a 0xE0-byte argument: the buffer size and address, then a 0xD0-byte characteristics structure (0xA0 bytes on the Switch 1). Up to 0x70, the structure has the Switch 1 fields (Linux `nvgpu`'s `nvgpu_gpu_characteristics`). NVN combines the architecture and implementation into a chip ID and looks it up in its table of supported chips: 0x17E is "GA10F", the Switch 2's GPU (the table also has the Switch 1's 0x12B and 0x12E). siicl describes architecture 0x170, implementation 0xE, and the Ampere engine classes (3D 0xC797, compute 0xC7C0, channel 0xC76F, copy 0xC7B5). At 0x70 come nine signed 16-bit values that NVN compares like `nvgpu`'s interface levels (the last ioctl number of each driver interface). It refuses a value at 0x78 below 6, and turns features on above 7, 0xA, 0x12, 0x1F, 0x24, 0x26 and 0x2A. siicl gives 0x40 to all nine. From 0x13 on, NVN maps its SMs with the VsmsMapping ioctl. The flags turn on timeslice groups (bit 8) and the 2D, 3D, compute and inline-to-memory classes (bits 40 to 43), and the SM version is 8.8.
 - 'G' 6, GetTpcMasks: one GPC with six TPCs.
-- 'G' 19, VsmsMapping on the Switch 1: siicl leaves the argument zeroed.
+- 'G' 1 and 2, the zcull context size and zcull information: what emulators of the Switch 1 answer for its GPU.
+- 'G' 19, VsmsMapping: a (GPC, TPC) byte pair for each SM in the second output. siicl spreads the SMs over the six TPCs.
+- 'G' 31, GetEngineInfo as in Linux `nvgpu`: 16-byte entries for the graphics engine, its copy engine and an asynchronous copy engine.
 - QueryEvent hands out an event for each fd and event number.
 
 `/dev/nvhost-as-gpu`, a GPU address space:
 
-- 'A' 9, InitializeEx: the game sets the range of GPU addresses (0x8000000 to 0xC000000000 in the sample).
-- 'A' 8, GetVaRegions: siicl reports small (4 KiB) pages below 16 GiB and big (128 KiB) pages above. Ioctl3 also returns the regions in its second output.
+- 'A' 9, InitializeEx: flags (bit 2 asks for one range shared by small and big pages), the big page size (0 for the default, 128 KiB), and the range of GPU addresses.
+- 'A' 8, GetVaRegions: with a shared range, siicl reports small (4 KiB) and big pages over all of it. Otherwise it reports small pages below the split the game asked for, or below 16 GiB, and big pages above. Ioctl3 also returns the regions in its second output.
 
 The SDK keeps its own model of each GPU address space (`nn::gpu::sdk::util`'s "virtual machine"). It answers AllocSpace and the other address-space ioctls itself, within the partitions the supervisor reported, and sends only some of them to `nvsrv`.
+
+`/dev/nvhost-ctrl`, the host1x control device: the game opens it, and siicl answers none of its ioctls yet.
 
 `/dev/nvhost-prof-gpu`, the GPU profiler: Open fails, as on a retail console.
 

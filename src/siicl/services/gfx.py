@@ -74,8 +74,25 @@ class GpuMemory:
         self.handles[handle] = (address, size)
         return handle
 
+    def destroy(self, handle: int) -> None:
+        self.handles.pop(handle, None)
+
     def map(self, space: int, gpu_address: int, size: int, handle: int, offset: int) -> None:
         self.mappings.setdefault(space, {})[gpu_address] = (size, handle, offset)
+
+    def unmap(self, space: int, gpu_address: int, size: int) -> None:
+        """Unmaps a range of GPU addresses, keeping the parts of mappings outside it."""
+        mappings = self.mappings.get(space, {})
+        end = gpu_address + size
+        for start, (msize, handle, offset) in list(mappings.items()):
+            mend = start + msize
+            if mend <= gpu_address or start >= end:
+                continue
+            del mappings[start]
+            if start < gpu_address:
+                mappings[start] = (gpu_address - start, handle, offset)
+            if mend > end:
+                mappings[end] = (mend - end, handle, offset + end - start)
 
     def cpu_address(self, space: int, gpu_address: int) -> int | None:
         """The CPU address a GPU address maps to, or None."""
@@ -108,6 +125,16 @@ class GpuMemoryManager(Service):
         call.push("I", handle)
         return 0
 
+    # From nn::gpu::sdk::DestroyGpuAccessibleMemory: the memory handle and the index of the sync event
+    # to signal.
+    @command(102, "command 102 (destroy GPU-accessible memory)")
+    def DestroyGpuAccessibleMemory(self, call: Call) -> int:
+        handle, event = call.args("II")
+        gpu_memory(self.process).destroy(handle)
+        call.note(f"handle {handle}, event {event}")
+        self._signal(event)
+        return 0
+
     # From nn::gpu::sdk::NormalMapGpuMemory4K: the GPU address space's index, the first and last GPU
     # address, the memory handle, the offset into it, then permissions, cacheability and flags. The
     # client then waits on that address space's sync event (the 497 session's event of the same index),
@@ -117,10 +144,27 @@ class GpuMemoryManager(Service):
         space, first, last, handle, offset = call.args("IQQQQ")
         gpu_memory(self.process).map(space, first, last + 1 - first, handle, offset)
         call.note(f"space {space}, {first:#x}-{last:#x} to handle {handle} + {offset:#x}")
-        event = self.spaces.events.get(space)
+        self._signal(space)
+        return 0
+
+    # From nn::gpu::sdk::NormalUnmapGpuMemory4K: the GPU address space's index, the first and last GPU
+    # address, a flag byte, and the index of the sync event to signal. The client reads a u64 after the
+    # result; siicl answers the size of the range.
+    @command(213, "command 213 (unmap GPU memory)")
+    def UnmapGpuMemory4K(self, call: Call) -> int:
+        space, first, last, flag, event = call.args("IQQB3xI")
+        size = last + 1 - first
+        gpu_memory(self.process).unmap(space, first, size)
+        call.note(f"space {space}, {first:#x}-{last:#x}, flag {flag}, event {event}")
+        call.push("Q", size)
+        self._signal(event)
+        return 0
+
+    def _signal(self, index: int) -> None:
+        """Signals the 497 session's event of this index, which the client waits on after the command."""
+        event = self.spaces.events.get(index)
         if event is not None:
             event.signal(self.process)
-        return 0
 
 
 class Session497(Service):
