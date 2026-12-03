@@ -514,8 +514,8 @@ def test_build_writes_the_page_with_its_data(repo, tmp_path):
     assert "{{" not in page
     assert "<title>SIICL: The first frame</title>" in page
     assert (
-        '<meta name="description" content="Progress of SIICL, a Switch 2 compatibility layer for Linux and Windows. Now on '
-        "milestone 1: The first frame. The roadmap has 2 milestones, numbered from 0, and 3 of 4 stages are "
+        '<meta name="description" content="Progress of SIICL, a Switch 2 compatibility layer for Linux and Windows. '
+        "Now on milestone 1: The first frame. The roadmap has 2 milestones, numbered from 0, and 3 of 4 stages are "
         'done.">'
     ) in page
     inlined = json.loads(DATA.search(page).group(1))
