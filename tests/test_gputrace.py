@@ -1,0 +1,104 @@
+"""The debugging trace of the Vulkan backend, on synthetic surfaces and a renderer that is not a GPU."""
+
+import struct
+
+from siicl import gputrace, png, surfaces
+from siicl.surfaces import Format, SurfaceDesc
+
+RGBA8 = Format("RGBA8", surfaces.VK_R8G8B8A8_UNORM, 4)
+
+
+def surface(address, width, height, fmt=RGBA8):
+    return SurfaceDesc(address, width, height, fmt)
+
+
+def test_texels_are_decoded_to_channel_values_in_rgba_order():
+    bgra = Format("BGRA8", surfaces.VK_B8G8R8A8_UNORM, 4)
+    assert gputrace.texels(bytes((255, 0, 51, 255)), surface(0, 1, 1), 1, 1, 1) == [(1.0, 0.0, 0.2, 1.0)]
+    assert gputrace.texels(bytes((255, 0, 51, 255)), surface(0, 1, 1, bgra), 1, 1, 1) == [(0.2, 0.0, 1.0, 1.0)]
+    floats = Format("RF32", surfaces.VK_R32_SFLOAT, 4)
+    data = struct.pack("<4f", 0.25, 1.0, 2.0, -1.0)
+    assert gputrace.texels(data, surface(0, 2, 2, floats), 2, 2, 1) == [(0.25,), (1.0,), (2.0,), (-1.0,)]
+    packed = Format("A2B10G10R10", surfaces.VK_A2B10G10R10_UNORM_PACK32, 4)
+    word = struct.pack("<I", 1023 | 0 << 10 | 1023 << 20 | 3 << 30)
+    assert gputrace.texels(word, surface(0, 1, 1, packed), 1, 1, 1) == [(1.0, 0.0, 1.0, 1.0)]
+    small = Format("BF10GF11RF11", surfaces.VK_B10G11R11_UFLOAT_PACK32, 4)
+    word = struct.pack("<I", 15 << 6 | (16 << 6 | 32) << 11 | 14 << 5 << 22)  # 1.0, 3.0 and 0.5
+    assert gputrace.texels(word, surface(0, 1, 1, small), 1, 1, 1) == [(1.0, 3.0, 0.5)]
+
+
+def test_texels_can_be_thinned_and_a_format_not_decoded_gives_none():
+    data = bytes(range(4 * 4 * 4))
+    thinned = gputrace.texels(data, surface(0, 4, 4), 4, 4, 2)
+    assert [round(t[0] * 255) for t in thinned] == [0, 8, 32, 40]  # texels (0,0), (2,0), (0,2), (2,2)
+    compressed = Format("DXT1", surfaces.VK_BC1_RGBA_UNORM, 8, 4, 4)
+    assert gputrace.texels(bytes(8), surface(0, 4, 4, compressed), 4, 4, 1) is None
+    assert gputrace.texels(bytes(8), surface(0, 4, 4), 4, 4, 1) is None  # fewer bytes than the surface
+    signed = Format("RN16_GN16", surfaces.VK_R16G16_SFLOAT + 1000, 4)
+    assert gputrace.texels(bytes(4), surface(0, 1, 1, signed), 1, 1, 1) is None
+
+
+class FakeRenderer:
+    def __init__(self, images):
+        self.images = images
+
+    @staticmethod
+    def key(desc):
+        return (desc.address, desc.width, desc.height)
+
+    def read_back(self, desc):
+        return self.images[desc.address]
+
+
+def test_the_trace_is_off_without_its_environment_variable(monkeypatch, tmp_path):
+    monkeypatch.delenv("SIICL_GPU_TRACE", raising=False)
+    assert gputrace.Trace.from_environment(FakeRenderer({})) is None
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path / "trace"))
+    monkeypatch.setenv("SIICL_GPU_TRACE_PRESENTS", "2-3")
+    trace = gputrace.Trace.from_environment(FakeRenderer({}))
+    assert trace.presents == (2, 3) and not trace.images
+    trace.close()
+    assert (tmp_path / "trace" / "trace.log").exists()
+
+
+def test_a_target_is_written_when_a_pass_stops_writing_it_in_the_presents_asked_for(tmp_path):
+    red, blue = bytes((255, 0, 0, 255)), bytes((0, 0, 255, 0))
+    first, second = surface(0x1000, 2, 2), surface(0x2000, 4, 1)
+    trace = gputrace.Trace(tmp_path, FakeRenderer({0x1000: red * 3 + blue, 0x2000: blue * 4}))
+    trace.targets([first])
+    trace.line("clear")
+    trace.targets([first])
+    trace.line("draw")
+    assert list(tmp_path.glob("*.png")) == []  # the pass still writes the target
+    trace.targets([second])
+    trace.line("draw")
+    name = "000002-f1-target-1000-RGBA8-2x2.png"
+    assert (tmp_path / name).read_bytes() == png.encode(2, 2, red[:3] * 3 + blue[:3], channels=3)
+    trace.presented("1")
+    assert (tmp_path / "000003-f1-target-2000-RGBA8-4x1.png").exists()
+    trace.targets([first])  # the second present is not one asked for
+    trace.line("draw")
+    trace.dump(second, "texture")
+    trace.presented("2")
+    trace.close()
+    assert len(list(tmp_path.glob("*.png"))) == 2
+    assert (tmp_path / "trace.log").read_text().splitlines() == [
+        "000001 f1 clear",
+        "000002 f1 draw",
+        f"       {name} min/mean/max 0/0.75/1 0/0/0 0/0.25/1 0/0.75/1",
+        "000003 f1 draw",
+        "       000003-f1-target-2000-RGBA8-4x1.png min/mean/max 0/0/0 0/0/0 1/1/1 0/0/0",
+        "000004 f1 present 1",
+        "000005 f2 draw",
+        "000006 f2 present 2",
+    ]
+
+
+def test_a_large_surface_is_written_with_every_nth_pixel(tmp_path):
+    side = gputrace.MAX_SIDE * 2
+    desc = surface(0x1000, side, 2)
+    trace = gputrace.Trace(tmp_path, FakeRenderer({0x1000: bytes((9, 9, 9, 255)) * side * 2}))
+    trace.dump(desc, "texture")
+    trace.close()
+    (path,) = tmp_path.glob("*.png")
+    assert path.read_bytes() == png.encode(gputrace.MAX_SIDE, 1, bytes((9, 9, 9)) * gputrace.MAX_SIDE, channels=3)

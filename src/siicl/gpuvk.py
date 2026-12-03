@@ -18,10 +18,10 @@ import zlib
 from array import array
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 from pathlib import Path
 
-from siicl import drawstate, gpu, nvshader, png, sass, surfaces, translate, vk, vkdraw
+from siicl import drawstate, gpu, gputrace, nvshader, png, sass, surfaces, translate, vk, vkdraw
 from siicl.surfaces import SurfaceDesc
 
 # The layout siicl assumes for a window image it reads from memory, when the GPU has not written it.
@@ -150,6 +150,10 @@ def sampler(desc: surfaces.SamplerDesc, note: Callable[[str], None] = lambda tex
     )
 
 
+def _describe(desc: SurfaceDesc) -> str:
+    return f"{desc.address:#x} {desc.format.name} {desc.width}x{desc.height}"
+
+
 class SurfaceCache:
     """The surfaces the backend has written, by the CPU address of their memory, with the order of
     the writes, so a present can find which of the window images was rendered last."""
@@ -205,8 +209,12 @@ class VulkanBackend:
         self.textures: dict[tuple[int, bytes], Texture] = {}  # by GPU address and texture header
         self.texture_counts: Counter[str] = Counter()  # formats of the textures uploaded, and failures
         self.epoch = 0  # presents so far: textures are compared with guest memory once in each
+        self.trace = gputrace.Trace.from_environment(self.renderer)  # a debugging trace, when asked for
+        self._sampled: list[str] = []  # for the trace: the textures of the draw being prepared
 
     def close(self) -> None:
+        if self.trace is not None:
+            self.trace.close()
         self.renderer.close()
         if self.window is not None:
             self.window.close()
@@ -236,11 +244,15 @@ class VulkanBackend:
             )
 
     def draw(self, event: gpu.Draw) -> None:
+        self._sampled = []
         try:
             outcome = self._draw(event)
         except (ValueError, vk.VulkanError) as err:
             self.note(f"a draw failed: {err}")
-            outcome = "draws that failed"
+            outcome = f"draws that failed: {err}" if self.trace is not None else "draws that failed"
+        if self.trace is not None and outcome != "draws":
+            self.trace.line(outcome)
+            outcome = outcome.partition(": ")[0] if outcome.startswith("draws that failed") else outcome
         self.counts[outcome] += 1
 
     def note(self, text: str) -> None:
@@ -321,9 +333,13 @@ class VulkanBackend:
             if (target.width, target.height, target.format) != (desc.width, desc.height, desc.format):
                 self.note("a rendered surface sampled with another size or format: its image is used as it is")
             self.texture_counts["rendered surfaces sampled"] += 1
+            if self.trace is not None:
+                self._sampled.append(f"rendered {_describe(target)} header {_describe(desc)} {header.swizzle}")
             return target, components
         key = (desc.address, raw)
         texture = self.textures.get(key)
+        if self.trace is not None:
+            self._sampled.append(f"memory {_describe(desc)} levels {desc.levels} {header.swizzle}")
         if texture is not None and texture.epoch == self.epoch:
             return texture.desc, components
         size = surfaces.surface_size(desc)
@@ -348,6 +364,8 @@ class VulkanBackend:
             return "draws skipped: texture upload failed"
         self.texture_counts[f"uploads of {desc.format.name}"] += 1
         self.textures[key] = Texture(cpu_desc, crc, self.epoch)
+        if self.trace is not None:
+            self.trace.dump(cpu_desc, "texture")
         return cpu_desc, components
 
     def _draw(self, event: gpu.Draw) -> str:
@@ -503,6 +521,18 @@ class VulkanBackend:
             viewports=[viewport],
             scissors=[scissor],
         )
+        if self.trace is not None:
+            self.trace.targets([d for d in (*colors, depth) if d is not None])
+            self.trace.line(
+                f"draw count {len(indices) if indices is not None else count} x{event.instances} "
+                f"topology {state.topology} viewport {viewport} scissor {scissor}\n"
+                f"       colors {[d and _describe(d) for d in colors]} depth {depth and _describe(depth)} "
+                f"test {state.depth_test} write {state.depth_write} compare {state.depth_compare} "
+                f"stencil {state.stencil_test} cull {state.cull_mode} front {state.front_face}\n"
+                f"       blend {[astuple(b) for b in key.blend]} "
+                f"programs {[(p.kind, hex(p.address)) for p in state.programs]}"
+                + "".join(f"\n       texture {k}: {text}" for k, text in zip(textures, self._sampled, strict=False))
+            )
         if indices is not None:
             packed = array("I", (_RESTART if i == restart else i for i in indices)).tobytes()
             self.renderer.draw(key, count=len(indices), indices=packed, index_size=4, base_vertex=base - shift, **draw)
@@ -601,6 +631,9 @@ class VulkanBackend:
             self.counts["clears of unmapped targets"] += 1
             return
         desc = desc.with_address(cpu)
+        if self.trace is not None:
+            self.trace.targets([desc])
+            self.trace.line(f"clear {_describe(desc)} rect {rect} layer {layer}")
         if rect is not None:
             x, y = min(rect[0], desc.width), min(rect[1], desc.height)
             rect = (x, y, min(rect[2], desc.width - x), min(rect[3], desc.height - y))
@@ -647,6 +680,12 @@ class VulkanBackend:
         it in the window, when due, and say what was written. The image is the window image the GPU
         wrote last, or, when it has written none, image `hint` (from 1) read from memory."""
         self.epoch += 1
+        if self.trace is not None:
+            written = [found for d in images if (found := self.cache.find(d.address)) is not None]
+            self.trace.presented(
+                f"{number} images {[hex(d.address) for d in images]} hint {hint} "
+                f"last written {_describe(max(written, key=lambda f: f[0])[1]) if written else None}"
+            )
         to_png, to_window = self.due(number), self.window_due()
         if not to_png and not to_window:
             return ""
