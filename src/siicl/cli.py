@@ -180,6 +180,20 @@ def cmd_boot(args: argparse.Namespace) -> int:
         return 2
     label = f"{title_id:016X}" if title_id is not None else source.stem
     out_dir = paths.ensure_outside_repo(Path(args.out) if args.out else paths.cache_dir() / label)
+    # The save data the game works on, a folder that each boot empties. Without --save the boot starts
+    # as a console that has never run the game; with it, each save starts as a copy of its folder in
+    # the --save folder, and the game's commits replace that folder. The two must not overlap, or
+    # emptying the first would delete the saves the second keeps.
+    save_root, store = out_dir / "save", None
+    if args.save:
+        store = paths.ensure_outside_repo(Path(args.save).expanduser())
+        if store.is_relative_to(save_root) or save_root.is_relative_to(store):
+            print(
+                f"siicl: --save {store} overlaps {save_root}, the save data each boot empties; "
+                "choose a folder outside it",
+                file=sys.stderr,
+            )
+            return 2
     out_dir.mkdir(parents=True, exist_ok=True)
     backend = _cpu_backend(args.cpu)
     if backend is None:
@@ -197,14 +211,11 @@ def cmd_boot(args: argparse.Namespace) -> int:
     reader = nup.NupReader(source) if not source.is_dir() else None
     if reader is not None:
         process.romfs = _romfs_image(reader)
-    # The save data the game works on, a folder that each boot empties. Without --save the boot starts
-    # as a console that has never run the game; with it, each save starts as a copy of its folder in
-    # the --save folder, and the game's commits replace that folder.
-    process.save_root = out_dir / "save"
-    shutil.rmtree(process.save_root, ignore_errors=True)
-    if args.save:
-        process.save_store = paths.ensure_outside_repo(Path(args.save).expanduser())
-        process.save_store.mkdir(parents=True, exist_ok=True)
+    process.save_root = save_root
+    shutil.rmtree(save_root, ignore_errors=True)
+    if store is not None:
+        process.save_store = store
+        store.mkdir(parents=True, exist_ok=True)
     with log_path.open("w") as log:
         print(
             f"siicl boot log for {source.name}" + (f", title {title_id:016X}" if title_id is not None else ""), file=log

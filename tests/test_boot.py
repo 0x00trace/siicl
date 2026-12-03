@@ -200,3 +200,16 @@ def test_boot_command_keeps_save_data_in_the_save_folder(tmp_path, monkeypatch):
     assert (kept / "a-save" / "a.bin").read_bytes() == b"seeded"
     assert cli.main(["boot", str(src), "--out", str(out), "--save", str(tmp_path / "new")]) == 0
     assert (tmp_path / "new").is_dir()
+
+
+@pytest.mark.parametrize(
+    "save", ["out/save", "out/save/kept", "out", "."], ids=["same", "inside", "parent", "grandparent"]
+)
+def test_boot_command_refuses_a_save_folder_that_overlaps_the_save_data_it_empties(tmp_path, capsys, save):
+    src, out, kept = _game(tmp_path), tmp_path / "out", tmp_path / save
+    (out / "save" / "kept" / "a-save").mkdir(parents=True)
+    (out / "save" / "kept" / "a-save" / "a.bin").write_bytes(b"kept")
+    assert cli.main(["boot", str(src), "--out", str(out), "--save", str(kept)]) == 2
+    assert "overlaps" in capsys.readouterr().err
+    assert (out / "save" / "kept" / "a-save" / "a.bin").read_bytes() == b"kept"
+    assert not (out / "boot.log").exists()
