@@ -90,6 +90,19 @@ def is_nan(bits):
     return bits & 0x7F800000 == 0x7F800000 and bits & 0x7FFFFF != 0
 
 
+def test_a_run_frees_its_command_buffer(gpu, monkeypatch):
+    lines, cbufs, info = PROGRAMS["int"]
+    prog = interp.Program(program(*lines), info)
+    tr = translate.translate(prog.instructions, info)
+    calls = []
+    for name in ("AllocateCommandBuffers", "FreeCommandBuffers"):
+        real = getattr(gpu.vk, name)
+        monkeypatch.setattr(gpu.vk, name, lambda *args, name=name, real=real: calls.append(name) or real(*args))
+    for _ in range(2):
+        assert gpu.run(tr, launch_for(prog, cbufs)).status == 0
+    assert calls == ["AllocateCommandBuffers", "FreeCommandBuffers"] * 2
+
+
 @pytest.mark.parametrize("name", ["float", "int", "shared"])
 def test_gpu_matches_the_interpreter(name, gpu):
     lines, cbufs, info = PROGRAMS[name]
