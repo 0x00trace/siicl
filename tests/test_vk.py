@@ -11,7 +11,7 @@ import pytest
 
 from siicl import interp, translate, vk
 from tests.sassasm import bra_self, exit_, program, s2r, store
-from tests.test_translate import INFO, PROGRAMS, fbits, launch_for
+from tests.test_translate import BRX_CASES, BRX_INFO, BRX_PROGRAM, BRX_TABLE, INFO, PROGRAMS, fbits, launch_for
 
 
 @pytest.fixture(scope="module")
@@ -90,3 +90,23 @@ def test_gpu_records_mufu_results(gpu):
     assert sorted(res.mufu) == [(0x20, fbits(float(t)), launch.surfaces[(0, 1)].data[4 * t]) for t in range(32)]
     assert res.mufu_dropped == 0
     assert all(abs(fbits(2.0**t) - r) <= 2 for t, (_, _, r) in enumerate(sorted(res.mufu)))
+
+
+def test_brx_cases_match_the_interpreter(gpu):
+    prog = interp.Program(program(*BRX_PROGRAM), BRX_INFO)
+    tr = translate.translate(prog.instructions, BRX_INFO)
+    cpu = launch_for(prog, {1: BRX_TABLE})
+    on_gpu = copy.deepcopy(cpu)
+    interp.run(prog, cpu)
+    assert gpu.run(tr, on_gpu).status == 0
+    assert on_gpu.surfaces[0, 1].data[: 4 * 32] == cpu.surfaces[0, 1].data[: 4 * 32]
+    assert [on_gpu.surfaces[0, 1].data[4 * t] for t in range(32)] == [BRX_CASES[t % 4] for t in range(32)]
+
+
+def test_brx_to_an_address_outside_its_table_stops(gpu):
+    prog = interp.Program(program(*BRX_PROGRAM), BRX_INFO)
+    tr = translate.translate(prog.instructions, BRX_INFO)
+    # The bound buffer's last case is the BRA at 0x60, which no word of the program's constant data names.
+    launch = launch_for(prog, {1: struct.pack("<4I", 0x50, 0x70, 0x90, 0x60)})
+    assert gpu.run(tr, launch).status == translate.STATUS_BRX
+    assert [launch.surfaces[0, 1].data[4 * t] for t in range(4)] == [0x11, 0x22, 0x33, 0]

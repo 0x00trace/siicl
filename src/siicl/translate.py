@@ -24,6 +24,7 @@ EXIT_BLOCK = 0xFFFFFFFF
 DEFAULT_STEP_LIMIT = 1_000_000  # basic blocks per thread
 STATUS_STEP_LIMIT = 1  # status bit: a thread stopped at the step limit
 STATUS_TRACED = 2  # status bit: a value traced at translation (texture handle, offset) differed
+STATUS_BRX = 4  # status bit: a BRX went to an address that is not one of its jump table's targets
 ATTR_CLIP_DISTANCE = 0x2C0  # eight words
 ATTR_FRONT_FACE = 0x3FC
 STATUS_WORDS = 2  # status flags, then the number of MUFU log entries
@@ -309,6 +310,7 @@ def translate_graphics(
     *,
     step_limit: int = DEFAULT_STEP_LIMIT,
     clip_enable: int = 0xFF,
+    constants: bytes = b"",
 ) -> Translation:
     """Translate a vertex or pixel program to a SPIR-V module of its stage.
 
@@ -333,6 +335,9 @@ def translate_graphics(
 
     A vertex program writes the clip distances that both its header and `clip_enable` (the 3D class's
     user clip enable mask) enable to the ClipDistance built-in; the writes to the others are dropped.
+
+    `constants` is the program's constant buffer 1, the constant data that ships with the program. A
+    BRX's possible targets are the words of its jump tables there (see `_Translator.brx_targets`).
     """
     if stage not in ("vertex", "fragment"):
         raise Unsupported(f"{stage} programs are not translated")
@@ -340,7 +345,7 @@ def translate_graphics(
         raise Unsupported(f"the header is of a {header.stage} program, not a {stage} program")
     if stage == "fragment" and header.sample_mask:
         raise Unsupported("a pixel program that writes the sample mask")
-    tr = _Translator(instructions, None, step_limit, False, header=header, stage=stage)
+    tr = _Translator(instructions, None, step_limit, False, header=header, stage=stage, constants=constants)
     tr.clips = header.clip_distances & clip_enable
     return tr.run()
 
@@ -355,9 +360,11 @@ class _Translator:
         *,
         header: GraphicsHeader | None = None,
         stage: str = "compute",
+        constants: bytes = b"",
     ) -> None:
         self.ins = instructions
         self.info = info
+        self.constants = info.constants if info is not None else constants  # constant buffer 1
         self.header = header
         self.stage = stage
         self.clips = header.clip_distances if header is not None else 0  # clip distances written to ClipDistance
@@ -763,6 +770,8 @@ class _Translator:
         n = len(self.ins)
         leaders = {0}
         for i, ins in enumerate(self.ins):
+            if ins.name == "BRX":
+                leaders.update(self.brx_targets(i))
             if ins.name in ("BRA", "CALL"):
                 target = next(op for op in ins.operands if op.kind == "label").value // 16
                 if not 0 <= target < n:
@@ -865,6 +874,27 @@ class _Translator:
         m = self.m
         return self.v("OpAccessChain", m.pointer("StorageBuffer", self.u32), self.status, self.u(0), self.u(index))
 
+    def brx_targets(self, index: int) -> list[int]:
+        """The instructions the BRX at `index` can go to.
+
+        A BRX goes to its register plus the address after it plus its offset. The compiler loads the
+        register from a jump table in the program's constant data, constant buffer 1, which ships with
+        the program and holds addresses in the program, so the targets are known at translation: each
+        word of the constant data that gives an instruction of the program is one. A word that is not a
+        table entry but happens to give an instruction only adds a target the BRX never takes."""
+        op = next(o for o in self.ins[index].operands if o.kind == "brx")
+        base = (index + 1) * 16 + op.value
+        targets: list[int] = []
+        for (word,) in struct.iter_unpack("<I", self.constants[: len(self.constants) // 4 * 4]):
+            at = (word + base) & 0xFFFFFFFF
+            n, rest = divmod(at, 16)
+            if rest == 0 and n < len(self.ins) and n not in targets:
+                targets.append(n)
+        if not targets:
+            why = "has no word that gives an instruction" if self.constants else "is not known"
+            raise Unsupported(f"BRX at {index * 16:#x}: its jump table, constant buffer 1, {why}")
+        return targets
+
     def status_or(self, bits: int) -> None:
         self.v("OpAtomicOr", self.u32, self.status_word(0), self.u(spirv.SCOPE["Device"]), self.u(0), self.u(bits))
 
@@ -938,6 +968,25 @@ def _control(*names: str):
 
 def _label(ins: sass.Instruction) -> int:
     return next(op for op in ins.operands if op.kind == "label").value // 16
+
+
+@_control("BRX")
+def _brx(t, ins, index):
+    """An indirect branch: its address, compared with each target of its jump tables, selects the next
+    block. One that is none of them ends the thread and sets STATUS_BRX."""
+    _mods(ins)
+    op = next(o for o in ins.operands if o.kind == "brx")
+    at = t.v("OpIAdd", t.u32, t.src(op.index), t.u(((index + 1) * 16 + op.value) & 0xFFFFFFFF))
+    pc = t.u(EXIT_BLOCK)
+    for target in t.brx_targets(index):
+        pc = t.sel(t.b("OpIEqual", at, t.u(target * 16)), t.u(target), pc)
+    cond = t.cond(ins)
+    after = t.if_(t.b("OpLogicalAnd", cond, t.b("OpIEqual", pc, t.u(EXIT_BLOCK))))
+    t.status_or(STATUS_BRX)
+    t.end_if(after)
+    nxt = t.u(index + 1 if index + 1 < len(t.ins) else EXIT_BLOCK)
+    t.m.op("OpStore", t.var("pc", 0), t.sel(cond, pc, nxt))
+    return True
 
 
 @_control("BRA")

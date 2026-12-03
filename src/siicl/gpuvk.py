@@ -106,16 +106,23 @@ class Texture:
     epoch: int  # the present count when the bytes were last compared
 
 
-def translate_program(data: bytes, kind: str, clip_enable: int = 0xFF) -> Shader:
+def _has_brx(data: bytes) -> bool:
+    """Whether a program, its header followed by its code, has a BRX (opcode 0x949)."""
+    start, size = nvshader.SPH_SIZE, nvshader.INSTRUCTION_SIZE
+    return any(struct.unpack_from("<H", data, i)[0] & 0xFFF == 0x949 for i in range(start, len(data) - size + 1, size))
+
+
+def translate_program(data: bytes, kind: str, clip_enable: int = 0xFF, constants: bytes = b"") -> Shader:
     """Translate a vertex or pixel program, its header followed by its code, for draws, with the user
-    clip distances `clip_enable` enables."""
+    clip distances `clip_enable` enables. `constants` is its constant buffer 1, where the compiler puts
+    the program's own constant data, such as BRX's jump tables."""
     stage, number, _ = STAGES[kind]
     try:
         header = nvshader.GraphicsHeader.parse(data[: nvshader.SPH_SIZE])
         code = data[nvshader.SPH_SIZE :]
         size = nvshader.INSTRUCTION_SIZE
         instructions = [sass.decode(*struct.unpack_from("<QQ", code, i), i) for i in range(0, len(code), size)]
-        tr = translate.translate_graphics(instructions, header, stage, clip_enable=clip_enable)
+        tr = translate.translate_graphics(instructions, header, stage, clip_enable=clip_enable, constants=constants)
     except Exception as err:  # a program the translator fails on is skipped, not fatal
         return Shader(kind, error=f"{type(err).__name__}: {err}")
     return Shader(
@@ -322,7 +329,8 @@ class VulkanBackend:
         self._window_time: float | None = None
         self._window_cost = 0.0
         self.counts: Counter[str] = Counter()  # what the backend did or skipped
-        self.shaders: dict[tuple[int, bytes, str, int], Shader] = {}  # by GPU address, code hash, kind, clips
+        # by GPU address, code hash, kind, clips, and constant buffer 1's hash for programs with BRX
+        self.shaders: dict[tuple[int, bytes, str, int, bytes], Shader] = {}
         self.shader_counts: Counter[str] = Counter()
         self._lengths: dict[int, int] = {}  # bytes of the program last read at a GPU address
         self._missing: dict[tuple[int, str], Shader] = {}  # programs whose end was not found, by address
@@ -518,7 +526,7 @@ class VulkanBackend:
         if set(programs) - set(STAGES):
             return "draws skipped: programs other than vertex and pixel"
         clip_enable = event.regs.get(USER_CLIP_ENABLE, 0)
-        shaders = {kind: self.shader(p, clip_enable) for kind, p in programs.items()}
+        shaders = {kind: self.shader(p, clip_enable, self._bank1(state, p)) for kind, p in programs.items()}
         if any(s.error for s in shaders.values()):
             return "draws skipped: untranslated program"
         textures = self.texture_bindings(event.regs, state, shaders)
@@ -678,14 +686,15 @@ class VulkanBackend:
                 self.cache.wrote(desc)
         return "draws"
 
-    def shader(self, program: drawstate.Program, clip_enable: int = 0xFF) -> Shader:
+    def shader(self, program: drawstate.Program, clip_enable: int = 0xFF, constants: bytes = b"") -> Shader:
         """The translation of a program, made once for each GPU address and code (and, for vertex
-        programs, user clip enables)."""
+        programs, user clip enables, and for programs with BRX, the jump tables in its constant buffer
+        1, `constants`)."""
         address, kind = program.address, program.kind
         clips = clip_enable & 0xFF if kind == "vertex" else 0xFF
         length = self._lengths.get(address)
         if length is not None and (data := self._read_gpu(address, length)) is not None:
-            if (found := self.shaders.get((address, hashlib.sha1(data).digest(), kind, clips))) is not None:
+            if (found := self.shaders.get(self._key(address, data, kind, clips, constants))) is not None:
                 return found
         if length is None and (found := self._missing.get((address, kind))) is not None:
             return found
@@ -696,15 +705,25 @@ class VulkanBackend:
             found = self._missing[address, kind] = Shader(kind, error=data)
             return found
         self._lengths[address] = len(data)
-        key = (address, hashlib.sha1(data).digest(), kind, clips)
+        key = self._key(address, data, kind, clips, constants)
         if (found := self.shaders.get(key)) is None:
-            found = self.shaders[key] = translate_program(data, kind, clips)
+            found = self.shaders[key] = translate_program(data, kind, clips, constants if _has_brx(data) else b"")
             what = "translated, sampling textures" if found.textures else "translated"
             what = "not translated" if found.error else what
             self.shader_counts[f"{kind} programs {what}"] += 1
             if found.error:
                 self.note(f"{kind} program at {address:#x}: {found.error}")
         return found
+
+    @staticmethod
+    def _key(address: int, data: bytes, kind: str, clips: int, constants: bytes) -> tuple[int, bytes, str, int, bytes]:
+        tables = hashlib.sha1(constants).digest() if _has_brx(data) else b""
+        return address, hashlib.sha1(data).digest(), kind, clips, tables
+
+    def _bank1(self, state: drawstate.DrawState, program: drawstate.Program) -> bytes:
+        """The bytes of a program's constant buffer 1, empty when it is not bound or not mapped."""
+        bound = state.cbufs.get(program.group, {}).get(1)
+        return (self._read_gpu(*bound) if bound is not None and bound[1] else None) or b""
 
     def _program(self, address: int, header: int = nvshader.SPH_SIZE) -> bytes | str:
         """The header (of `header` bytes) and code of the program at a GPU address, up to the BRA to

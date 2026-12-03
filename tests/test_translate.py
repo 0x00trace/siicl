@@ -15,7 +15,7 @@ import pytest
 from siicl import interp, translate
 from siicl.nvshader import ComputeInfo
 from tests import test_interp as ti
-from tests.sassasm import bra_self, exit_, program, s2r, store
+from tests.sassasm import bra_self, exit_, mov_imm, program, rel, s2r, store
 
 SPIRV_VAL = shutil.which("spirv-val")
 PT_NOT = {87: 7, 90: 1}
@@ -150,4 +150,46 @@ def test_untranslatable_instruction():
     lines = [("LDG.E R4, [R2+0x10]", 0x381, {16: 4, 24: 2, 40: 0x10, 72: 1, 73: 4, 81: 7, 84: 1}), exit_(), bra_self(2)]
     prog = interp.Program(program(*lines), INFO)
     with pytest.raises(translate.Unsupported, match="0x0000 LDG.E"):
+        translate.translate(prog.instructions, INFO)
+
+
+# A jump table as the compiler builds one: lanes take case tid % 4, whose address BRX reads from
+# constant buffer 1, the program's own constant data. Case 3 shares case 1's code, and the word after
+# the table is not an instruction's address. Each case leaves a different value.
+BRX_TABLE = struct.pack("<5I", 0x50, 0x70, 0x90, 0x70, 0x1234567)
+BRX_PROGRAM = [
+    s2r(0, "SR_TID.X"),
+    ("LOP3.LUT R1, R0, 0x3, RZ, 0xc0, !PT", 0x812, {16: 1, 24: 0, 32: 3, 64: 255, 72: 0xC0, 81: 7, **PT_NOT}),
+    ("SHF.L.U32 R1, R1, 0x2, RZ", 0x819, {16: 1, 24: 1, 32: 2, 64: 255, 73: 3}),
+    ("LDC R2, c[0x1][R1]", 0xB82, {16: 2, 24: 1, 54: 1, 73: 4}),
+    ("BRX R2 -0x50", 0x949, {24: 2, 32: -0x50 & ((1 << 50) - 1), 87: 7}),
+    mov_imm(4, 0x11),
+    ("BRA 0xa0", 0x947, {32: rel(6, 10), 87: 7}),
+    mov_imm(4, 0x22),
+    ("BRA 0xa0", 0x947, {32: rel(8, 10), 87: 7}),
+    mov_imm(4, 0x33),
+    store(0, 4),
+    exit_(),
+    bra_self(12),
+]
+BRX_INFO = ComputeInfo((32, 1, 1), 0x100, 32, BRX_TABLE)
+BRX_CASES = [0x11, 0x22, 0x33, 0x22]
+
+
+def test_brx_goes_to_its_jump_table_targets():
+    prog = interp.Program(program(*BRX_PROGRAM), BRX_INFO)
+    launch = launch_for(prog, {1: BRX_TABLE})
+    interp.run(prog, launch)
+    got = launch.surfaces[0, 1].data
+    assert [got[4 * t] for t in range(32)] == [BRX_CASES[t % 4] for t in range(32)]
+
+
+def test_brx_translation_is_valid_spirv(tmp_path):
+    prog = interp.Program(program(*BRX_PROGRAM), BRX_INFO)
+    validate(translate.translate(prog.instructions, BRX_INFO), tmp_path)
+
+
+def test_brx_needs_its_jump_table():
+    prog = interp.Program(program(*BRX_PROGRAM), INFO)
+    with pytest.raises(translate.Unsupported, match="BRX at 0x40: its jump table, constant buffer 1, is not known"):
         translate.translate(prog.instructions, INFO)

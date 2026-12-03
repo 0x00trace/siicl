@@ -1741,6 +1741,27 @@ def _call(ins: sass.Instruction, ctx: _Context) -> Step:
     return _bra(sass.Instruction(ins.address, ins.opcode, "BRA", [], ins.guard, ins.operands), ctx)
 
 
+@_per_group("BRX")
+def _brx(ins: sass.Instruction, ctx: _Context) -> Step:
+    """An indirect branch to its register plus the address after it plus its offset."""
+    _mods(ins)
+    cond = _cond(ins)
+    op = next(o for o in ins.operands if o.kind == "brx")
+    reg, base = op.index.value, ins.address + INSTRUCTION_SIZE + op.value
+
+    def step(group: list[Thread], warp: Warp) -> None:
+        for t in group:
+            if not cond(t):
+                t.pc += 1
+                continue
+            at = ((t.r[reg] if reg != 255 else 0) + base) & M32
+            if at % INSTRUCTION_SIZE:
+                raise ExecutionError(f"BRX at {ins.address:#x} to {at:#x}, which is not an instruction")
+            t.pc = at // INSTRUCTION_SIZE
+
+    return step
+
+
 @_per_group("EXIT")
 def _exit(ins: sass.Instruction, ctx: _Context) -> Step:
     _mods(ins)
