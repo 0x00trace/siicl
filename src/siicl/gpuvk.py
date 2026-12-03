@@ -300,13 +300,16 @@ class SurfaceCache:
 
 class VulkanBackend:
     """An executor backend on a Vulkan device. `resolve` turns a GPU address into the CPU address of
-    its memory (None when unmapped), and `read` reads guest memory at a CPU address."""
+    its memory (None when unmapped), and `read` reads guest memory at a CPU address. `extent` gives
+    the CPU address of a GPU address and how many bytes from there its mapping keeps contiguous in CPU
+    memory (None when unmapped); without it, every page is resolved on its own."""
 
     def __init__(
         self,
         renderer: vkdraw.Renderer | None = None,
         *,
         resolve: Callable[[int], int | None] = lambda address: address,
+        extent: Callable[[int], tuple[int, int] | None] | None = None,
         read: Callable[[int, int], bytes | None] | None = None,
         write: Callable[[int, bytes], None] | None = None,
         frames_dir: Path | None = None,
@@ -319,6 +322,7 @@ class VulkanBackend:
         self.renderer = renderer if renderer is not None else vkdraw.Renderer()
         self.cache = SurfaceCache()
         self.resolve, self.read, self.write = resolve, read, write
+        self.extent = extent if extent is not None else self._page_extent
         self.frames_dir, self.max_frames, self.frame_step = frames_dir, max_frames, max(1, frame_step)
         self.frames: list[Path] = []
         # A siicl.window.Window that shows the presented frames, at most one in `window_interval`
@@ -757,43 +761,57 @@ class VulkanBackend:
         cpu = self.resolve(desc.address)
         return desc.with_address(cpu) if cpu is not None else None
 
+    def _page_extent(self, address: int) -> tuple[int, int] | None:
+        """The CPU address of a GPU address and the bytes to the end of its page, or None."""
+        cpu = self.resolve(address)
+        return None if cpu is None else (cpu, _PAGE - address % _PAGE)
+
+    def _runs(self, address: int, size: int) -> list[tuple[int, int]] | None:
+        """The CPU address and size of each piece of size bytes at a GPU address that is contiguous in
+        CPU memory, in order, or None when some of it is not mapped. Every mapping on the way is looked
+        at: the CPU addresses of the two ends say nothing of a page remapped or unmapped between them."""
+        runs: list[tuple[int, int]] = []
+        done = 0
+        while done < size:
+            found = self.extent(address + done)
+            if found is None or found[1] <= 0:
+                return None
+            cpu, n = found[0], min(found[1], size - done)
+            if runs and runs[-1][0] + runs[-1][1] == cpu:
+                runs[-1] = (runs[-1][0], runs[-1][1] + n)
+            else:
+                runs.append((cpu, n))
+            done += n
+        return runs
+
     def _read_gpu(self, address: int, size: int) -> bytes | None:
         """size bytes of guest memory at a GPU address, or None when some of it is not mapped."""
         if self.read is None:
             return None
         if size <= 0:
             return b""
-        cpu = self.resolve(address)
-        if cpu is not None and (size <= _PAGE - address % _PAGE or self.resolve(address + size - 1) == cpu + size - 1):
-            return self.read(cpu, size)
-        parts, end = [], address + size
-        while address < end:
-            n = min(end - address, _PAGE - address % _PAGE)
-            cpu = self.resolve(address)
-            if cpu is None or (data := self.read(cpu, n)) is None:
+        if (runs := self._runs(address, size)) is None:
+            return None
+        parts = []
+        for cpu, n in runs:
+            if (data := self.read(cpu, n)) is None:
                 return None
             parts.append(data)
-            address += n
-        return b"".join(parts)
+        return parts[0] if len(parts) == 1 else b"".join(parts)
 
     def _write_gpu(self, address: int, data: bytes) -> bool:
         """Write guest memory at a GPU address; False when some of it is not mapped (nothing is written)."""
         if self.write is None:
             return False
-        cpu = self.resolve(address)
-        if cpu is not None and self.resolve(address + len(data) - 1) == cpu + len(data) - 1:
-            self.write(cpu, data)  # mapped in one piece, as far as its ends show
+        if (runs := self._runs(address, len(data))) is None:
+            return False
+        if len(runs) == 1:
+            self.write(runs[0][0], data)
             return True
-        pieces, at = [], 0
-        while at < len(data):
-            n = min(len(data) - at, _PAGE - (address + at) % _PAGE)
-            if (cpu := self.resolve(address + at)) is None:
-                return False
-            pieces.append((cpu, at, n))
-            at += n
-        view = memoryview(data)
-        for cpu, at, n in pieces:
+        view, at = memoryview(data), 0
+        for cpu, n in runs:
             self.write(cpu, view[at : at + n])
+            at += n
         return True
 
     def dispatch(self, event: gpu.Dispatch) -> None:
@@ -1111,8 +1129,15 @@ def process_backend(process) -> VulkanBackend | None:
                     return cpu
             return None
 
+        def extent(address: int) -> tuple[int, int] | None:
+            for space in sorted(memory.mappings):
+                if (found := memory.extent(space, address)) is not None:
+                    return found
+            return None
+
         backend = VulkanBackend(
             resolve=resolve,
+            extent=extent,
             read=lambda address, size: process.cpu.read(address, size),
             write=lambda address, data: process.cpu.write(address, data),
             frames_dir=getattr(process, "frames_dir", None),

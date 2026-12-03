@@ -498,6 +498,53 @@ def test_a_draw_whose_texture_pool_is_not_set_is_skipped(renderer):
     assert backend.counts["draws skipped: texture outside its pool"] == 1
 
 
+def test_guest_transfers_follow_every_page_between_their_ends():
+    """GPU pages 0x10000-0x12fff map to CPU 0x80000, 0x90000 and 0x82000: the ends of a transfer over
+    all three look contiguous, and the middle page is somewhere else."""
+    pages = {0x10000: 0x80000, 0x11000: 0x90000, 0x12000: 0x82000}
+    memory = {cpu + i: (cpu >> 12) + i & 0xFF for cpu in (0x80000, 0x81000, 0x82000, 0x90000) for i in range(0x1000)}
+
+    def resolve(address):
+        cpu = pages.get(address & ~0xFFF)
+        return None if cpu is None else cpu + (address & 0xFFF)
+
+    def read(address, n):
+        return bytes(memory[address + i] for i in range(n))
+
+    def write(address, data):
+        for i, b in enumerate(bytes(data)):
+            memory[address + i] = b
+
+    backend = gpuvk.VulkanBackend(object(), resolve=resolve, read=read, write=write)
+    expected = read(0x80800, 0x800) + read(0x90000, 0x1000) + read(0x82000, 0x800)
+    assert backend._read_gpu(0x10800, 0x2000) == expected
+    assert backend._write_gpu(0x10FFE, b"abcd")
+    assert read(0x80FFE, 2) == b"ab" and read(0x90000, 2) == b"cd" and read(0x81000, 2) != b"cd"
+
+    # By mapping ranges: one read for each piece that is contiguous in CPU memory.
+    reads = []
+    extents = {0x10000: (0x80000, 0x1000), 0x11000: (0x90000, 0x1000), 0x12000: (0x82000, 0x1000)}
+
+    def extent(address):
+        found = extents.get(address & ~0xFFF)
+        return None if found is None else (found[0] + (address & 0xFFF), found[1] - (address & 0xFFF))
+
+    backend = gpuvk.VulkanBackend(
+        object(), resolve=resolve, extent=extent, read=lambda a, n: reads.append((a, n)) or read(a, n), write=write
+    )
+    expected = read(0x80800, 0x800) + read(0x90000, 0x1000) + read(0x82000, 0x800)
+    reads.clear()
+    assert backend._read_gpu(0x10800, 0x2000) == expected
+    assert reads == [(0x80800, 0x800), (0x90000, 0x1000), (0x82000, 0x800)]
+
+    del pages[0x11000]  # the middle page unmapped: nothing is read or written
+    backend = gpuvk.VulkanBackend(object(), resolve=resolve, read=read, write=write)
+    before = dict(memory)
+    assert backend._read_gpu(0x10800, 0x2000) is None
+    assert not backend._write_gpu(0x10800, bytes(0x2000))
+    assert memory == before
+
+
 def test_surface_words_round_trip_through_half_floats():
     words = [struct.unpack("<I", struct.pack("<f", v))[0] for v in (1.5, -2.0, 1e6, float("inf"))]
     data = gpuvk.surface_bytes(words, s.VK_R16G16B16A16_SFLOAT, 4)

@@ -265,7 +265,7 @@ class GpuMemory:
                 return self.handles[handle][0] + offset + gpu_address - start
         return None
 
-    def _extent(self, space: int, gpu_address: int) -> tuple[int, int] | None:
+    def extent(self, space: int, gpu_address: int) -> tuple[int, int] | None:
         """The CPU address of a GPU address and the bytes its mapping covers from there, or None."""
         for start, (size, handle, offset) in self.mappings.get(space, {}).items():
             if start <= gpu_address < start + size and handle in self.handles:
@@ -277,12 +277,12 @@ class GpuMemory:
         mapped. Without a space, siicl uses the first space that maps the start: it does not yet know
         which space an nvhost-as-gpu address space is."""
         if space is None:
-            space = next((s for s in sorted(self.mappings) if self._extent(s, gpu_address)), None)
+            space = next((s for s in sorted(self.mappings) if self.extent(s, gpu_address)), None)
             if space is None:
                 return None
         out = bytearray()
         while len(out) < size:
-            extent = self._extent(space, gpu_address + len(out))
+            extent = self.extent(space, gpu_address + len(out))
             if extent is None:
                 return None
             address, available = extent
@@ -293,12 +293,12 @@ class GpuMemory:
         """Writes bytes at a GPU address through the CPU's memory, as read() reads them. Returns False,
         and writes nothing, if any of them is not mapped."""
         if space is None:
-            space = next((s for s in sorted(self.mappings) if self._extent(s, gpu_address)), None)
+            space = next((s for s in sorted(self.mappings) if self.extent(s, gpu_address)), None)
             if space is None:
                 return False
         pieces, done = [], 0
         while done < len(data):
-            extent = self._extent(space, gpu_address + done)
+            extent = self.extent(space, gpu_address + done)
             if extent is None:
                 return False
             address, available = extent
