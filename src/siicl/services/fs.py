@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import errno
+import os
 import shutil
 import struct
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from siicl.services.base import Call, Service, command, service, stub
@@ -339,11 +343,58 @@ def _commit_paths(target: Path) -> tuple[Path, Path]:
     return target.with_name(target.name + ".commit"), target.with_name(target.name + ".old")
 
 
+if os.name == "nt":
+    import msvcrt
+
+    def _lock_file(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)  # msvcrt.locking locks from the file position
+        while True:
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return
+            except OSError as error:  # held by another handle: wait as flock does
+                if error.errno not in (errno.EACCES, errno.EDEADLK):
+                    raise
+                time.sleep(0.01)
+
+    def _unlock_file(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _lock_file(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+    def _unlock_file(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextmanager
+def save_lock(target: Path) -> Iterator[None]:
+    """Hold the lock of the store folder target, waiting while another boot holds it. A boot holds it
+    while it recovers, copies or replaces target, so that boots that share a store neither take each
+    other's commit in progress for a stopped one nor move each other's copies. The lock is the file
+    `<name>.lock` beside target, locked with flock on POSIX systems and msvcrt.locking on Windows;
+    it stays, as removing it would let another boot lock a new file while one still holds the old.
+    Each holder opens the file anew, so two holders in one process exclude each other too."""
+    lock = target.with_name(target.name + ".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock, "ab") as f:
+        _lock_file(f.fileno())
+        try:
+            yield
+        finally:
+            _unlock_file(f.fileno())
+
+
 def recover_folder(target: Path) -> None:
     """Undo what a commit of target (commit_folder) that was stopped on the way left behind, so that
     target holds the last commit that finished. Without target, the .old copy is that commit: the run
     stopped between moving it aside and moving the new copy in. A leftover new copy is dropped, as the
-    commit never answered the game, and so is a leftover .old copy beside target."""
+    commit never answered the game, and so is a leftover .old copy beside target. The caller holds
+    target's save_lock: without it, a commit in progress in another boot looks like a stopped one."""
     staged, old = _commit_paths(target)
     if not target.exists() and old.is_dir():
         old.rename(target)
@@ -351,17 +402,30 @@ def recover_folder(target: Path) -> None:
     shutil.rmtree(old, ignore_errors=True)
 
 
+def copy_saved(target: Path, folder: Path) -> None:
+    """Make folder a copy of the last commit in the store folder target, or an empty folder when
+    target has none, holding target's lock while it recovers and copies target."""
+    with save_lock(target):
+        recover_folder(target)  # a commit a run stopped in the middle of
+        if target.is_dir():
+            shutil.copytree(target, folder)
+            return
+    folder.mkdir(parents=True)
+
+
 def commit_folder(source: Path, target: Path) -> None:
     """Replace the folder target with a copy of the folder source. The copy is written beside target
     first, and target is moved aside only until the copy takes its place, so that wherever a run stops
-    on the way, recover_folder brings back either the last commit or this one, never a part of one."""
+    on the way, recover_folder brings back either the last commit or this one, never a part of one.
+    It holds target's lock throughout, so the commits of two boots happen one after the other."""
     staged, old = _commit_paths(target)
-    recover_folder(target)
-    shutil.copytree(source, staged)
-    if target.exists():
-        target.rename(old)
-    staged.rename(target)
-    shutil.rmtree(old, ignore_errors=True)
+    with save_lock(target):
+        recover_folder(target)
+        shutil.copytree(source, staged)
+        if target.exists():
+            target.rename(old)
+        staged.rename(target)
+        shutil.rmtree(old, ignore_errors=True)
 
 
 @service("fsp-srv")
@@ -398,9 +462,7 @@ class FileSystemProxy(Service):
         store = store / key if store is not None else None
         if not folder.is_dir():
             if store is not None:
-                recover_folder(store)  # a commit a run stopped in the middle of
-            if store is not None and store.is_dir():
-                shutil.copytree(store, folder)
+                copy_saved(store, folder)
             else:
                 folder.mkdir(parents=True)
         call.push_object(FileSystem(self.process, folder, name, store))

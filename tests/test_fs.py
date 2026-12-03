@@ -2,6 +2,8 @@
 
 import shutil
 import struct
+import threading
+from pathlib import Path
 
 import pytest
 
@@ -142,7 +144,7 @@ def test_what_the_game_commits_stays_in_the_store_and_what_it_does_not_commit_do
     text, msg = save(10)
     assert response(msg)[0] == 0 and "Commit(account save)" in text
     assert sorted(f.name for f in store.iterdir()) == ["new.bin"] and (store / "new.bin").read_bytes() == bytes(4)
-    assert sorted(f.name for f in p.save_store.iterdir()) == [save_key()]  # no staging folders are left
+    assert sorted(f.name for f in p.save_store.iterdir()) == [save_key(), save_key() + ".lock"]  # no staging folders
 
     assert response(save(0, struct.pack("<I4xq", 0, 4), "/later.bin")[1])[0] == 0
     assert not (store / "later.bin").exists()  # written after the commit, and never committed
@@ -192,7 +194,7 @@ def test_a_commit_a_run_stopped_in_the_middle_leaves_the_last_commit_that_finish
     shutil.rmtree(p.save_root)
     save = Requests(p, opened(p, open_save(p)[1]))
     assert (save.session.obj.root / "a.bin").read_bytes() == b"first"
-    assert sorted(f.name for f in p.save_store.iterdir()) == [save_key()]
+    assert sorted(f.name for f in p.save_store.iterdir()) == [save_key(), save_key() + ".lock"]
     assert (store / "a.bin").read_bytes() == b"first"
 
     # A commit stopped while it copied leaves the store as it was; one stopped after it moved the new
@@ -201,12 +203,71 @@ def test_a_commit_a_run_stopped_in_the_middle_leaves_the_last_commit_that_finish
         (store.with_name(save_key() + name)).mkdir()
         (store.with_name(save_key() + name) / "a.bin").write_bytes(b"left over")
     fs.recover_folder(store)
-    assert sorted(f.name for f in p.save_store.iterdir()) == [save_key()]
+    assert sorted(f.name for f in p.save_store.iterdir()) == [save_key(), save_key() + ".lock"]
     assert (store / "a.bin").read_bytes() == b"first"
 
     commit(p, {"a.bin": b"third"})
     assert (store / "a.bin").read_bytes() == b"third"
-    assert sorted(f.name for f in p.save_store.iterdir()) == [save_key()]
+    assert sorted(f.name for f in p.save_store.iterdir()) == [save_key(), save_key() + ".lock"]
+
+
+def test_boots_that_share_a_store_wait_for_each_other_s_commit(tmp_path, monkeypatch):
+    """Two boots, each with its own working copy, share a store. While the first one commits, the
+    second waits for the commit to finish before it opens the save, and before it commits."""
+    a, b = process(), process()
+    a.save_root, b.save_root = tmp_path / "work-a", tmp_path / "work-b"
+    a.save_store = b.save_store = tmp_path / "store"
+    store = a.save_store / save_key()
+    first = opened(a, open_save(a)[1]).obj
+    (first.root / "a.bin").write_bytes(b"from a")
+
+    # Stop the first boot's commits once they have copied the save beside the store's folder, and let
+    # them go on a moment later, from another thread.
+    copies, copied, go = [], threading.Event(), threading.Event()
+    real = shutil.copytree
+
+    def copytree(source, target, **kw):
+        done = real(source, target, **kw)
+        copies.append((Path(source).parent.name, Path(target).name))
+        if Path(source).parent == a.save_root:
+            copied.set()
+            assert go.wait(10)
+        return done
+
+    errors = []
+
+    def commit_first():
+        copied.clear()
+        go.clear()
+
+        def run():
+            try:
+                fs.commit_folder(first.root, first.store)
+            except Exception as error:  # kept for the test, not lost in the thread
+                errors.append(error)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        assert copied.wait(10)
+        threading.Timer(0.2, go.set).start()
+        return thread
+
+    monkeypatch.setattr(fs.shutil, "copytree", copytree)
+    thread = commit_first()
+    second = Requests(b, opened(b, open_save(b)[1]))  # waits for the commit, then copies it
+    thread.join(10)
+    assert not errors and copies == [("work-a", save_key() + ".commit"), ("store", save_key())]
+    assert (second.session.obj.root / "a.bin").read_bytes() == b"from a"
+
+    (first.root / "a.bin").write_bytes(b"from a again")
+    (second.session.obj.root / "a.bin").write_bytes(b"from b")
+    copies.clear()
+    thread = commit_first()
+    assert response(second(10)[1])[0] == 0  # waits for the first boot's commit, then commits
+    thread.join(10)
+    assert not errors and copies == [("work-a", save_key() + ".commit"), ("work-b", save_key() + ".commit")]
+    assert (store / "a.bin").read_bytes() == b"from b"
+    assert sorted(f.name for f in a.save_store.iterdir()) == [save_key(), save_key() + ".lock"]
 
 
 def test_a_file_is_used_only_as_its_open_mode_allows(tmp_path):
