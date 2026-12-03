@@ -935,6 +935,7 @@ class Gpu:
         _check(vk.AllocateCommandBuffers(dev, byref(info), byref(cb)), "vkAllocateCommandBuffers")
         cbs = (c_void_p * 1)(cb)
         fence = Handle()
+        running = False  # submitted, and not seen to finish
         try:
             _check(vk.BeginCommandBuffer(cb, byref(CommandBufferBeginInfo(ST_BEGIN, None, 1, None))), "vkBegin")
             record(cb)
@@ -942,11 +943,16 @@ class Gpu:
             _check(vk.CreateFence(dev, byref(FenceCreateInfo(ST_FENCE, None, 0)), None, byref(fence)), "vkCreateFence")
             submit = SubmitInfo(ST_SUBMIT, None, 0, None, None, 1, cbs, 0, None)
             _check(vk.QueueSubmit(self.queue, 1, byref(submit), fence), "vkQueueSubmit")
+            running = True
             result = vk.WaitForFences(dev, 1, byref(fence), 1, int(timeout * 1e9))
             if result == TIMEOUT:
                 raise VulkanError(f"the GPU did not finish within {timeout:.0f} s")
             _check(result, "vkWaitForFences")
+            running = False
         finally:
+            if running:
+                # The work may still run: the fence and the command buffer are freed only once it is done.
+                vk.DeviceWaitIdle(dev)
             if fence.value:
                 vk.DestroyFence(dev, fence, None)
             vk.FreeCommandBuffers(dev, self.pool, 1, cbs)
