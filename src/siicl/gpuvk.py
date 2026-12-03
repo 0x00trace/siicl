@@ -109,6 +109,27 @@ class Texture:
     epoch: int  # the present count when the bytes were last compared
 
 
+_INDEX_TYPES = {1: "B", 2: "H", 4: "I"}
+
+
+@functools.lru_cache(maxsize=512)
+def _index_range(raw: bytes, size: int, restart: int | None) -> tuple[int, int, bytes, int] | None:
+    """The lowest and highest of the indices in `raw`, `size` bytes each, but the restart index;
+    the indices as 32-bit words, with Vulkan's restart index for it; and their number. None when
+    every index is the restart index. Remembered for each buffer's bytes: a game draws the same
+    meshes in each frame, with thousands of indices."""
+    indices = array(_INDEX_TYPES[size], raw)
+    if restart is not None and restart in indices:
+        used = [i for i in indices if i != restart]
+        if not used:
+            return None
+        packed = array("I", (_RESTART if i == restart else i for i in indices))
+        return min(used), max(used), packed.tobytes(), len(indices)
+    if not indices:
+        return None
+    return min(indices), max(indices), indices.tobytes() if size == 4 else array("I", indices).tobytes(), len(indices)
+
+
 @functools.lru_cache(maxsize=4096)
 def _has_brx(data: bytes) -> bool:
     """Whether a program, its header followed by its code, has a BRX (opcode 0x949)."""
@@ -593,28 +614,25 @@ class VulkanBackend:
         viewport = (*viewport[:4], min(max(viewport[4], 0.0), 1.0), min(max(viewport[5], 0.0), 1.0))
 
         # The vertices the draw reads: its indices (read, converted or made for a conversion), or a range.
-        first, count, indices = event.first, event.count, None
+        first, count, raw, size = event.first, event.count, None, 4
         base = state.base_vertex if event.indexed else 0
         restart = state.restart_index if state.primitive_restart and event.indexed else None
         if event.indexed:
             if event.inline:
-                indices = list(event.inline[first : first + count])
+                raw = array("I", event.inline[first : first + count]).tobytes()
             else:
                 size = event.index_size
                 raw = self._read_gpu(event.index_address + first * size, count * size)
                 if raw is None:
                     return "draws skipped: index buffer not mapped"
-                indices = array({1: "B", 2: "H", 4: "I"}[size], raw)
         if state.conversion is not None:
-            indices = drawstate.convert_indices(list(indices or range(first, first + count)), state.conversion)
-        # Whether the restart index is among the indices: only then are they filtered and rewritten,
-        # since a draw can have many thousands of them.
-        restarts = indices is not None and restart is not None and restart in indices
-        if indices is not None:
-            used = [i for i in indices if i != restart] if restarts else indices
-            if not used:
+            values = array(_INDEX_TYPES[size], raw) if raw is not None else range(first, first + count)
+            raw, size = array("I", drawstate.convert_indices(list(values), state.conversion)).tobytes(), 4
+        if raw is not None:
+            if (found := _index_range(raw, size, restart)) is None:
                 return "draws skipped: no vertices"
-            low, high = min(used) + base, max(used) + base
+            low, high, packed, count = found
+            low, high = low + base, high + base
         else:
             low, high = first, first + count - 1
 
@@ -709,7 +727,7 @@ class VulkanBackend:
         if self.trace is not None:
             self.trace.targets([d for d in (*colors, depth) if d is not None])
             self.trace.line(
-                f"draw count {len(indices) if indices is not None else count} x{event.instances} "
+                f"draw count {count} x{event.instances} "
                 f"topology {state.topology} viewport {viewport} scissor {scissor}\n"
                 f"       colors {[d and _describe(d) for d in colors]} depth {depth and _describe(depth)} "
                 f"test {state.depth_test} write {state.depth_write} compare {state.depth_compare} "
@@ -718,9 +736,8 @@ class VulkanBackend:
                 f"programs {[(p.kind, hex(p.address)) for p in state.programs]}"
                 + "".join(f"\n       texture {k}: {text}" for k, text in zip(textures, self._sampled, strict=False))
             )
-        if indices is not None:
-            packed = array("I", (_RESTART if i == restart else i for i in indices) if restarts else indices).tobytes()
-            self.renderer.draw(key, count=len(indices), indices=packed, index_size=4, base_vertex=base - shift, **draw)
+        if raw is not None:
+            self.renderer.draw(key, count=count, indices=packed, index_size=4, base_vertex=base - shift, **draw)
         else:
             self.renderer.draw(key, count=count, first=first - shift, **draw)
         for desc in (*colors, depth):
