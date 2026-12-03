@@ -203,7 +203,8 @@ def quad_state():
     return [write(THREE_D, method, value) for method, value in regs.items()]
 
 
-def quad_memory(size=0x6000):
+def quad_memory(size=0x6000, w=1.0):
+    """The programs, vertices and indices of the quad. It covers the same pixels at any clip `w`."""
     memory, read = guest(size)
 
     def put(address, data):
@@ -215,7 +216,7 @@ def quad_memory(size=0x6000):
     put(PIXEL_PROGRAM, pixel)
     green = (0.0, 1.0, 0.0, 1.0)
     corners = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
-    data = b"".join(struct.pack("<8f", x, y, 0.0, 1.0, *green) for x, y in corners)
+    data = b"".join(struct.pack("<8f", x * w, y * w, 0.0, w, *green) for x, y in corners)
     put(VERTICES, data)
     indices = struct.pack("<7H", 0xFFFF, 0, 1, 2, 0, 2, 3)  # the draw starts at index 1
     put(INDICES, indices)
@@ -256,6 +257,19 @@ def test_an_indexed_quad_is_drawn_from_guest_memory(renderer, tmp_path):
     run(backend, *red_clear(), *quad_state(), write(THREE_D, gpu.SET_INDEX_BUFFER_A, 0x7, 0), *indexed_quad()[1:])
     assert len(backend.shaders) == 2 and backend.counts["draws"] == 2
     assert backend.counts["draws skipped: index buffer not mapped"] == 1
+
+
+def test_a_perspective_varying_read_with_pass_is_the_varying_over_w(renderer, tmp_path):
+    # The hardware leaves the second half of the perspective division to the pixel program, which
+    # multiplies what IPA.PASS gives by the reciprocal of the position's w. This program does not.
+    memory, read = quad_memory(w=4.0)
+    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=1, frame_step=1, read=read)
+    executor = run(backend, *red_clear(), *quad_state(), *indexed_quad())
+    assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
+    executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
+    red, quarter_green = bytes((255, 0, 0, 255)), bytes((0, 64, 0, 255))
+    rows = [red * 64] * 8 + [red * 16 + quarter_green * 32 + red * 16] * 16 + [red * 64] * 8
+    assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
 
 
 def test_a_program_that_cannot_be_translated_skips_its_draws_and_is_noted_once(renderer):

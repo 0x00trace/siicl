@@ -284,7 +284,9 @@ def translate_graphics(
     A pixel program reads generic varying i as an Input vec4 of floats at Location i, declared for every
     varying the header's input map names and decorated Flat or NoPerspective by the header's
     interpolation kinds (constant or linear; perspective is SPIR-V's default). It reads the position as
-    FragCoord, whose w is 1/w as IPA gives it. At exit, as the hardware does, registers R0 onwards hold
+    FragCoord, whose w is 1/w as IPA gives it. IPA.PASS of a perspective varying gives the varying over
+    w, which a program multiplies by the reciprocal of the position's w, so the shader multiplies the
+    interpolated varying by FragCoord's w. At exit, as the hardware does, registers R0 onwards hold
     the components of the colour targets the header's output map names, target by target, and the depth
     follows one register after them: the shader stores them to an Output vec4 at Location t for target t
     and to FragDepth. KILL is OpKill. Its storage buffers need fragmentStoresAndAtomics.
@@ -1343,6 +1345,14 @@ def _ipa(t: _Translator, ins: sass.Instruction) -> None:
             raise Unsupported(f"pixel input {i} component {k} is not in the header's input map")
         if freq == "CONSTANT" and kind != "constant":
             raise Unsupported(f"IPA.CONSTANT of a {kind} input")
+        if freq == "PASS" and kind == "perspective":
+            # PASS leaves the perspective division's second half to the program: it gives the varying
+            # divided by the clip w, and the program multiplies by the reciprocal of the position's w.
+            ptr, ty = t.attr_pointer("Input", a.value)
+            w, _ = t.attr_pointer("Input", ATTR_POSITION + 12)
+            over_w = t.v("OpFMul", t.f32, t.v("OpLoad", ty, ptr), t.v("OpLoad", t.f32, w))
+            t.dst(d, t.v("OpBitcast", t.u32, over_w))
+            return
     elif a.value == ATTR_FRONT_FACE and freq == "CONSTANT":
         # The hardware reads all ones for a front face and zero for a back one.
         facing = t.v("OpLoad", t.m.bool(), t.input_builtin("FrontFacing", t.m.bool()))
