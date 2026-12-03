@@ -64,7 +64,7 @@ use core::fmt::Write;
 
 use crate::{Error, Result};
 
-/// What an operand is. \`name()\` gives the Python module's string for it, which error messages print.
+/// What an operand is. `name()` gives the Python module's string for it, which error messages print.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     /// A general register, R0 to R254, or RZ (255).
@@ -77,32 +77,32 @@ pub enum Kind {
     Upred,
     /// A convergence barrier register, B0 to B15.
     Breg,
-    /// A constant buffer slot: \`bank\`, the byte offset in \`value\`, and an optional index register.
+    /// A constant buffer slot: `bank`, the byte offset in `value`, and an optional index register.
     Cbuf,
     /// An integer immediate.
     Imm,
     /// A 32-bit float immediate, kept as its bits.
     Fimm,
-    /// An attribute slot: the byte offset in \`value\`, and an optional index register.
+    /// An attribute slot: the byte offset in `value`, and an optional index register.
     Attr,
     /// A branch target: an absolute address.
     Label,
-    /// A special register, such as SR_TID.X, named in \`text\`.
+    /// A special register, such as SR_TID.X, named in `text`.
     Sreg,
     /// Text printed as it is, such as "PR" or a texture dimension.
     Text,
-    /// A memory address: the base register in \`index\`, \`scale\`, \`extra\` and the offset in \`value\`.
+    /// A memory address: the base register in `index`, `scale`, `extra` and the offset in `value`.
     Addr,
     /// A 16-bit float immediate, kept as its bits.
     Himm,
-    /// An indirect branch: the register in \`index\` and an offset in \`value\`.
+    /// An indirect branch: the register in `index` and an offset in `value`.
     Brx,
-    /// A return: the register in \`index\` and the target in \`value\`.
+    /// A return: the register in `index` and the target in `value`.
     Ret,
 }
 
 impl Kind {
-    /// The Python module's name for this kind, such as \`"reg"\`.
+    /// The Python module's name for this kind, such as `"reg"`.
     pub const fn name(self) -> &'static str {
         match self {
             Kind::Reg => "reg",
@@ -126,7 +126,7 @@ impl Kind {
 }
 
 /// A plain register that another operand names: the index of a cbuf, attr, brx or ret operand,
-/// or the base and the added uniform register of an addr. \`kind\` is \`Reg\` or \`Ureg\`.
+/// or the base and the added uniform register of an addr. `kind` is `Reg` or `Ureg`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Reg {
     pub kind: Kind,
@@ -134,7 +134,7 @@ pub struct Reg {
 }
 
 impl Reg {
-    /// The general register R\`value\`.
+    /// The general register R`value`.
     pub const fn gpr(value: u8) -> Self {
         Self {
             kind: Kind::Reg,
@@ -142,7 +142,7 @@ impl Reg {
         }
     }
 
-    /// The uniform register UR\`value\`.
+    /// The uniform register UR`value`.
     pub const fn ureg(value: u8) -> Self {
         Self {
             kind: Kind::Ureg,
@@ -163,13 +163,13 @@ impl Reg {
 
 /// One operand. Plain data, copied freely.
 ///
-/// \`value\` holds the number of every kind but \`Text\` and \`Sreg\`, whose value is \`text\`
-/// (the Python module keeps both in \`value\`). A float immediate keeps its bits.
+/// `value` holds the number of every kind but `Text` and `Sreg`, whose value is `text`
+/// (the Python module keeps both in `value`). A float immediate keeps its bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Operand {
     pub kind: Kind,
     pub value: i64,
-    /// The value of a \`Text\` or \`Sreg\` operand, such as \`"PR"\` or \`"SR_TID.X"\`.
+    /// The value of a `Text` or `Sreg` operand, such as `"PR"` or `"SR_TID.X"`.
     pub text: &'static str,
     /// cbuf: the bank number.
     pub bank: u8,
@@ -181,12 +181,12 @@ pub struct Operand {
     pub scale: u8,
     pub neg: bool,
     pub abs: bool,
-    /// Predicates: negated (\`not_\` in Python).
+    /// Predicates: negated (`not_` in Python).
     pub not: bool,
     pub reuse: bool,
     /// Kept for its meaning, but nvdisasm doesn't print it (such as a PT predicate).
     pub hidden: bool,
-    /// Such as \`".H0_H0"\` or \`".X4"\`.
+    /// Such as `".H0_H0"` or `".X4"`.
     pub suffix: &'static str,
 }
 
@@ -210,14 +210,14 @@ impl Operand {
         }
     }
 
-    /// A \`Text\` or \`Sreg\` operand.
+    /// A `Text` or `Sreg` operand.
     pub const fn named(kind: Kind, text: &'static str) -> Self {
         let mut op = Self::new(kind, 0);
         op.text = text;
         op
     }
 
-    /// The register this operand names, for a \`Reg\` or \`Ureg\` operand.
+    /// The register this operand names, for a `Reg` or `Ureg` operand.
     pub const fn as_reg(&self) -> Option<Reg> {
         match self.kind {
             Kind::Reg | Kind::Ureg => Some(Reg {
@@ -228,22 +228,22 @@ impl Operand {
         }
     }
 
-    /// The operand without its modifiers, as nvdisasm prints it (\`Operand.core\`).
+    /// The operand without its modifiers, as nvdisasm prints it (`Operand.core`).
     pub fn core(&self) -> String {
         let mut out = String::with_capacity(16);
         self.write_core(&mut out);
         out
     }
 
-    /// The operand as nvdisasm prints it (\`Operand.text\`): \`core()\` with its sign, absolute
-    /// value bars, \`.reuse\` (never on RZ or URZ) and suffix.
+    /// The operand as nvdisasm prints it (`Operand.text`): `core()` with its sign, absolute
+    /// value bars, `.reuse` (never on RZ or URZ) and suffix.
     pub fn text(&self) -> String {
         let mut out = String::with_capacity(16);
         self.write_text(&mut out);
         out
     }
 
-    /// Append \`core()\` to \`out\`.
+    /// Append `core()` to `out`.
     ///
     /// The Python module fails on a brx, ret or addr operand without its register; decoded
     /// operands always have one, and here a missing register prints as nothing (addr: as RZ).
@@ -305,7 +305,7 @@ impl Operand {
         }
     }
 
-    /// Append \`text()\` to \`out\`.
+    /// Append `text()` to `out`.
     pub fn write_text(&self, out: &mut String) {
         if self.neg {
             out.push('-');
@@ -323,7 +323,7 @@ impl Operand {
         out.push_str(self.suffix);
     }
 
-    /// An addr operand (\`sass._addr_text\`): the base register with its scale, the uniform
+    /// An addr operand (`sass._addr_text`): the base register with its scale, the uniform
     /// register added to it, and the offset, joined by "+", such as "[R2.X4+0x10]".
     fn write_addr(&self, out: &mut String) {
         out.push('[');
@@ -356,12 +356,12 @@ impl Operand {
     }
 }
 
-/// RZ or URZ (\`sass._is_zero_reg\`).
+/// RZ or URZ (`sass._is_zero_reg`).
 pub const fn is_zero_reg(op: &Operand) -> bool {
     matches!((op.kind, op.value), (Kind::Reg, 255) | (Kind::Ureg, 63))
 }
 
-/// PT or UPT, not negated: the always-true predicate (\`sass._is_pt\`).
+/// PT or UPT, not negated: the always-true predicate (`sass._is_pt`).
 pub const fn is_pt(op: &Operand) -> bool {
     matches!(op.kind, Kind::Pred | Kind::Upred) && op.value == 7 && !op.not
 }
@@ -383,7 +383,7 @@ pub struct Instruction {
     pub name: &'static str,
     mods: [&'static str; MAX_MODS],
     mod_count: u8,
-    /// The predicate the instruction runs under, \`None\` when it always runs.
+    /// The predicate the instruction runs under, `None` when it always runs.
     pub guard: Option<Operand>,
     operands: [Operand; MAX_OPERANDS],
     operand_count: u8,
@@ -396,8 +396,8 @@ pub struct Instruction {
 }
 
 impl Instruction {
-    /// An instruction with these modifiers and operands; \`address\`, \`opcode\` and \`guard\` are
-    /// filled in by \`decode\`. Panics past \`MAX_MODS\` or \`MAX_OPERANDS\`.
+    /// An instruction with these modifiers and operands; `address`, `opcode` and `guard` are
+    /// filled in by `decode`. Panics past `MAX_MODS` or `MAX_OPERANDS`.
     pub fn new(name: &'static str, mods: &[&'static str], operands: &[Operand]) -> Self {
         let mut ins = Self {
             address: 0,
@@ -417,7 +417,7 @@ impl Instruction {
         ins
     }
 
-    /// The modifiers in their fixed positions, empty ones included; \`text()\` skips the empty ones.
+    /// The modifiers in their fixed positions, empty ones included; `text()` skips the empty ones.
     pub fn mods(&self) -> &[&'static str] {
         &self.mods[..self.mod_count as usize]
     }
@@ -432,7 +432,7 @@ impl Instruction {
         &mut self.operands[..self.operand_count as usize]
     }
 
-    /// The instruction as nvdisasm prints it (\`Instruction.text\`), such as
+    /// The instruction as nvdisasm prints it (`Instruction.text`), such as
     /// "@!P0 FFMA.FTZ R1, R2, R3, R4".
     pub fn text(&self) -> String {
         let mut out = String::with_capacity(64);
@@ -440,7 +440,7 @@ impl Instruction {
         out
     }
 
-    /// Append \`text()\` to \`out\`.
+    /// Append `text()` to `out`.
     pub fn write_text(&self, out: &mut String) {
         let start = out.len();
         if let Some(guard) = &self.guard {
@@ -476,7 +476,7 @@ impl Instruction {
     }
 }
 
-/// An integer as Python's \`_hex\` and \`{v:#x}\` print it: "0x1f", or "-0x1f" below zero.
+/// An integer as Python's `_hex` and `{v:#x}` print it: "0x1f", or "-0x1f" below zero.
 fn write_hex(out: &mut String, v: i64) {
     if v < 0 {
         out.push('-');
@@ -491,7 +491,7 @@ struct Digits {
 }
 
 impl Digits {
-    /// The value as Rust's \`{:.N$e}\` prints it, such as "-1.50e-7".
+    /// The value as Rust's `{:.N$e}` prints it, such as "-1.50e-7".
     fn exp(value: f64, precision: usize) -> Self {
         let mut d = Self {
             buf: [0; 48],
@@ -531,9 +531,9 @@ fn write_exponent(out: &mut String, exp: &str) {
     out.push_str(digits);
 }
 
-/// A 32-bit float, given by its bits, as nvdisasm prints it (\`sass._f32\`): Python's \`%.20g\`,
-/// or \`%.20e\` from 1e10 up; infinities and NaNs as "+INF ", "-QNAN " and such, with the
-/// trailing space nvdisasm prints (\`Instruction.text\` strips it at the end of a line).
+/// A 32-bit float, given by its bits, as nvdisasm prints it (`sass._f32`): Python's `%.20g`,
+/// or `%.20e` from 1e10 up; infinities and NaNs as "+INF ", "-QNAN " and such, with the
+/// trailing space nvdisasm prints (`Instruction.text` strips it at the end of a line).
 fn write_f32(out: &mut String, bits: u32) {
     let f = f32::from_bits(bits);
     let negative = bits >> 31 != 0;
@@ -562,7 +562,7 @@ fn write_f32(out: &mut String, bits: u32) {
     }
 }
 
-/// Python's \`%.20g\`: 20 significant digits, in fixed notation for exponents -4 to 19 and in
+/// Python's `%.20g`: 20 significant digits, in fixed notation for exponents -4 to 19 and in
 /// exponent notation otherwise, with trailing zeros and a trailing point removed.
 fn write_g20(out: &mut String, v: f64) {
     // Round to 20 significant digits once (ties to even, as Python does), then lay them out.
@@ -608,8 +608,8 @@ fn write_g20(out: &mut String, v: f64) {
     }
 }
 
-/// A 16-bit float, given by its bits, as nvdisasm prints it (\`sass._f16\`): widened to 32 bits
-/// and printed by \`write_f32\`. NaNs keep their sign and their quiet bit.
+/// A 16-bit float, given by its bits, as nvdisasm prints it (`sass._f16`): widened to 32 bits
+/// and printed by `write_f32`. NaNs keep their sign and their quiet bit.
 fn write_f16(out: &mut String, h: u16) {
     write_f32(out, f16_to_f32_bits(h));
 }
@@ -635,7 +635,7 @@ const fn f16_to_f32_bits(h: u16) -> u32 {
 // ---------------------------------------------------------------------------
 // Field access
 
-/// The bit number given for a flag an encoding doesn't have: \`Bits::flag\` reads it as clear.
+/// The bit number given for a flag an encoding doesn't have: `Bits::flag` reads it as clear.
 const NO: u32 = 255;
 
 /// A 128-bit instruction word with field accessors, and the address it was read at.
@@ -646,19 +646,19 @@ struct Bits {
 }
 
 impl Bits {
-    /// The unsigned field of \`width\` bits from bit \`start\`.
+    /// The unsigned field of `width` bits from bit `start`.
     #[inline]
     const fn f(&self, start: u32, width: u32) -> u64 {
         ((self.w >> start) & ((1 << width) - 1)) as u64
     }
 
-    /// Bit \`bit\`.
+    /// Bit `bit`.
     #[inline]
     const fn b(&self, bit: u32) -> bool {
         (self.w >> bit) & 1 != 0
     }
 
-    /// The two's complement field of \`width\` bits from bit \`start\`.
+    /// The two's complement field of `width` bits from bit `start`.
     #[inline]
     const fn s(&self, start: u32, width: u32) -> i64 {
         let v = self.f(start, width) as i64;
@@ -669,7 +669,7 @@ impl Bits {
         }
     }
 
-    /// The flag at bit \`bit\`, clear for \`NO\`.
+    /// The flag at bit `bit`, clear for `NO`.
     #[inline]
     const fn flag(&self, bit: u32) -> bool {
         bit != NO && self.b(bit)
@@ -687,14 +687,14 @@ impl Bits {
         self.f(9, 3)
     }
 
-    /// The general register at bit \`start\`, with no flags.
+    /// The general register at bit `start`, with no flags.
     #[inline]
     const fn reg(&self, start: u32) -> Operand {
         Operand::new(Kind::Reg, self.f(start, 8) as i64)
     }
 
-    /// The general register at bit \`start\` with its negate, absolute-value and reuse flags at
-    /// these bits (\`NO\` for one it doesn't have).
+    /// The general register at bit `start` with its negate, absolute-value and reuse flags at
+    /// these bits (`NO` for one it doesn't have).
     #[inline]
     const fn reg_with(&self, start: u32, neg: u32, abs: u32, reuse: u32) -> Operand {
         let mut op = self.reg(start);
@@ -704,13 +704,13 @@ impl Bits {
         op
     }
 
-    /// The uniform register at bit \`start\` (6 bits), with no flags.
+    /// The uniform register at bit `start` (6 bits), with no flags.
     #[inline]
     const fn ureg(&self, start: u32) -> Operand {
         Operand::new(Kind::Ureg, self.f(start, 6) as i64)
     }
 
-    /// The uniform register at bit \`start\` with its negate and absolute-value flags.
+    /// The uniform register at bit `start` with its negate and absolute-value flags.
     #[inline]
     const fn ureg_with(&self, start: u32, neg: u32, abs: u32) -> Operand {
         let mut op = self.ureg(start);
@@ -719,19 +719,19 @@ impl Bits {
         op
     }
 
-    /// The predicate at bit \`start\`, negated when bit \`not_bit\` is set.
+    /// The predicate at bit `start`, negated when bit `not_bit` is set.
     #[inline]
     const fn pred(&self, start: u32, not_bit: u32) -> Operand {
         self.pred_of(Kind::Pred, start, not_bit)
     }
 
-    /// The uniform predicate at bit \`start\`, negated when bit \`not_bit\` is set.
+    /// The uniform predicate at bit `start`, negated when bit `not_bit` is set.
     #[inline]
     const fn upred(&self, start: u32, not_bit: u32) -> Operand {
         self.pred_of(Kind::Upred, start, not_bit)
     }
 
-    /// A uniform predicate when \`uniform\`, else a predicate.
+    /// A uniform predicate when `uniform`, else a predicate.
     #[inline]
     const fn pr(&self, uniform: bool, start: u32, not_bit: u32) -> Operand {
         self.pred_of(
@@ -777,7 +777,7 @@ impl Bits {
         Operand::new(Kind::Fimm, self.f(32, 32) as i64)
     }
 
-    /// The float immediate when \`is_float\`, else the unsigned integer one.
+    /// The float immediate when `is_float`, else the unsigned integer one.
     #[inline]
     const fn fimm_or_imm(&self, is_float: bool) -> Operand {
         if is_float {
@@ -787,7 +787,7 @@ impl Bits {
         }
     }
 
-    /// The guard predicate, bits 12 to 15, or \`None\` for an unconditional PT.
+    /// The guard predicate, bits 12 to 15, or `None` for an unconditional PT.
     #[inline]
     const fn guard(&self) -> Option<Operand> {
         let (idx, neg) = (self.f(12, 3), self.b(15));
@@ -800,13 +800,13 @@ impl Bits {
     }
 }
 
-/// \`text\` when \`set\`, else the empty modifier.
+/// `text` when `set`, else the empty modifier.
 #[inline]
 const fn when(set: bool, text: &'static str) -> &'static str {
     if set { text } else { "" }
 }
 
-/// \`op\` with its \`hidden\` flag set to \`hide\`.
+/// `op` with its `hidden` flag set to `hide`.
 #[inline]
 const fn hidden_if(mut op: Operand, hide: bool) -> Operand {
     op.hidden = hide;
@@ -838,7 +838,7 @@ const fn is_uniform(name: &str) -> bool {
     )
 }
 
-/// An instruction as a decoder returns it, before \`decode\` fills in its address, opcode and guard.
+/// An instruction as a decoder returns it, before `decode` fills in its address, opcode and guard.
 #[inline]
 fn ins(name: &'static str, mods: &[&'static str], operands: &[Operand]) -> Instruction {
     let mut ins = Instruction::new(name, mods, operands);
@@ -847,7 +847,7 @@ fn ins(name: &'static str, mods: &[&'static str], operands: &[Operand]) -> Instr
 }
 
 impl Instruction {
-    /// Appends an operand. Panics past \`MAX_OPERANDS\`.
+    /// Appends an operand. Panics past `MAX_OPERANDS`.
     #[inline]
     fn push(&mut self, op: Operand) {
         self.operands[self.operand_count as usize] = op;
@@ -976,7 +976,7 @@ fn src_bci(b: &Bits, signed: bool, uniform: bool) -> Result<(Operand, Operand)> 
     })
 }
 
-/// The predicate at \`start\` (no negation), hidden when it is PT.
+/// The predicate at `start` (no negation), hidden when it is PT.
 #[inline]
 const fn pred_hidden_pt(b: &Bits, uniform: bool, start: u32) -> Operand {
     let p = b.pr(uniform, start, NO);
@@ -2390,10 +2390,11 @@ pub fn decode(lo: u64, hi: u64, address: u32) -> Result<Instruction> {
     ins.address = address;
     ins.opcode = opcode;
     ins.guard = bits.guard();
-    if ins.uniform_guard {
-        if let Some(guard) = ins.guard.as_mut() {
-            guard.kind = Kind::Upred;
-        }
+    if ins.uniform_guard
+        && let Some(guard) = ins.guard.as_mut()
+    {
+        guard.kind = Kind::Upred;
     }
     Ok(ins)
 }
+
