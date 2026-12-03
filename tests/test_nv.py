@@ -153,6 +153,31 @@ def test_gpu_memory_is_created_mapped_and_signals_its_address_space():
     assert sync.signaled
 
 
+def test_gpu_memory_finds_the_mapping_of_an_address_among_many():
+    memory = gfx.GpuMemory()
+    handle = memory.create(0x1000_0000, 0x10_0000)
+    for i in reversed(range(100)):  # mapped out of order
+        memory.map(1, 0x100_0000 + i * 0x2000, 0x1000, handle, i * 0x1000)
+    assert memory.extent(1, 0x100_0000 + 37 * 0x2000 + 0x10) == (0x1000_0000 + 37 * 0x1000 + 0x10, 0x1000 - 0x10)
+    assert memory.cpu_address(1, 0x100_0000 + 99 * 0x2000) == 0x1000_0000 + 99 * 0x1000
+    assert memory.extent(1, 0x100_0000 + 37 * 0x2000 + 0x1000) is None  # the gap after it
+    assert memory.extent(1, 0xFF_FFFF) is None and memory.extent(2, 0x100_0000) is None
+    memory.destroy(handle)
+    assert memory.extent(1, 0x100_0000) is None
+
+
+def test_mapping_over_mapped_addresses_replaces_that_part_of_the_mapping():
+    memory = gfx.GpuMemory()
+    a, b = memory.create(0x1000_0000, 0x1_0000), memory.create(0x2000_0000, 0x1_0000)
+    memory.map(1, 0x10_0000, 0x4000, a, 0)
+    memory.map(1, 0x10_1000, 0x1000, b, 0)
+    assert memory.cpu_address(1, 0x10_0800) == 0x1000_0800
+    assert memory.extent(1, 0x10_1800) == (0x2000_0800, 0x800)
+    assert memory.extent(1, 0x10_2000) == (0x1000_2000, 0x2000)
+    memory.unmap(1, 0x10_0000, 0x4000)
+    assert memory.mappings[1] == {} and memory.extent(1, 0x10_1800) is None
+
+
 def test_gpu_memory_unmap_and_destroy_remove_mappings_and_signal():
     p = process()
     spaces = gfx.Session497(p)
