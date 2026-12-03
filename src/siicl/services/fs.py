@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import shutil
 import struct
 from pathlib import Path
@@ -15,10 +16,30 @@ def fs_result(description: int) -> int:
 
 RESULT_PATH_NOT_FOUND = fs_result(1)
 RESULT_PATH_ALREADY_EXISTS = fs_result(2)
+RESULT_DIRECTORY_NOT_EMPTY = fs_result(8)
 RESULT_TARGET_NOT_FOUND = fs_result(1002)
 RESULT_OUT_OF_RANGE = fs_result(3005)
 RESULT_INVALID_PATH = fs_result(6001)
-RESULT_DIRECTORY_NOT_EMPTY = fs_result(6201)
+# A file used against its open mode: written past its end without the append bit, read without the
+# read bit, written or resized without the write bit.
+RESULT_APPEND_NOT_PERMITTED = fs_result(6201)
+RESULT_READ_NOT_PERMITTED = fs_result(6202)
+RESULT_WRITE_NOT_PERMITTED = fs_result(6203)
+
+MODE_READ, MODE_WRITE, MODE_APPEND = 1, 2, 4
+
+
+def host_result(error: OSError) -> int | None:
+    """The FS result a console gives where the host file system raised `error`, or None for an error
+    siicl does not expect. A file where a folder is expected, or the other way round, is not found, as
+    the console looks a path up as the kind of entry the command works on."""
+    if isinstance(error, (FileNotFoundError, NotADirectoryError, IsADirectoryError)):
+        return RESULT_PATH_NOT_FOUND
+    if isinstance(error, FileExistsError):
+        return RESULT_PATH_ALREADY_EXISTS
+    if error.errno == errno.ENOTEMPTY:
+        return RESULT_DIRECTORY_NOT_EMPTY
+    return None
 
 
 class Storage(Service):
@@ -51,7 +72,8 @@ class Storage(Service):
 
 
 class File(Service):
-    """An IFile over a host file. Its mode is a bit set: 1 read, 2 write, 4 append (writes may grow it)."""
+    """An IFile over a host file. Its mode is a bit set: 1 read, 2 write, 4 append (writes may grow
+    it). A command the mode does not allow fails with the result a console gives."""
 
     name = "fs IFile"
 
@@ -59,33 +81,59 @@ class File(Service):
         super().__init__(process)
         self.path, self.mode, self.label = path, mode, label
 
+    def _run(self, action) -> int:
+        """Run action(), answering a host error with the FS result for it."""
+        try:
+            return action() or 0
+        except OSError as error:
+            if (result := host_result(error)) is None:
+                raise
+            return result
+
     @command(0)
     def Read(self, call: Call) -> int:
         """Arguments: an option word, then the offset and size; the data goes to a receive buffer and
         the reply holds the number of bytes read."""
         _, offset, size = call.args("I4xqq")
         out = call.out_buffer(0)
+        call.note(f"{self.label}, offset {offset:#x}, size {size:#x}")
+        if not self.mode & MODE_READ:
+            return RESULT_READ_NOT_PERMITTED
         if offset < 0 or size < 0:
             return RESULT_OUT_OF_RANGE
-        with self.path.open("rb") as f:
-            f.seek(offset)
-            data = f.read(min(size, out.size))
-        call.write(out, data)
-        call.note(f"{self.label}, offset {offset:#x}, size {size:#x}: {len(data):#x}")
-        call.push("q", len(data))
-        return 0
+
+        def read() -> int | None:
+            with self.path.open("rb") as f:
+                if offset > f.seek(0, 2):
+                    return RESULT_OUT_OF_RANGE
+                f.seek(offset)
+                data = f.read(min(size, out.size))
+            call.write(out, data)
+            call.note(f"read {len(data):#x}")
+            call.push("q", len(data))
+            return None
+
+        return self._run(read)
 
     @command(1)
     def Write(self, call: Call) -> int:
         _, offset, size = call.args("I4xqq")
         data = call.in_buffer(0)[: max(size, 0)]
         call.note(f"{self.label}, offset {offset:#x}, size {size:#x}")
+        if not self.mode & MODE_WRITE:
+            return RESULT_WRITE_NOT_PERMITTED
         if offset < 0 or size < 0:
             return RESULT_OUT_OF_RANGE
-        with self.path.open("r+b") as f:
-            f.seek(offset)
-            f.write(data)
-        return 0
+
+        def write() -> int | None:
+            with self.path.open("r+b") as f:
+                if offset + size > f.seek(0, 2) and not self.mode & MODE_APPEND:
+                    return RESULT_APPEND_NOT_PERMITTED
+                f.seek(offset)
+                f.write(data)
+            return None
+
+        return self._run(write)
 
     Flush = stub(2, "Flush")
 
@@ -93,14 +141,20 @@ class File(Service):
     def SetSize(self, call: Call) -> int:
         (size,) = call.args("q")
         call.note(f"{self.label}, {size:#x}")
-        with self.path.open("r+b") as f:
-            f.truncate(size)
-        return 0
+        if not self.mode & MODE_WRITE:
+            return RESULT_WRITE_NOT_PERMITTED
+        if size < 0:
+            return RESULT_OUT_OF_RANGE
+
+        def set_size() -> None:
+            with self.path.open("r+b") as f:
+                f.truncate(size)
+
+        return self._run(set_size)
 
     @command(4)
     def GetSize(self, call: Call) -> int:
-        call.push("q", self.path.stat().st_size)
-        return 0
+        return self._run(lambda: call.push("q", self.path.stat().st_size))
 
 
 class Directory(Service):
@@ -169,14 +223,10 @@ class FileSystem(Service):
             return RESULT_INVALID_PATH
         try:
             return action(*(path for path, _ in targets)) or 0
-        except FileNotFoundError:
-            return RESULT_PATH_NOT_FOUND
-        except FileExistsError:
-            return RESULT_PATH_ALREADY_EXISTS
         except OSError as error:
-            if error.errno == 39:  # ENOTEMPTY
-                return RESULT_DIRECTORY_NOT_EMPTY
-            raise
+            if (result := host_result(error)) is None:
+                raise
+            return result
 
     @command(0)
     def CreateFile(self, call: Call) -> int:

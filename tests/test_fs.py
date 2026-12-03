@@ -208,3 +208,64 @@ def test_a_commit_a_run_stopped_in_the_middle_leaves_the_last_commit_that_finish
     assert (store / "a.bin").read_bytes() == b"third"
     assert sorted(f.name for f in p.save_store.iterdir()) == [save_key()]
 
+
+def test_a_file_is_used_only_as_its_open_mode_allows(tmp_path):
+    p = process()
+    p.save_root = tmp_path
+    save = Requests(p, opened(p, open_save(p)[1]))
+    path = save.session.obj.root / "a.bin"
+    path.write_bytes(b"12345678")
+    data = save.base + 0x1000
+    p.cpu.write(data, b"abcd")
+
+    def file(mode):
+        return Requests(p, opened(p, save(8, struct.pack("<I", mode), "/a.bin")[1]))
+
+    def read(f, offset, size=4):
+        return response(f(0, struct.pack("<I4xqq", 0, offset, size), receives=[ipc.Buffer(data + 0x100, 4)])[1])[0]
+
+    def write(f, offset, size=4):
+        return response(f(1, struct.pack("<I4xqq", 0, offset, size), sends=[ipc.Buffer(data, size)])[1])[0]
+
+    def set_size(f, size):
+        return response(f(3, struct.pack("<q", size))[1])[0]
+
+    reader = file(fs.MODE_READ)
+    assert write(reader, 0) == fs.RESULT_WRITE_NOT_PERMITTED
+    assert set_size(reader, 2) == fs.RESULT_WRITE_NOT_PERMITTED
+    assert read(reader, 4) == 0 and read(reader, 8) == 0  # at the end: nothing to read
+    assert read(reader, 9) == fs.RESULT_OUT_OF_RANGE
+    writer = file(fs.MODE_WRITE)
+    assert read(writer, 0) == fs.RESULT_READ_NOT_PERMITTED
+    assert write(writer, 4) == 0
+    assert write(writer, 6) == fs.RESULT_APPEND_NOT_PERMITTED  # it would grow the file
+    assert set_size(writer, -1) == fs.RESULT_OUT_OF_RANGE
+    assert path.read_bytes() == b"1234abcd"
+    appender = file(fs.MODE_WRITE | fs.MODE_APPEND)
+    assert write(appender, 6) == 0 and path.read_bytes() == b"1234ababcd"
+    assert set_size(appender, 2) == 0 and path.read_bytes() == b"12"
+
+
+def test_host_errors_are_answered_with_the_results_a_console_gives(tmp_path):
+    p = process()
+    p.save_root = tmp_path
+    save = Requests(p, opened(p, open_save(p)[1]))
+    root = save.session.obj.root
+    (root / "dir").mkdir()
+    (root / "dir" / "inner.bin").write_bytes(b"x")
+    (root / "a.bin").write_bytes(b"1234")
+
+    assert response(save(1, b"", "/dir")[1])[0] == fs.RESULT_PATH_NOT_FOUND  # DeleteFile of a folder
+    assert response(save(3, b"", "/a.bin")[1])[0] == fs.RESULT_PATH_NOT_FOUND  # DeleteDirectory of a file
+    assert response(save(4, b"", "/a.bin")[1])[0] == fs.RESULT_PATH_NOT_FOUND
+    assert response(save(13, b"", "/a.bin")[1])[0] == fs.RESULT_PATH_NOT_FOUND
+    assert response(save(2, b"", "/a.bin/sub")[1])[0] == fs.RESULT_PATH_NOT_FOUND  # a folder in a file
+    assert response(save(0, struct.pack("<I4xq", 0, 4), "/dir")[1])[0] == fs.RESULT_PATH_ALREADY_EXISTS
+    assert response(save(3, b"", "/dir")[1])[0] == fs.RESULT_DIRECTORY_NOT_EMPTY
+
+    file = Requests(p, opened(p, save(8, struct.pack("<I", 3), "/a.bin")[1]))
+    (root / "a.bin").unlink()  # gone from under the open file
+    assert response(file(4)[1])[0] == fs.RESULT_PATH_NOT_FOUND
+    data = save.base + 0x1000
+    _, msg = file(0, struct.pack("<I4xqq", 0, 0, 4), receives=[ipc.Buffer(data, 4)])
+    assert response(msg)[0] == fs.RESULT_PATH_NOT_FOUND
