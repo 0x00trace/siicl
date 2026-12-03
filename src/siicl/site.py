@@ -443,7 +443,8 @@ def describe_page(data: dict) -> tuple[str, str]:
     done = sum(s["status"] == roadmap.DONE for s in stages)
     title = f"SIICL: {current['name']}"
     description = (
-        f"Progress of SIICL, a Switch 2 compatibility layer for Linux. Now on milestone {current['number']}: "
+        "Progress of SIICL, a Switch 2 compatibility layer for Linux and Windows. "
+        f"Now on milestone {current['number']}: "
         f"{current['name']}. The roadmap has {len(milestones)} milestones, numbered from {milestones[0]['number']}, "
         f"and {done} of {len(stages)} stages are done."
     )

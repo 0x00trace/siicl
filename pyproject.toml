@@ -1,7 +1,7 @@
 [project]
 name = "siicl"
 version = "0.1.0"
-description = "Research tools toward a Switch 2 compatibility layer for Linux"
+description = "Research tools toward a Switch 2 compatibility layer for Linux and Windows"
 readme = "README.md"
 license = "GPL-2.0-or-later"
 license-files = ["LICENSE"]

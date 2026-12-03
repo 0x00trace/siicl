@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="508" viewBox="0 0 880 508" role="img" aria-labelledby="title desc">
   <title id="title">Roadmap to parity with the console</title>
-  <desc id="desc">12 of 37 stages done. In progress: milestone 1, stage 5 (GPU commands and the first frame); milestone 2, stage 1 (Graphics shaders); milestone 2, stage 2 (Textures and surfaces); milestone 2, stage 3 (The 3D engine); milestone 2, stage 4 (Presentation); milestone 3, stage 1 (Input); milestone 3, stage 2 (Save data). Milestone 0, Groundwork: 5 of 5 stages done. Milestone 1, The first frame: 4 of 5 stages done, 1 in progress. Milestone 2, The title screen: 0 of 5 stages done, 4 in progress. Milestone 3, In game: 0 of 5 stages done, 2 in progress. Milestone 4, Real time: 3 of 6 stages done. Milestone 5, The whole game: 0 of 5 stages done. Milestone 6, Parity with the console: 0 of 6 stages done.</desc>
+  <desc id="desc">12 of 38 stages done. In progress: milestone 1, stage 5 (GPU commands and the first frame); milestone 2, stage 1 (Graphics shaders); milestone 2, stage 2 (Textures and surfaces); milestone 2, stage 3 (The 3D engine); milestone 2, stage 4 (Presentation); milestone 3, stage 1 (Input); milestone 3, stage 2 (Save data). Milestone 0, Groundwork: 5 of 5 stages done. Milestone 1, The first frame: 4 of 5 stages done, 1 in progress. Milestone 2, The title screen: 0 of 5 stages done, 4 in progress. Milestone 3, In game: 0 of 5 stages done, 2 in progress. Milestone 4, Real time: 3 of 7 stages done. Milestone 5, The whole game: 0 of 5 stages done. Milestone 6, Parity with the console: 0 of 6 stages done.</desc>
   <style>
 svg { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
 .surface { fill: #ffffff; stroke: rgba(11, 11, 11, 0.10); }
@@ -23,7 +23,7 @@ svg { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
   </style>
   <rect class="surface" x="0.5" y="0.5" width="879" height="507" rx="8"/>
   <text x="24" y="40" class="ink" font-size="16" font-weight="600">Roadmap to parity with the console</text>
-  <text x="24" y="62" class="ink2" font-size="13">12 of 37 stages done. In progress: milestone 1, stage 5 (GPU commands and the first frame); milestone 2, stage 1 (Graphics shaders); milestone 2, stage 2 (Textures and surfaces); milestone 2, stage 3 (The 3D engine); milestone 2, stage 4 (Presentation); milestone 3, stage 1 (Input); milestone 3, stage 2 (Save data).</text>
+  <text x="24" y="62" class="ink2" font-size="13">12 of 38 stages done. In progress: milestone 1, stage 5 (GPU commands and the first frame); milestone 2, stage 1 (Graphics shaders); milestone 2, stage 2 (Textures and surfaces); milestone 2, stage 3 (The 3D engine); milestone 2, stage 4 (Presentation); milestone 3, stage 1 (Input); milestone 3, stage 2 (Save data).</text>
   <rect x="24" y="80" width="12" height="12" rx="3" class="done"/>
   <text x="42" y="90.5" class="ink2" font-size="12">Done</text>
   <rect x="89" y="80" width="12" height="12" rx="3" class="progress"/>
@@ -149,35 +149,40 @@ svg { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
   <text x="44" y="362.5" class="ink" font-size="13" font-weight="500">Real time</text>
   <g class="seg">
     <title>Milestone 4, stage 1: A C library for dynarmic. Done.</title>
-    <rect class="hit" x="267.0" y="342" width="82.3" height="32"/>
-    <rect class="mark done" x="268.0" y="346" width="80.3" height="24" rx="4"/>
+    <rect class="hit" x="267.0" y="342" width="70.6" height="32"/>
+    <rect class="mark done" x="268.0" y="346" width="68.6" height="24" rx="4"/>
   </g>
   <g class="seg">
     <title>Milestone 4, stage 2: The missing instructions. Done.</title>
-    <rect class="hit" x="349.3" y="342" width="82.3" height="32"/>
-    <rect class="mark done" x="350.3" y="346" width="80.3" height="24" rx="4"/>
+    <rect class="hit" x="337.6" y="342" width="70.6" height="32"/>
+    <rect class="mark done" x="338.6" y="346" width="68.6" height="24" rx="4"/>
   </g>
   <g class="seg">
     <title>Milestone 4, stage 3: The backend for siicl boot. Done.</title>
-    <rect class="hit" x="431.7" y="342" width="82.3" height="32"/>
-    <rect class="mark done" x="432.7" y="346" width="80.3" height="24" rx="4"/>
+    <rect class="hit" x="408.1" y="342" width="70.6" height="32"/>
+    <rect class="mark done" x="409.1" y="346" width="68.6" height="24" rx="4"/>
   </g>
   <g class="seg">
     <title>Milestone 4, stage 4: Parallel cores and real time. Planned.</title>
-    <rect class="hit" x="514.0" y="342" width="82.3" height="32"/>
-    <rect class="mark planned" x="515.0" y="346" width="80.3" height="24" rx="4"/>
+    <rect class="hit" x="478.7" y="342" width="70.6" height="32"/>
+    <rect class="mark planned" x="479.7" y="346" width="68.6" height="24" rx="4"/>
   </g>
   <g class="seg">
-    <title>Milestone 4, stage 5: GPU speed. Planned.</title>
-    <rect class="hit" x="596.3" y="342" width="82.3" height="32"/>
-    <rect class="mark planned" x="597.3" y="346" width="80.3" height="24" rx="4"/>
+    <title>Milestone 4, stage 5: Native Windows. Planned.</title>
+    <rect class="hit" x="549.3" y="342" width="70.6" height="32"/>
+    <rect class="mark planned" x="550.3" y="346" width="68.6" height="24" rx="4"/>
   </g>
   <g class="seg">
-    <title>Milestone 4, stage 6: Frame times. Planned.</title>
-    <rect class="hit" x="678.7" y="342" width="82.3" height="32"/>
-    <rect class="mark planned" x="679.7" y="346" width="80.3" height="24" rx="4"/>
+    <title>Milestone 4, stage 6: GPU speed. Planned.</title>
+    <rect class="hit" x="619.9" y="342" width="70.6" height="32"/>
+    <rect class="mark planned" x="620.9" y="346" width="68.6" height="24" rx="4"/>
   </g>
-  <text x="856" y="362.5" class="ink2 num" font-size="13" text-anchor="end">3 of 6</text>
+  <g class="seg">
+    <title>Milestone 4, stage 7: Frame times. Planned.</title>
+    <rect class="hit" x="690.4" y="342" width="70.6" height="32"/>
+    <rect class="mark planned" x="691.4" y="346" width="68.6" height="24" rx="4"/>
+  </g>
+  <text x="856" y="362.5" class="ink2 num" font-size="13" text-anchor="end">3 of 7</text>
   <text x="24" y="406.5" class="ink2 num" font-size="13">5</text>
   <text x="44" y="406.5" class="ink" font-size="13" font-weight="500">The whole game</text>
   <g class="seg">
