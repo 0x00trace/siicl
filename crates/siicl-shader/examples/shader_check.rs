@@ -31,8 +31,9 @@
 //!   Python has SPIR-V too, and count the failures.
 //! - `--write`: save the Rust SPIR-V of each mismatch as `rust/<n>.spv` in the folder.
 //!
-//! It exits with 1 when a case differs or a Rust module is invalid, and with 2 when it can't run. It
-//! writes no file through a link.
+//! It exits with 1 when a case differs or a Rust module is invalid, and with 2 when it can't run,
+//! when `spirv-val` can't run for `--validate`, or when it selects no case. It writes no file
+//! through a link.
 //!
 //! What it reads and writes is taken from a game dump, so it refuses a folder inside the
 //! repository.
@@ -129,27 +130,17 @@ fn cache_dir() -> Result<PathBuf, String> {
     Ok(base.join("siicl"))
 }
 
-/// The siicl source tree this example is built from, as `paths.project_root()` finds it: the
-/// first folder above it whose `pyproject.toml` names the project siicl. It needs no `.git`, so it
-/// finds the copy that `scripts/windows.sh` makes too.
-fn project_root() -> Option<PathBuf> {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .find_map(|dir| {
-            let pyproject = fs::read(dir.join("pyproject.toml")).ok()?;
-            String::from_utf8_lossy(&pyproject)
-                .contains("name = \"siicl\"")
-                .then(|| dir.to_path_buf())
-        })
+/// Whether `folder` is a SIICL source tree, a clone, worktree or copy (`paths.is_checkout`).
+fn is_checkout(folder: &Path) -> bool {
+    fs::read(folder.join("pyproject.toml"))
+        .is_ok_and(|pyproject| String::from_utf8_lossy(&pyproject).contains("name = \"siicl\""))
 }
 
-/// The folder, resolved, unless it is inside the source tree this example is built from.
+/// The folder, resolved, unless it is inside a SIICL checkout (`paths.ensure_outside_repo`): the one
+/// this example is built from, or any other, such as the main checkout around a worktree.
 fn outside_repo(dir: &Path) -> Result<PathBuf, String> {
     let resolved = fs::canonicalize(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
-    if let Some(root) = project_root()
-        && let Ok(root) = fs::canonicalize(root)
-        && resolved.starts_with(&root)
-    {
+    if let Some(root) = resolved.ancestors().find(|folder| is_checkout(folder)) {
         return Err(format!(
             "{} is inside the SIICL repository ({}). Output from a game dump must stay outside \
              the repository; choose another folder.",
@@ -604,7 +595,6 @@ fn check(options: &Options) -> Result<bool, String> {
     let mut groups: HashMap<String, (u64, u64)> = HashMap::new();
     let mut mismatches = String::new();
     let (mut validated, mut invalid) = (0u64, Vec::new());
-    let mut validate = options.validate;
     let mut out = BufWriter::new(io::stdout().lock());
     if options.write {
         let rust_dir = dir.join("rust");
@@ -654,7 +644,7 @@ fn check(options: &Options) -> Result<bool, String> {
         } else {
             tally.matches += 1;
         }
-        if validate
+        if options.validate
             && expected_spirv.is_some()
             && let Some(spirv) = &rust.spirv
         {
@@ -664,10 +654,7 @@ fn check(options: &Options) -> Result<bool, String> {
                     validated += 1;
                     invalid.push((case.n, text));
                 }
-                Err(err) => {
-                    let _ = writeln!(out, "spirv-val not run: {err}");
-                    validate = false;
-                }
+                Err(err) => return Err(format!("spirv-val could not run: {err}")),
             }
         }
         if options.only.is_some() {
@@ -680,13 +667,14 @@ fn check(options: &Options) -> Result<bool, String> {
             );
         }
     }
-    if let Some(n) = options.only
-        && tallies.is_empty()
-    {
-        return match &options.call {
-            Some(call) => Err(format!("no case {n} of call {call}")),
-            None => Err(format!("no case {n}")),
-        };
+    // A check of no cases would pass while comparing nothing.
+    if tallies.is_empty() {
+        return Err(match (options.only, &options.call) {
+            (Some(n), Some(call)) => format!("no case {n} of call {call}"),
+            (Some(n), None) => format!("no case {n}"),
+            (None, Some(call)) => format!("no case of call {call}"),
+            (None, None) => "the manifest has no cases".to_owned(),
+        });
     }
     summary(&mut out, &tallies, &groups);
     if options.validate {
