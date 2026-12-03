@@ -18,6 +18,7 @@ USER_NICKNAME = b"siicl"
 BSD_EBADF = 9
 BSD_EAGAIN = 11
 BSD_ENETUNREACH = 101
+POLLIN, POLLOUT, POLLNVAL = 0x1, 0x4, 0x20
 
 AF_INET = 2
 LOCALHOST = b"\x7f\0\0\1"
@@ -47,6 +48,7 @@ class _Socket:
     address: bytes = b"\0\0\0\0"
     port: int = 0  # 0 until the socket is bound
     pending: deque[_Socket] = field(default_factory=deque)  # connections that wait for Accept
+    connected: bool = False
 
 
 @dataclass
@@ -272,6 +274,32 @@ class Sockets(Service):
         call.push("ii", fd, 0)
         return 0
 
+    # An array of pollfd {i32 fd, i16 events, i16 revents} in an X buffer, written back with the revents to
+    # the C buffer. No data moves between siicl's sockets, so a socket is readable only while it listens
+    # with connections to accept, and writable once it is connected. Poll never waits: with nothing ready
+    # it answers 0 at once, as when the timeout runs out, so the caller polls again.
+    @command(6)
+    def Poll(self, call: Call) -> int:
+        nfds, timeout = call.args("Ii")
+        data = bytearray(call.in_buffer(0)[: nfds * 8])
+        sockets = self._state().sockets
+        ready, notes = 0, []
+        for offset in range(0, len(data) - 7, 8):
+            fd, events = struct.unpack_from("<ih", data, offset)
+            sock = sockets.get(fd)
+            if sock is None:
+                revents = POLLNVAL if fd >= 0 else 0
+            else:
+                revents = (POLLIN if sock.pending else 0) | (POLLOUT if sock.connected else 0)
+                revents &= events
+            struct.pack_into("<h", data, offset + 6, revents)
+            ready += revents != 0
+            notes.append(f"fd {fd} {events:#x}->{revents:#x}")
+        call.write(call.out_buffer(0), bytes(data))
+        call.note(f"{', '.join(notes)}, timeout {timeout}: {ready}")
+        call.push("ii", ready, 0)
+        return 0
+
     @command(12)
     def Accept(self, call: Call) -> int:
         fd = call.arg("i")
@@ -283,6 +311,7 @@ class Sockets(Service):
             return 0
         client = listener.pending.popleft()
         sock = _Socket(listener.domain, listener.type, listener.protocol, listener.address, listener.port)
+        sock.connected = True
         new_fd = self._state().add(sock)
         address = _sockaddr(client.address, client.port)
         call.write(call.out_buffer(0), address)
@@ -321,6 +350,7 @@ class Sockets(Service):
         if not sock.port:
             sock.address, sock.port = LOCALHOST, state.alloc_port()
         listener.pending.append(sock)
+        sock.connected = True
         call.note(f"fd {fd}, loopback port {listener.port}")
         call.push("ii", 0, 0)
         return 0

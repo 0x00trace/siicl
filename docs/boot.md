@@ -119,7 +119,7 @@ Services so far, each with the commands the sample has used:
 | `time:u`, `time:a`, `time:s` | Clocks that start at 2026-01-01 00:00:00 UTC, a UTC time zone, and the time shared memory |
 | `fsp-srv` | The game's romfs, as a RomFS image built from the NUP container. Save data, as a folder `save` next to the boot log that each boot empties, so every boot starts as a console that has never run the game: OpenSaveDataFileSystem creates a folder for each save and answers a file system whose files, folders and listings are the folder's |
 | `nifm:u` | Network requests, which fail: siicl has no network |
-| `bsd:u`, `bsd:s` | Socket clients register. Sockets connect only to each other, through loopback: Socket, Bind, Listen, Connect, Accept, GetSockName and Close |
+| `bsd:u`, `bsd:s` | Socket clients register. Sockets connect only to each other, through loopback: Socket, Bind, Listen, Connect, Accept, GetSockName, Poll and Close. Poll never waits: a socket is readable while it listens with connections to accept, and writable once connected |
 | `acc:u0` | One user account |
 | `csrng` | Random bytes, made from a fixed seed so that every run is the same |
 | `ssl`, `ssl:s` | TLS: the game sets the interface version and makes no connection |
@@ -195,6 +195,7 @@ The display session from 305:
 - Command 31 takes a u32 and returns an event, which the game resets.
 - Command 101 takes a display name ("default") and a u32.
 - Command 263 takes a display name ("default") and returns a result.
+- Commands 269 and 265 take a display name and a u32, an id the client allocates from a bitmap and frees again when the result is an error. The client has just fetched command 31's event for the same id. The SDK sends them when the game first asks for the display's largest buffer resolution and reads only the result, so they look like subscriptions to changes of the display's properties. siicl accepts them.
 - Command 201 creates a layer: the client's layer handle (a u64) and two ids that the client allocates. It later drains the layer's events by the second id.
 - Command 212 takes the layer handle and returns a u64, the bitmask of the layer's free frame slots. Before the client draws a frame it takes the lowest set bit that it doesn't hold already. While the mask has none, it waits up to a second on the event of command 11 and asks again, so an answer of 0 keeps the game from drawing. siicl queues no frames and answers four free slots; how many the console has is unknown. The command that presents a frame gives the slot back and returns the new mask; siicl doesn't have it yet.
 - Command 251 attaches the layer to an endpoint, named in 8 bytes.

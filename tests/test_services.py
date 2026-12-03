@@ -365,6 +365,17 @@ def test_the_display_session_creates_and_attaches_a_layer():
     assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
 
 
+def test_the_display_session_accepts_watches_of_display_properties():
+    from siicl.services import gfx
+
+    p = process()
+    session = services.Session(gfx.DisplaySession(p))
+    for command in (269, 265):
+        text, _ = send(p, session, tipc(command, b"default\0" + struct.pack("<I", 4)))
+        assert text == f"vi2 session command {command} (watch display)('default', id 4)"
+        assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
+
+
 def test_the_display_session_reserves_timestamp_recorders():
     from siicl.services import gfx
 
@@ -462,6 +473,23 @@ def test_bsd_sockets_connect_only_through_the_loopback():
     assert struct.unpack_from("<ii", out) == (0, 0)
     assert text == f"bsd Connect(fd {client}, loopback port {port})"
 
+    def poll(*fds):
+        pollfds = b"".join(struct.pack("<ihh", fd, net.POLLIN | net.POLLOUT, 0) for fd in fds)
+        p.cpu.write(buffer, pollfds)
+        out_address = buffer + 0x40
+        request = cmif(
+            6,
+            struct.pack("<Ii", len(fds), 0),
+            statics=[ipc.Buffer(buffer, len(pollfds))],
+            receive_list=[ipc.Buffer(out_address, len(pollfds))],
+        )
+        _, msg = send(p, session, request)
+        ready, errno = struct.unpack_from("<ii", response(msg)[1])
+        revents = [struct.unpack_from("<h", p.cpu.read(out_address + 8 * i + 6, 2))[0] for i in range(len(fds))]
+        return ready, errno, revents
+
+    assert poll(server, client, 99) == (3, 0, [net.POLLIN, net.POLLOUT, net.POLLNVAL])
+
     _, out = call(12, struct.pack("<i", server))
     accepted, errno, size = struct.unpack_from("<iiI", out)
     assert accepted not in (-1, server, client) and errno == 0 and size == 16
@@ -469,6 +497,7 @@ def test_bsd_sockets_connect_only_through_the_loopback():
     assert peer[4:8] == bytes((127, 0, 0, 1)) and struct.unpack(">H", peer[2:4])[0] not in (0, port)
     call(16, struct.pack("<i", accepted))
     assert struct.unpack(">H", p.cpu.read(buffer + 2, 2))[0] == port
+    assert poll(server, accepted) == (1, 0, [0, net.POLLOUT])
 
     _, out = call(26, struct.pack("<i", server))
     assert struct.unpack_from("<ii", out) == (0, 0)
