@@ -349,7 +349,9 @@ class VulkanBackend:
         self.shaders: dict[tuple[int, bytes, str, int, bytes], Shader] = {}
         self.shader_counts: Counter[str] = Counter()
         self._lengths: dict[int, int] = {}  # bytes of the program last read at a GPU address
-        self._missing: dict[tuple[int, str], Shader] = {}  # programs whose end was not found, by address
+        # Programs whose end was not found, by address and kind: the bytes looked at (their length and hash)
+        # and the Shader that says why, kept until those bytes or the mapping after them change.
+        self._missing: dict[tuple[int, str], tuple[int, bytes, Shader]] = {}
         # Compute programs' translations, or why there is none, by GPU address, code hash and the
         # block size, shared memory size and registers the QMD gives them.
         self.computes: dict[tuple, translate.Translation | str] = {}
@@ -710,21 +712,24 @@ class VulkanBackend:
     def shader(self, program: drawstate.Program, clip_enable: int = 0xFF, constants: bytes = b"") -> Shader:
         """The translation of a program, made once for each GPU address and code (and, for vertex
         programs, user clip enables, and for programs with BRX, the jump tables in its constant buffer
-        1, `constants`)."""
+        1, `constants`). A program whose end is not found is looked for again at a later draw once the
+        memory it was looked for in changes, as the game may upload it there later."""
         address, kind = program.address, program.kind
         clips = clip_enable & 0xFF if kind == "vertex" else 0xFF
         length = self._lengths.get(address)
         if length is not None and (data := self._read_gpu(address, length)) is not None:
             if (found := self.shaders.get(self._key(address, data, kind, clips, constants))) is not None:
                 return found
-        if length is None and (found := self._missing.get((address, kind))) is not None:
-            return found
-        data = self._program(address)
-        if isinstance(data, str):
-            self.note(f"{kind} program at {address:#x}: {data}")
-            self.shader_counts[f"{kind} programs not found"] += 1
-            found = self._missing[address, kind] = Shader(kind, error=data)
-            return found
+        if (missing := self._missing.get((address, kind))) is not None and self._unchanged(address, *missing[:2]):
+            return missing[2]
+        data, error = self._scan(address)
+        if error is not None:
+            if (address, kind) not in self._missing:  # noted once, and looked up again at each draw
+                self.note(f"{kind} program at {address:#x}: {error}")
+                self.shader_counts[f"{kind} programs not found"] += 1
+            self._missing[address, kind] = (len(data), hashlib.sha1(data).digest(), Shader(kind, error=error))
+            return self._missing[address, kind][2]
+        self._missing.pop((address, kind), None)
         self._lengths[address] = len(data)
         key = self._key(address, data, kind, clips, constants)
         if (found := self.shaders.get(key)) is None:
@@ -749,12 +754,18 @@ class VulkanBackend:
     def _program(self, address: int, header: int = nvshader.SPH_SIZE) -> bytes | str:
         """The header (of `header` bytes) and code of the program at a GPU address, up to the BRA to
         itself after an EXIT that ends it, or why there is none."""
+        data, error = self._scan(address, header)
+        return data if error is None else error
+
+    def _scan(self, address: int, header: int = nvshader.SPH_SIZE) -> tuple[bytes, str | None]:
+        """The program at a GPU address (see _program) and None, or the bytes looked at for it and
+        why it has no end: the page after them is not mapped, or they reach MAX_PROGRAM bytes."""
         data, at, seen_exit = bytearray(), header, False
         while len(data) < header + MAX_PROGRAM:
             here = address + len(data)
             chunk = self._read_gpu(here, _PAGE - here % _PAGE)
             if chunk is None:
-                return "not mapped"
+                return bytes(data), "not mapped"
             data += chunk
             while at + nvshader.INSTRUCTION_SIZE <= len(data):
                 (lo,) = struct.unpack_from("<Q", data, at)
@@ -762,8 +773,17 @@ class VulkanBackend:
                 if nvshader.opcode(lo) == nvshader.OP_EXIT:
                     seen_exit = True
                 elif seen_exit and nvshader.is_branch_to_self(lo):
-                    return bytes(data[:at])
-        return f"no end in {MAX_PROGRAM:#x} bytes"
+                    return bytes(data[:at]), None
+        return bytes(data), f"no end in {MAX_PROGRAM:#x} bytes"
+
+    def _unchanged(self, address: int, size: int, digest: bytes) -> bool:
+        """Whether _scan at a GPU address would look at the same size bytes again and stop where it
+        stopped: they hash to digest, and the page after them is still unmapped when it was."""
+        data = self._read_gpu(address, size)
+        if data is None or hashlib.sha1(data).digest() != digest:
+            return False
+        here = address + size
+        return size >= nvshader.SPH_SIZE + MAX_PROGRAM or self._read_gpu(here, _PAGE - here % _PAGE) is None
 
     def _constant_buffer(self, state: drawstate.DrawState, program: drawstate.Program, bank: int) -> bytes:
         """The bytes of a constant buffer a program reads, zeros when it is not bound or not mapped."""

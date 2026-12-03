@@ -327,6 +327,28 @@ def test_a_program_that_cannot_be_translated_skips_its_draws_and_is_noted_once(r
     assert "pixel program at" in backend.summary()
 
 
+@pytest.mark.parametrize("size", [0x6000, 0x48000], ids=["not mapped", "no end"])
+def test_a_program_not_found_is_looked_for_again_once_its_memory_changes(size):
+    memory, read = quad_memory(size)
+    start = PIXEL_PROGRAM - MEMORY
+    pixel = bytes(memory[start : VERTICES - MEMORY])
+    memory[start : VERTICES - MEMORY] = bytes(len(pixel))  # not uploaded yet
+    reads = []
+    backend = gpuvk.VulkanBackend(object(), read=lambda a, n: reads.append(n) or read(a, n))
+    program = ds.Program(5, "pixel", PIXEL_PROGRAM, 4)
+    missing = backend.shader(program)
+    assert missing.error == ("not mapped" if size == 0x6000 else "no end in 0x40000 bytes")
+    reads.clear()
+    assert backend.shader(program) is missing  # the same memory: not looked through again
+    assert len(reads) <= 2
+
+    memory[start : start + len(pixel)] = pixel  # uploaded
+    found = backend.shader(program)
+    assert not found.error and backend.shader(program) is found
+    assert backend.shader_counts == {"pixel programs not found": 1, "pixel programs translated": 1}
+    assert sum("pixel program at" in text for text in backend.notes) == 1
+
+
 def test_descriptor_sets_are_moved_to_the_stage_set():
     shader = gpuvk.translate_program(pixel_header({0: 0xAA}, 0xF, 0) + program(*VARYING), "pixel")
     assert not shader.error and shader.targets[0] == 0xF
