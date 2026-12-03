@@ -32,7 +32,8 @@
 //! - `--write`: save the Rust SPIR-V of each mismatch as `rust/<n>.spv` in the folder.
 //!
 //! It exits with 1 when a case differs or a Rust module is invalid, and with 2 when it can't run,
-//! when `spirv-val` can't run for `--validate`, or when it selects no case. It writes no file
+//! when `spirv-val` can't run for `--validate`, when it selects no case, or when the manifest changes
+//! during the check. It writes no file
 //! through a link.
 //!
 //! What it reads and writes is taken from a game dump, so it refuses a folder inside the
@@ -108,23 +109,19 @@ fn options() -> Result<Options, String> {
 /// siicl's cache folder, as `paths.cache_dir()` finds it: `%LOCALAPPDATA%\siicl` on Windows,
 /// `$XDG_CACHE_HOME/siicl` or `~/.cache/siicl` elsewhere.
 fn cache_dir() -> Result<PathBuf, String> {
-    let (var, home, under) = if cfg!(windows) {
-        (
-            "LOCALAPPDATA",
-            "USERPROFILE",
-            ["AppData", "Local"].as_slice(),
-        )
+    let (var, under) = if cfg!(windows) {
+        ("LOCALAPPDATA", ["AppData", "Local"].as_slice())
     } else {
-        ("XDG_CACHE_HOME", "HOME", [".cache"].as_slice())
+        ("XDG_CACHE_HOME", [".cache"].as_slice())
     };
     let base = match env::var_os(var).filter(|v| !v.is_empty()) {
         Some(base) => PathBuf::from(base),
         None => {
-            let home = env::var_os(home)
-                .ok_or(format!("neither {var} nor {home} is set: name the folder"))?;
-            under
-                .iter()
-                .fold(PathBuf::from(home), |path, part| path.join(part))
+            // Python's Path.home(): HOME or USERPROFILE, else the account's own home folder.
+            let home = env::home_dir().ok_or(format!(
+                "{var} is not set and there is no home folder: name the folder"
+            ))?;
+            under.iter().fold(home, |path, part| path.join(part))
         }
     };
     Ok(base.join("siicl"))
@@ -681,6 +678,13 @@ fn check(options: &Options) -> Result<bool, String> {
             (None, Some(call)) => format!("no case of call {call}"),
             (None, None) => "the manifest has no cases".to_owned(),
         });
+    }
+    // An export into the folder during the check pairs this manifest with modules of another.
+    if fs::read_to_string(&manifest_path).ok().as_deref() != Some(manifest.as_str()) {
+        return Err(format!(
+            "{} changed during the check: run it again",
+            manifest_path.display()
+        ));
     }
     summary(&mut out, &tallies, &groups);
     if options.validate {
