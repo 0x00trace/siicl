@@ -7,8 +7,9 @@ from array import array
 import pytest
 
 from siicl import drawstate as ds
-from siicl import gpu, gpuvk, png, surfaces, translate, vk, vkdraw
+from siicl import gpu, gpucopy, gpuvk, png, surfaces, translate, vk, vkdraw
 from siicl import surfaces as s
+from siicl.gpfifo import INCREASING, header
 from tests.sassasm import bra_self, exit_, mov_imm, program, s2r, word
 from tests.test_drawstate import attribute, f
 from tests.test_gpu import COMPUTE, THREE_D, bind, qmd_words, write
@@ -639,6 +640,42 @@ def test_a_draw_whose_texture_pool_is_not_set_is_skipped(renderer):
     assert backend.counts["draws skipped: texture outside its pool"] == 1
 
 
+def test_the_trace_gives_the_state_of_a_draw_skipped(renderer, tmp_path, monkeypatch):
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
+    memory, read = texture_memory()
+    backend = gpuvk.VulkanBackend(renderer, read=read)
+    run(backend, *black_clear(), *quad_state(), *texture_state()[2:], *indexed_quad())
+    backend.trace.close()
+    assert (tmp_path / "trace.log").read_text(encoding="utf-8").splitlines()[1:] == [
+        "000002 f1 draws skipped: texture outside its pool count 6 x1",
+        f"       colors ['{ADDRESS:#x} A8B8G8R8 64x32 at {ADDRESS:#x}'] depth None "
+        "viewport (0.0, 0.0, 64.0, 32.0, 0.0, 1.0) scissor (0, 0, 64, 32) "
+        f"programs [('vertex', '{VERTEX_PROGRAM:#x}'), ('pixel', '{PIXEL_PROGRAM:#x}')]",
+    ]
+
+
+def test_the_trace_names_the_rendered_surface_a_copy_reads(renderer, tmp_path, monkeypatch):
+    """The guest memory of a surface the backend rendered doesn't hold what the GPU drew, so a copy
+    from it copies something else: the trace says which rendered surface a copy's ends are in."""
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
+    backend = gpuvk.VulkanBackend(renderer)
+    source, destination, pitch_copy = ADDRESS + 0x100, ADDRESS + 0x100_0000, 1 | 1 << 7 | 1 << 8
+    run(
+        backend,
+        *black_clear(),
+        [header(INCREASING, 2, 0, 1), gpucopy.COPY],
+        write(2, gpucopy.OFFSET_IN_UPPER, source >> 32, source & 0xFFFF_FFFF),
+        write(2, gpucopy.COPY_OFFSET_OUT_UPPER, destination >> 32, destination & 0xFFFF_FFFF),
+        write(2, gpucopy.COPY_LINE_LENGTH_IN, 64),
+        write(2, gpucopy.COPY_LAUNCH_DMA, pitch_copy),
+    )
+    backend.trace.close()
+    assert (tmp_path / "trace.log").read_text(encoding="utf-8").splitlines()[1:] == [
+        f"000002 f1 copy {source:#x} -> {destination:#x} length 64 lines 1 launch {pitch_copy:#x}: "
+        f"from {source:#x} in rendered {ADDRESS:#x} A8B8G8R8 64x32, to {destination:#x}"
+    ]
+
+
 def test_guest_transfers_follow_every_page_between_their_ends():
     """GPU pages 0x10000-0x12fff map to CPU 0x80000, 0x90000 and 0x82000: the ends of a transfer over
     all three look contiguous, and the middle page is somewhere else."""
@@ -823,9 +860,13 @@ COMPUTE_PROGRAM, PARAMS, CONSTANTS, LUT_TIC, LUT = (
 )
 
 
-def test_an_inline_qmd_launch_writes_a_3d_surface_into_guest_memory(renderer):
+@pytest.mark.parametrize("traced", [False, True])
+def test_an_inline_qmd_launch_writes_a_3d_surface_into_guest_memory(renderer, traced, tmp_path, monkeypatch):
     """A 4x4x4 RGBA16F surface (TIC entry 2) gets (x, y, z, c[3][0]) at each texel from a program
-    whose thread (x, y, z) stores there, launched as 2x1x1 blocks of 2x4x4 threads."""
+    whose thread (x, y, z) stores there, launched as 2x1x1 blocks of 2x4x4 threads. The trace gives
+    the launch, the program and the surface it stores to."""
+    if traced:
+        monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
     memory, read = guest(0x3000)
 
     def put(address, data):
@@ -870,6 +911,16 @@ def test_an_inline_qmd_launch_writes_a_3d_surface_into_guest_memory(renderer):
     texels = struct.unpack(f"<{4 * 64}e", linear[: 8 * 64])
     expected = [v for z in range(4) for y in range(4) for x in range(4) for v in (x, y, z, 0.25)]
     assert list(texels) == expected
+    if traced:
+        backend.trace.close()
+        assert (tmp_path / "trace.log").read_text(encoding="utf-8").splitlines() == [
+            f"000001 f1 dispatch: dispatches carried out, QMD at {PARAMS:#x} inline, program {COMPUTE_PROGRAM:#x} "
+            f"grid (2, 1, 1) block (2, 4, 4) constant buffers {{0: '256 bytes at {PARAMS:#x}', "
+            f"3: '16 bytes at {CONSTANTS:#x}'}}",
+            "       12 instructions, 0 not decoded; memory instructions {'SUST': 1}",
+            f"       image c[0][0x20] 3D channels 4: tic 2 {LUT:#x} R16_G16_B16_A16_FLOAT 4x4 depth 4 layers 1 "
+            "levels 1 type 2, 208/2048 bytes not zero",
+        ]
 
 
 TENSOR = struct.pack("<QQ", *word(0x83B, {}))  # an instruction siicl does not decode
@@ -916,9 +967,12 @@ def _half_header(address, width, height):
 
 
 @pytest.mark.parametrize("srgb", [False, True])
-def test_a_program_taken_for_an_upscale_is_carried_out_as_a_filtered_scaled_copy(renderer, srgb):
+def test_a_program_taken_for_an_upscale_is_carried_out_as_a_filtered_scaled_copy(renderer, srgb, tmp_path, monkeypatch):
     """A 4x2 RGBA16F texture (TIC entry 1) is copied into an 8x4 A8B8G8R8 image (TIC entry 2) with
-    bilinear filtering at each texel centre, and an sRGB image gets the values without encoding."""
+    bilinear filtering at each texel centre, and an sRGB image gets the values without encoding. With
+    the sRGB image the trace is on, and writes the copy's two images."""
+    if srgb:
+        monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
     memory, read = guest(0x4000)
     source_at, target_at = LUT, LUT + 0x1000
 
@@ -971,3 +1025,10 @@ def test_a_program_taken_for_an_upscale_is_carried_out_as_a_filtered_scaled_copy
 
     expected = [bilinear(x, y, c) for y in range(4) for x in range(8) for c in range(4)]
     assert max(abs(a - b) for a, b in zip(got, expected, strict=True)) <= 1, (list(got), expected)
+    if srgb:
+        backend.trace.close()
+        log = (tmp_path / "trace.log").read_text(encoding="utf-8")
+        assert f"\n       texture c[2][0x20] 2D: tic 1 {source_at:#x} R16_G16_B16_A16_FLOAT 4x2 depth 1 " in log
+        assert log.count(f"\n       scaled copy {source_at:#x} R16_G16_B16_A16_FLOAT 4x2 -> {target_at:#x} ") == 2
+        names = [path.name for path in tmp_path.glob("*.png")]
+        assert sum("-copy-source-" in name for name in names) == sum("-copy-target-" in name for name in names) == 2

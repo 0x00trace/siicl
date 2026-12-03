@@ -32,9 +32,9 @@ def write(subchannel, method, *values):
     return [header(INCREASING, subchannel, method, len(values)), *values]
 
 
-def run(*parts):
+def run(*parts, backend=None):
     memory = Memory()
-    executor = gpu.Executor(read=memory.read, write=memory.write)
+    executor = gpu.Executor(read=memory.read, write=memory.write, backend=backend or gpu.NullBackend())
     bind = []
     for subchannel, klass in enumerate((gpu.THREE_D, gpu.COMPUTE, gpucopy.INLINE, gpucopy.COPY)):
         bind += write(subchannel, 0, klass)
@@ -224,6 +224,28 @@ def test_the_copy_engine_copies_a_buffer():
     executor, memory, _ = run(inline(INLINE, 0, data), copy(0, 0x1000, len(data), PITCH_COPY))
     assert memory.at(0x1000, 100) == data and memory.at(0x1064, 4) == bytes(4)
     assert executor.counts["copy"] == 1
+
+
+class CopyWatcher(gpu.NullBackend):
+    """A backend that keeps the copies the copy engine launches, as the Vulkan one traces them."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.copies: list[tuple[int, ...]] = []
+
+    def copy_launched(self, source, target, count, lines, launch):
+        self.copies.append((source, target, count, lines, launch))
+
+
+def test_a_backend_that_traces_copies_is_told_of_each_copy_launched():
+    watcher, multi_line = CopyWatcher(), PITCH_COPY | 1 << 9
+    run(
+        copy(0, 0x1000, 100, PITCH_COPY),
+        copy(0, 0x2000, 8, multi_line, lines=4, pitch_in=16, pitch_out=8),
+        copy(0, 0x3000, 4, 0),  # no data transfer: not a copy
+        backend=watcher,
+    )
+    assert watcher.copies == [(BASE, BASE + 0x1000, 100, 1, PITCH_COPY), (BASE, BASE + 0x2000, 8, 4, multi_line)]
 
 
 def test_the_copy_engine_copies_lines_between_pitches():

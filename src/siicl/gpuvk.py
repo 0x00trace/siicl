@@ -371,6 +371,10 @@ def _describe(desc: SurfaceDesc) -> str:
     return f"{desc.address:#x} {desc.format.name} {desc.width}x{desc.height}"
 
 
+def _nonzero(data: bytes) -> str:
+    return f"{len(data) - data.count(0)}/{len(data)} bytes not zero"
+
+
 class SurfaceCache:
     """The surfaces the backend has written, by the CPU address of their memory, with the order of
     the writes, so a present can find which of the window images was rendered last."""
@@ -439,7 +443,15 @@ class VulkanBackend:
         self.texture_counts: Counter[str] = Counter()  # formats of the textures uploaded, and failures
         self.epoch = 0  # presents so far: textures are compared with guest memory once in each
         self.trace = gputrace.Trace.from_environment(self.renderer)  # a debugging trace, when asked for
-        self._sampled: list[str] = []  # for the trace: the textures of the draw being prepared
+        # For the trace: the textures, the state and the constant buffers of the draw being prepared,
+        # what the dispatch being carried out substituted, the guest memory of each texture when it
+        # was last read, and a summary of each compute program by its hash.
+        self._sampled: list[str] = []
+        self._draw_state = ""
+        self._cbuf_notes: list[str] = []
+        self._dispatch_note = ""
+        self._memory_notes: dict[tuple[int, bytes], str] = {}
+        self._programs_seen: dict[bytes, tuple[str, list, dict]] = {}
 
     def close(self) -> None:
         if self.trace is not None:
@@ -474,15 +486,170 @@ class VulkanBackend:
                 lambda d, r, n: renderer.clear_depth_stencil(d, depth, stencil, r, layer=n, aspects=aspects),
             )
 
+    # -- the debugging trace (siicl.gputrace)
+
+    def _in_rendered(self, cpu: int) -> str:
+        """For the trace: the rendered surface whose memory holds a CPU address, if any. Its guest
+        memory doesn't hold what the GPU drew."""
+        for _, desc in self.cache.surfaces.values():
+            if desc.address <= cpu < desc.address + surfaces.surface_size(desc):
+                return f" in rendered {_describe(desc)}"
+        return ""
+
+    def copy_launched(self, source: int, target: int, count: int, lines: int, launch: int) -> None:
+        """The copy engine launched a copy (siicl.gpucopy.copy): the trace names its GPU addresses,
+        the memory they map to and the rendered surfaces that memory is in."""
+        if self.trace is None or not self.trace.active:
+            return
+        ends = []
+        for end, address in (("from", source), ("to", target)):
+            cpu = self.resolve(address)
+            ends.append(f"{end} " + ("unmapped memory" if cpu is None else f"{cpu:#x}{self._in_rendered(cpu)}"))
+        self.trace.line(
+            f"copy {source:#x} -> {target:#x} length {count} lines {lines} launch {launch:#x}: {', '.join(ends)}"
+        )
+
+    def _describe_tic(self, pool: int, limit: int, tic: int) -> str:
+        """For the trace: entry tic of a texture header pool, the surface it describes, and whether
+        the backend rendered that surface or, in the presents with images, how much of its memory is
+        not zero."""
+        if not pool or tic > limit:
+            return f"tic {tic} outside its pool"
+        raw = self._read_gpu(pool + 32 * tic, 32)
+        if raw is None:
+            return f"tic {tic} not mapped"
+        header = surfaces.TextureHeader.parse(raw)
+        try:
+            desc = header.desc()
+        except ValueError as err:
+            return f"tic {tic}: {err}"
+        text = (
+            f"tic {tic} {_describe(desc)} depth {desc.depth} layers {desc.layers} levels {desc.levels} "
+            f"type {header.texture_type}" + ("" if header.plausible else " (not plausible)")
+        )
+        cpu = self.resolve(desc.address)
+        if cpu is None:
+            return text + ", not mapped"
+        rendered = self.cache.find(cpu)
+        if rendered is not None:
+            return text + f", rendered as {_describe(rendered[1])} (write {rendered[0]})"
+        text += self._in_rendered(cpu)
+        if self.trace.images:  # reading the memory costs: only in the presents with images
+            data = self._read_gpu(desc.address, min(surfaces.surface_size(desc), 1 << 22))
+            text += ", memory not mapped" if data is None else f", {_nonzero(data)}"
+        return text
+
+    def _program_summary(self, code: bytes) -> tuple[str, list, dict]:
+        """For the trace: a compute program's instruction count and memory instructions, with the
+        textures (translate.textures) and images (translate.surfaces) it reads; kept by its hash."""
+        key = hashlib.sha1(code).digest()
+        if (found := self._programs_seen.get(key)) is not None:
+            return found
+        size, instructions, undecoded = nvshader.INSTRUCTION_SIZE, [], 0
+        for i in range(0, len(code) - size + 1, size):
+            try:
+                instructions.append(sass.decode(*struct.unpack_from("<QQ", code, i), i))
+            except Exception:  # noqa: BLE001 - counted: the trace reads what it can
+                undecoded += 1
+        text = f"{len(code) // size} instructions, {undecoded} not decoded"
+        try:
+            textures = translate.textures(instructions)
+        except Exception as err:  # noqa: BLE001 - the trace says why
+            textures, text = [], f"{text}; textures not found: {type(err).__name__}: {err}"
+        try:
+            images = translate.surfaces(instructions)
+        except Exception as err:  # noqa: BLE001 - the trace says why
+            images, text = {}, f"{text}; images not found: {type(err).__name__}: {err}"
+        memory = Counter(i.name for i in instructions if i.name in _GLOBAL_WRITES or i.name in ("LDG", "SULD", "SUST"))
+        if memory:
+            text += f"; memory instructions {dict(sorted(memory.items()))}"
+        found = self._programs_seen[key] = (text, textures, images)
+        return found
+
+    def _trace_dispatch(self, event: gpu.Dispatch, outcome: str) -> None:
+        """For the trace: a dispatch's outcome, its QMD's program and launch shape, and the texture
+        headers of the textures and images the program reads."""
+        note, self._dispatch_note = self._dispatch_note, ""
+        if not self.trace.active:
+            return
+        text = f"dispatch: {outcome}, QMD at {event.qmd_address:#x}" + (" inline" if event.inline else "")
+        if event.inline:
+            words = event.qmd
+        else:
+            raw = self._read_gpu(event.qmd_address, 0x100)
+            words = struct.unpack("<64I", raw) if raw is not None else ()
+        if len(words) < 64:
+            self.trace.line(f"{text}, QMD not mapped{note}")
+            return
+        qmd = gpu.Qmd.parse(tuple(words))
+        cbufs = {bank: f"{size} bytes at {address:#x}" for bank, (address, size) in sorted(qmd.cbufs.items())}
+        text += f", program {qmd.program:#x} grid {qmd.grid} block {qmd.block} constant buffers {cbufs}"
+        code = self._compute_code(qmd.program)
+        if isinstance(code, str):
+            self.trace.line(f"{text}\n       program {code}{note}")
+            return
+        summary, textures, images = self._program_summary(code)
+        text += f"\n       {summary}"
+        regs = event.regs or {}
+        pool, limit = (regs.get(TIC_POOL, 0) & 0xFF) << 32 | regs.get(TIC_POOL + 4, 0), regs.get(TIC_POOL + 8, 0)
+        banks: dict[int, bytes] = {}
+
+        def word(bank: int, offset: int) -> int:
+            if offset < 0:
+                return 0
+            if bank not in banks:
+                banks[bank] = (self._read_gpu(*qmd.cbufs[bank]) if bank in qmd.cbufs else None) or b""
+            return int.from_bytes(banks[bank][offset : offset + 4], "little")
+
+        for bank, offset, offset2, dim, shadow in textures:
+            tic = (word(bank, offset) | word(bank, offset2)) & 0xFFFFF
+            handle = f"c[{bank}][{offset:#x}]" + (f" | c[{bank}][{offset2:#x}]" if offset2 >= 0 else "")
+            compare = " compare" if shadow else ""
+            text += f"\n       texture {handle} {dim}{compare}: {self._describe_tic(pool, limit, tic)}"
+        for (bank, index), (dim, channels) in images.items():
+            tic = word(bank, 4 * index) & 0xFFFFF
+            text += f"\n       image c[{bank}][{4 * index:#x}] {dim} channels {channels}: "
+            text += self._describe_tic(pool, limit, tic)
+        self.trace.line(text + note)
+
+    def _describe_state(self, state: drawstate.DrawState) -> str:
+        """For the trace: the targets of a draw with the memory they map to, its first viewport and
+        scissor, and its programs."""
+
+        def target(desc: SurfaceDesc | None) -> str | None:
+            if desc is None:
+                return None
+            cpu = self.resolve(desc.address)
+            return f"{_describe(desc)} at " + ("unmapped memory" if cpu is None else f"{cpu:#x}")
+
+        return (
+            f"\n       colors {[target(d) for d in state.colors]} depth {target(state.depth)} "
+            f"viewport {state.viewports[0]} scissor {state.scissors[0]} "
+            f"programs {[(p.kind, hex(p.address)) for p in state.programs]}"
+        )
+
+    def _note_cbuf(
+        self, program: drawstate.Program, bank: int, bound: tuple[int, int] | None, data: bytes | None
+    ) -> None:
+        """For the trace, in the presents with images: a constant buffer a draw's program reads."""
+        if self.trace is None or not self.trace.images:
+            return
+        where = f"{bound[1]} bytes at {bound[0]:#x}" if bound is not None and bound[1] else "not bound"
+        what = "not mapped" if data is None else _nonzero(data)
+        self._cbuf_notes.append(f"{program.kind} program {program.address:#x} reads c[{bank}]: {where}, {what}")
+
     def draw(self, event: gpu.Draw) -> None:
-        self._sampled = []
+        self._sampled, self._draw_state, self._cbuf_notes = [], "", []
         try:
             outcome = self._draw(event)
         except (ValueError, vk.VulkanError) as err:
             self.note(f"a draw failed: {err}")
             outcome = f"draws that failed: {err}" if self.trace is not None else "draws that failed"
         if self.trace is not None and outcome != "draws":
-            self.trace.line(outcome)
+            self.trace.line(
+                outcome + f" count {event.count} x{event.instances}" + self._draw_state
+                + "".join(f"\n       texture: {text}" for text in self._sampled)
+            )  # fmt: skip
             outcome = outcome.partition(": ")[0] if outcome.startswith("draws that failed") else outcome
         self.counts[outcome] += 1
 
@@ -605,6 +772,8 @@ class VulkanBackend:
         if self.trace is not None:
             self._sampled.append(f"memory {_describe(desc)} levels {desc.levels} {header.swizzle}")
         if texture is not None and texture.epoch == self.epoch:
+            if self.trace is not None:
+                self._sampled[-1] += self._memory_notes.get(key, "")
             return texture.desc, components, stencil
         size = surfaces.surface_size(desc)
         if size > MAX_TEXTURE_BYTES:
@@ -614,6 +783,9 @@ class VulkanBackend:
         data = self._read_gpu(desc.address, size)
         if data is None:
             return "draws skipped: texture not mapped"
+        if self.trace is not None:
+            self._memory_notes[key] = f", {_nonzero(data)}"
+            self._sampled[-1] += self._memory_notes[key]
         crc = zlib.crc32(data)
         if texture is not None and texture.crc == crc:
             texture.epoch = self.epoch
@@ -639,6 +811,8 @@ class VulkanBackend:
         state = drawstate.decode(event.regs, event.topology, event.cbufs)
         for text in state.notes:
             self.note(text)
+        if self.trace is not None and self.trace.active:
+            self._draw_state = self._describe_state(state)
         if not state.raster:
             return "draws skipped: rasterizer off"
         if event.count == 0:
@@ -807,6 +981,7 @@ class VulkanBackend:
                 f"       blend {[astuple(b) for b in key.blend]} "
                 f"programs {[(p.kind, hex(p.address)) for p in state.programs]}"
                 + "".join(f"\n       texture {k}: {text}" for k, text in zip(textures, self._sampled, strict=False))
+                + "".join(f"\n       {text}" for text in self._cbuf_notes)
             )
         if raw is not None:
             self.renderer.draw(key, count=count, indices=packed, index_size=4, base_vertex=base - shift, **draw)
@@ -868,7 +1043,9 @@ class VulkanBackend:
     def _bank1(self, state: drawstate.DrawState, program: drawstate.Program) -> bytes:
         """The bytes of a program's constant buffer 1, empty when it is not bound or not mapped."""
         bound = state.cbufs.get(program.group, {}).get(1)
-        return (self._read_gpu(*bound) if bound is not None and bound[1] else None) or b""
+        data = self._read_gpu(*bound) if bound is not None and bound[1] else None
+        self._note_cbuf(program, 1, bound, data)
+        return data or b""
 
     def _program(self, address: int, header: int = nvshader.SPH_SIZE) -> bytes | str:
         """The header (of `header` bytes) and code of the program at a GPU address, up to the BRA to
@@ -908,6 +1085,7 @@ class VulkanBackend:
         """The bytes of a constant buffer a program reads, zeros when it is not bound or not mapped."""
         bound = state.cbufs.get(program.group, {}).get(bank)
         data = self._read_gpu(*bound) if bound is not None and bound[1] else None
+        self._note_cbuf(program, bank, bound, data)
         if data is None:
             self.note(f"{program.kind} programs read constant buffer {bank}, not bound or not mapped")
             return bytes(16)
@@ -976,18 +1154,28 @@ class VulkanBackend:
         except (ValueError, vk.VulkanError) as err:
             self.note(f"a dispatch failed: {err}")
             outcome = "dispatches that failed"
+        if self.trace is not None:
+            self._trace_dispatch(event, outcome)
         self.counts[outcome] += 1
+
+    def _compute_code(self, address: int) -> bytes | str:
+        """The code of the compute program at a GPU address, or why there is none. Its length is
+        kept, so that the next read of it is one transfer."""
+        length = self._compute_lengths.get(address)
+        code = self._read_gpu(address, length) if length is not None else None
+        if code is None:
+            code = self._program(address, header=0)
+            if isinstance(code, str):
+                return code
+            self._compute_lengths[address] = len(code)
+        return code
 
     def compute(self, qmd: gpu.Qmd) -> translate.Translation | ScaledCopy | str:
         """The translation of a compute program, made once for each GPU address, code and QMD
         shape, or why it is not run."""
-        length = self._compute_lengths.get(qmd.program)
-        code = self._read_gpu(qmd.program, length) if length is not None else None
-        if code is None:
-            code = self._program(qmd.program, header=0)
-            if isinstance(code, str):
-                return f"program {code}"
-            self._compute_lengths[qmd.program] = len(code)
+        code = self._compute_code(qmd.program)
+        if isinstance(code, str):
+            return f"program {code}"
         key = (qmd.program, hashlib.sha1(code).digest(), qmd.block, qmd.shared_size, qmd.registers)
         if (found := self.computes.get(key)) is None:
             found = self.computes[key] = translate_compute(code, qmd)
@@ -1107,6 +1295,10 @@ class VulkanBackend:
         except (ValueError, vk.VulkanError) as err:
             self.note(f"a scaled copy failed: {err}")
             return "dispatches that failed"
+        if self.trace is not None:
+            self._dispatch_note = f"\n       scaled copy {_describe(source)} -> {_describe(target)}"
+            self.trace.dump(source, "copy-source")
+            self.trace.dump(target, "copy-target")
         self.cache.wrote(target)
         for key in [key for key in self.textures if key[0] == target.address]:
             del self.textures[key]

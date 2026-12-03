@@ -42,6 +42,17 @@ def test_texels_can_be_thinned_and_a_format_not_decoded_gives_none():
     assert gputrace.texels(bytes(4), surface(0, 1, 1, signed), 1, 1, 1) is None
 
 
+def test_two_channel_16_bit_and_32_bit_depth_with_stencil_texels_are_decoded():
+    snorm = Format("RN16_GN16", surfaces.VK_R16G16_SNORM, 4)
+    assert gputrace.texels(struct.pack("<2h", 32767, -32767), surface(0, 1, 1, snorm), 1, 1, 1) == [(1.0, -1.0)]
+    unorm = Format("R16_G16", surfaces.VK_R16G16_UNORM, 4)
+    assert gputrace.texels(struct.pack("<2H", 0, 65535), surface(0, 1, 1, unorm), 1, 1, 1) == [(0.0, 1.0)]
+    # As the renderer reads the image back: the depth, then the stencil in the low byte of a word.
+    depth_stencil = Format("ZF32_X24S8", surfaces.VK_D32_SFLOAT_S8_UINT, 8)
+    data = struct.pack("<fIfI", 0.5, 51, 1.0, 255)
+    assert gputrace.texels(data, surface(0, 2, 1, depth_stencil), 2, 1, 1) == [(0.5, 0.2), (1.0, 1.0)]
+
+
 class FakeRenderer:
     def __init__(self, images):
         self.images = images
@@ -60,7 +71,7 @@ def test_the_trace_is_off_without_its_environment_variable(monkeypatch, tmp_path
     monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path / "trace"))
     monkeypatch.setenv("SIICL_GPU_TRACE_PRESENTS", "2-3")
     trace = gputrace.Trace.from_environment(FakeRenderer({}))
-    assert trace.presents == (2, 3) and not trace.images
+    assert trace.presents == ((2, 3),) and not trace.images
     trace.close()
     assert (tmp_path / "trace" / "trace.log").exists()
 
@@ -128,9 +139,10 @@ def test_a_target_is_written_when_a_pass_stops_writing_it_in_the_presents_asked_
     assert (tmp_path / "trace.log").read_text(encoding="utf-8").splitlines() == [
         "000001 f1 clear",
         "000002 f1 draw",
-        f"       {name} min/mean/max 0/0.75/1 0/0/0 0/0.25/1 0/0.75/1",
+        f"       {name} min/mean/max 0/0.75/1 0/0/0 0/0.25/1 0/0.75/1 centre 0/0.75/1 0/0/0 0/0.25/1 0/0.75/1",
         "000003 f1 draw",
-        "       000003-f1-target-2000-RGBA8-4x1.png min/mean/max 0/0/0 0/0/0 1/1/1 0/0/0",
+        "       000003-f1-target-2000-RGBA8-4x1.png min/mean/max 0/0/0 0/0/0 1/1/1 0/0/0 "
+        "centre 0/0/0 0/0/0 1/1/1 0/0/0",
         "000004 f1 present 1",
         "000005 f2 draw",
         "000006 f2 present 2",
@@ -145,3 +157,49 @@ def test_a_large_surface_is_written_with_every_nth_pixel(tmp_path):
     trace.close()
     (path,) = tmp_path.glob("*.png")
     assert path.read_bytes() == png.encode(gputrace.MAX_SIDE, 1, bytes((9, 9, 9)) * gputrace.MAX_SIDE, channels=3)
+
+
+def test_the_log_gives_the_channels_of_the_centre_of_an_image_too(tmp_path):
+    # A 4x4 image, black but for its middle 2x2 texels.
+    black, white = bytes((0, 0, 0, 255)), bytes((255, 255, 255, 255))
+    rows = [black * 4, black + white * 2 + black, black + white * 2 + black, black * 4]
+    trace = gputrace.Trace(tmp_path, FakeRenderer({0x1000: b"".join(rows)}))
+    trace.dump(surface(0x1000, 4, 4), "texture")
+    trace.close()
+    assert (tmp_path / "trace.log").read_text(encoding="utf-8").splitlines() == [
+        "       000000-f1-texture-1000-RGBA8-4x4.png min/mean/max 0/0.25/1 0/0.25/1 0/0.25/1 1/1/1 "
+        "centre 1/1/1 1/1/1 1/1/1 1/1/1"
+    ]
+
+
+def test_the_presents_with_images_and_the_first_present_with_lines_come_from_the_environment(monkeypatch, tmp_path):
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
+    monkeypatch.setenv("SIICL_GPU_TRACE_PRESENTS", "1,3-4")
+    monkeypatch.setenv("SIICL_GPU_TRACE_FROM", "3")
+    trace = gputrace.Trace.from_environment(FakeRenderer({0x1000: bytes((9, 9, 9, 255))}))
+    assert trace.presents == ((1, 1), (3, 4)) and trace.start == 3
+    seen = []
+    for n in range(1, 6):
+        seen.append((trace.active, trace.images))
+        trace.line("draw")
+        trace.dump(surface(0x1000, 1, 1), "texture")
+        trace.presented(str(n))
+    trace.close()
+    # Present 1 is in a window, but before the first present with lines, so it has no images either.
+    assert seen == [(False, False), (False, False), (True, True), (True, True), (True, False)]
+    assert sorted(path.name for path in tmp_path.glob("*.png")) == [
+        "000005-f3-texture-1000-RGBA8-1x1.png",
+        "000007-f4-texture-1000-RGBA8-1x1.png",
+    ]
+    lines = (tmp_path / "trace.log").read_text(encoding="utf-8").splitlines()
+    assert [line for line in lines if not line.startswith(" ")] == [
+        "000005 f3 draw",
+        "000006 f3 present 3",
+        "000007 f4 draw",
+        "000008 f4 present 4",
+        "000009 f5 draw",
+        "000010 f5 present 5",
+    ]
+    assert gputrace.parse_presents("7") == ((7, 7),)
+    with pytest.raises(ValueError):
+        gputrace.parse_presents("2-x")
