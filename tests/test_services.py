@@ -312,3 +312,62 @@ def test_the_application_gets_an_operation_mode_event_and_a_graphics_scale():
     scaling = services.Session(applet.GraphicsScalingParametersFunctions(p))
     _, msg = send(p, scaling, cmif(10))
     assert response(msg)[1][:4] == struct.pack("<I", 10)
+
+
+def test_bsd_sockets_connect_only_through_the_loopback():
+    from siicl.services import net
+
+    p = process()
+    session = services.Session(net.Sockets(p))
+    buffer = p.main_thread.stack_top - 0x100
+
+    def call(command, payload, sockaddr=None):
+        kw = {}
+        if sockaddr is not None:
+            p.cpu.write(buffer, sockaddr)
+            kw["sends"] = [ipc.Buffer(buffer, len(sockaddr))]
+        elif command in (12, 16):
+            kw["receives"] = [ipc.Buffer(buffer, 16)]
+        text, msg = send(p, session, cmif(command, payload, **kw))
+        result, out, _ = response(msg)
+        assert result == 0
+        return text, out
+
+    def sockaddr(address, port):
+        return struct.pack(">BBH4s8x", 16, net.AF_INET, port, bytes(address))
+
+    _, out = call(2, struct.pack("<iii", net.AF_INET, 1, 6))
+    server = struct.unpack_from("<ii", out)[0]
+    _, out = call(13, struct.pack("<i", server), sockaddr((0, 0, 0, 0), 0))
+    assert struct.unpack_from("<ii", out) == (0, 0)
+    call(18, struct.pack("<ii", server, 1))
+    _, out = call(16, struct.pack("<i", server))
+    assert struct.unpack_from("<iiI", out) == (0, 0, 16)
+    port = struct.unpack(">H", p.cpu.read(buffer + 2, 2))[0]
+    assert port >= 49152
+
+    _, out = call(12, struct.pack("<i", server))
+    assert struct.unpack_from("<ii", out) == (-1, net.BSD_EAGAIN)
+
+    _, out = call(2, struct.pack("<iii", net.AF_INET, 1, 6))
+    client = struct.unpack_from("<i", out)[0]
+    _, out = call(14, struct.pack("<i", client), sockaddr((10, 0, 0, 1), port))
+    assert struct.unpack_from("<ii", out) == (-1, net.BSD_ENETUNREACH)
+    text, out = call(14, struct.pack("<i", client), sockaddr((127, 0, 0, 1), port))
+    assert struct.unpack_from("<ii", out) == (0, 0)
+    assert text == f"bsd Connect(fd {client}, loopback port {port})"
+
+    _, out = call(12, struct.pack("<i", server))
+    accepted, errno, size = struct.unpack_from("<iiI", out)
+    assert accepted not in (-1, server, client) and errno == 0 and size == 16
+    peer = p.cpu.read(buffer, 16)
+    assert peer[4:8] == bytes((127, 0, 0, 1)) and struct.unpack(">H", peer[2:4])[0] not in (0, port)
+    call(16, struct.pack("<i", accepted))
+    assert struct.unpack(">H", p.cpu.read(buffer + 2, 2))[0] == port
+
+    _, out = call(26, struct.pack("<i", server))
+    assert struct.unpack_from("<ii", out) == (0, 0)
+    _, out = call(26, struct.pack("<i", server))
+    assert struct.unpack_from("<ii", out) == (-1, net.BSD_EBADF)
+    _, out = call(14, struct.pack("<i", client), sockaddr((127, 0, 0, 1), port))
+    assert struct.unpack_from("<ii", out) == (-1, net.BSD_ENETUNREACH)

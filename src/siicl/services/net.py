@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import struct
+from collections import deque
+from dataclasses import dataclass, field
+
 from siicl.kernel import Event
 from siicl.services.applet import USER_ID
 from siicl.services.base import Call, Service, command, service, stub
@@ -9,6 +13,60 @@ from siicl.services.base import Call, Service, command, service, stub
 NIFM_REQUEST_STATE_FREE = 1
 RESULT_NO_NETWORK = (1111 << 9) | 110  # nifm module (110): network communication disabled
 USER_NICKNAME = b"siicl"
+
+# The errno values bsd answers after the -1 of a failed call.
+BSD_EBADF = 9
+BSD_EAGAIN = 11
+BSD_ENETUNREACH = 101
+
+AF_INET = 2
+LOCALHOST = b"\x7f\0\0\1"
+LOOPBACK_ADDRS = (LOCALHOST, b"\0\0\0\0")
+
+
+def _inet_address(sockaddr: bytes) -> tuple[bytes, int] | None:
+    """The address and port of a BSD sockaddr_in (length, family, big-endian port, address), or None."""
+    if len(sockaddr) < 8 or sockaddr[1] != AF_INET:
+        return None
+    return sockaddr[4:8], struct.unpack_from(">H", sockaddr, 2)[0]
+
+
+def _sockaddr(address: bytes, port: int) -> bytes:
+    return struct.pack(">BBH4s8x", 16, AF_INET, port, address)
+
+
+def _format(address: bytes, port: int) -> str:
+    return f"{'.'.join(map(str, address))}:{port}"
+
+
+@dataclass
+class _Socket:
+    domain: int
+    type: int
+    protocol: int
+    address: bytes = b"\0\0\0\0"
+    port: int = 0  # 0 until the socket is bound
+    pending: deque[_Socket] = field(default_factory=deque)  # connections that wait for Accept
+
+
+@dataclass
+class _BsdState:
+    next_fd: int = 3
+    next_port: int = 49152
+    sockets: dict[int, _Socket] = field(default_factory=dict)
+    listeners: dict[int, _Socket] = field(default_factory=dict)  # port -> listening socket
+
+    def add(self, sock: _Socket) -> int:
+        fd = self.next_fd
+        self.next_fd += 1
+        self.sockets[fd] = sock
+        return fd
+
+    def alloc_port(self) -> int:
+        """The next ephemeral port, from 49152 to 65535."""
+        port = self.next_port
+        self.next_port = port + 1 if port < 65535 else 49152
+        return port
 
 
 class NetworkRequest(Service):
@@ -182,9 +240,20 @@ class Account(Service):
 
 @service("bsd:u", "bsd:s")
 class Sockets(Service):
-    """BSD sockets. siicl registers the client and has no network, so sockets cannot connect."""
+    """BSD sockets. siicl has no network: sockets connect only to each other, through the loopback."""
 
     name = "bsd"
+
+    def _state(self) -> _BsdState:
+        return self.process.services.setdefault("bsd", _BsdState())
+
+    def _socket(self, call: Call, fd: int, fmt: str = "ii") -> _Socket | None:
+        """The socket with this descriptor, or None after answering EBADF in the command's output format."""
+        sock = self._state().sockets.get(fd)
+        if sock is None:
+            call.note(f"fd {fd}: EBADF")
+            call.push(fmt, -1, BSD_EBADF, *[0] * (len(fmt) - 2))
+        return sock
 
     @command(0)
     def RegisterClient(self, call: Call) -> int:
@@ -193,6 +262,101 @@ class Sockets(Service):
 
     @command(1)
     def StartMonitoring(self, call: Call) -> int:
+        return 0
+
+    @command(2)
+    def Socket(self, call: Call) -> int:
+        domain, socket_type, protocol = call.args("iii")
+        fd = self._state().add(_Socket(domain, socket_type, protocol))
+        call.note(f"domain {domain}, type {socket_type}, protocol {protocol}: fd {fd}")
+        call.push("ii", fd, 0)
+        return 0
+
+    @command(12)
+    def Accept(self, call: Call) -> int:
+        fd = call.arg("i")
+        if (listener := self._socket(call, fd, "iiI")) is None:
+            return 0
+        if not listener.pending:
+            call.note(f"fd {fd}: EAGAIN")
+            call.push("iiI", -1, BSD_EAGAIN, 0)
+            return 0
+        client = listener.pending.popleft()
+        sock = _Socket(listener.domain, listener.type, listener.protocol, listener.address, listener.port)
+        new_fd = self._state().add(sock)
+        address = _sockaddr(client.address, client.port)
+        call.write(call.out_buffer(0), address)
+        call.note(f"fd {fd}: fd {new_fd}")
+        call.push("iiI", new_fd, 0, len(address))
+        return 0
+
+    @command(13)
+    def Bind(self, call: Call) -> int:
+        fd = call.arg("i")
+        if (sock := self._socket(call, fd)) is None:
+            return 0
+        sockaddr = call.in_buffer(0)
+        if (inet := _inet_address(sockaddr)) is None:
+            call.note(f"fd {fd}, {sockaddr.hex()}")
+        else:
+            sock.address, sock.port = inet[0], inet[1] or self._state().alloc_port()
+            call.note(f"fd {fd}, {_format(sock.address, sock.port)}")
+        call.push("ii", 0, 0)
+        return 0
+
+    # siicl has no network: a socket connects only to a socket listening on the loopback.
+    @command(14)
+    def Connect(self, call: Call) -> int:
+        fd = call.arg("i")
+        if (sock := self._socket(call, fd)) is None:
+            return 0
+        state = self._state()
+        sockaddr = call.in_buffer(0)
+        inet = _inet_address(sockaddr)
+        listener = state.listeners.get(inet[1]) if inet and inet[0] in LOOPBACK_ADDRS else None
+        if listener is None:
+            call.note(f"fd {fd}, {_format(*inet) if inet else sockaddr.hex()}: ENETUNREACH")
+            call.push("ii", -1, BSD_ENETUNREACH)
+            return 0
+        if not sock.port:
+            sock.address, sock.port = LOCALHOST, state.alloc_port()
+        listener.pending.append(sock)
+        call.note(f"fd {fd}, loopback port {listener.port}")
+        call.push("ii", 0, 0)
+        return 0
+
+    @command(16)
+    def GetSockName(self, call: Call) -> int:
+        fd = call.arg("i")
+        if (sock := self._socket(call, fd, "iiI")) is None:
+            return 0
+        address = _sockaddr(sock.address, sock.port)
+        call.write(call.out_buffer(0), address)
+        call.note(f"fd {fd}, port {sock.port}")
+        call.push("iiI", 0, 0, len(address))
+        return 0
+
+    @command(18)
+    def Listen(self, call: Call) -> int:
+        fd, backlog = call.args("ii")
+        if (sock := self._socket(call, fd)) is None:
+            return 0
+        self._state().listeners[sock.port] = sock
+        call.note(f"fd {fd}, backlog {backlog}, port {sock.port}")
+        call.push("ii", 0, 0)
+        return 0
+
+    @command(26)
+    def Close(self, call: Call) -> int:
+        fd = call.arg("i")
+        if (sock := self._socket(call, fd)) is None:
+            return 0
+        state = self._state()
+        del state.sockets[fd]
+        if state.listeners.get(sock.port) is sock:
+            del state.listeners[sock.port]
+        call.note(f"fd {fd}")
+        call.push("ii", 0, 0)
         return 0
 
     # A Switch 2 command the sample sends instead of RegisterClient: a 16-byte configuration and the

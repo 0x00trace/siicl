@@ -119,7 +119,7 @@ Services so far, each with the commands the sample has used:
 | `time:u`, `time:a`, `time:s` | Clocks that start at 2026-01-01 00:00:00 UTC, a UTC time zone, and the time shared memory |
 | `fsp-srv` | The game's romfs, as a RomFS image built from the NUP container |
 | `nifm:u` | Network requests, which fail: siicl has no network |
-| `bsd:u`, `bsd:s` | Socket clients register; nothing connects |
+| `bsd:u`, `bsd:s` | Socket clients register. Sockets connect only to each other, through loopback: Socket, Bind, Listen, Connect, Accept, GetSockName and Close |
 | `acc:u0` | One user account |
 | `ldr:ro` | Takes the process handle |
 | `hid` | Input: the applet resource and its shared memory, which stays zeroed, so no controllers are connected. The memory takes the size of its first mapping (0x40000 bytes in the sample, as on the Switch 1). |
