@@ -604,6 +604,8 @@ class NvHostGpu(Device):
         increment = (2 if flags & self.FENCE_GET else 0) + (fence_value if flags & self.INCREMENT_VALUE else 0)
         syncpoints[self.syncpoint] = (syncpoints[self.syncpoint] + increment) & 0xFFFFFFFF
         struct.pack_into("<II", data, 0x10, self.syncpoint, syncpoints[self.syncpoint])
+        for watch in state(self.process).get("watchers", ()):  # such as the supervisor's syncpoint queue
+            watch()
         self.submits += 1
         call.note(
             f"submit {self.submits}, flags {flags:#x}, fence syncpoint {self.syncpoint} at {syncpoints[self.syncpoint]}"

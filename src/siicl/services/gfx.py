@@ -28,11 +28,19 @@ import struct
 from siicl.kernel import Event
 from siicl.services.base import Call, Service, Session, command
 from siicl.services.nv import NvService
+from siicl.services.nv import state as nv_state
 
-# The header the supervisor writes at the start of the read-only transfer memory of command 204:
-# 1, a value, a size below 0x1000, then offsets into the read-only memory (3rd, 5th and 7th words
-# after the size) and into the read-write memory (4th and 6th). The values are guesses for now.
-QUEUE_HEADER = (1, 0, 0x800, 0x40, 0x0, 0x80, 0x40, 0x1000)
+# The header the supervisor writes at the start of the read-only transfer memory of command 204, which
+# the SDK's syncpoint library reads: 1 (checked), a word the library keeps, the number of syncpoints,
+# then where its arrays are. The 3rd, 5th and 7th words after the count are offsets into the read-only
+# memory: the syncpoint values (a u64 each), the summary bits the supervisor acknowledged and the
+# request bits it acknowledged. The 4th and 6th are offsets into the read-write memory: the summary
+# bits the client sets (a bit per group of 64 syncpoints) and its request bits (a bit per syncpoint).
+# The library supports fewer than 64 * 63 syncpoints; siicl lays out 256 so the arrays don't overlap.
+SYNCPOINT_COUNT = 0x100
+SYNCPOINT_VALUES, ACK_SUMMARY, ACK_BITS = 0x40, 0x1000, 0x1100  # in the read-only memory
+REQUEST_SUMMARY, REQUEST_BITS = 0x0, 0x40  # in the read-write memory
+QUEUE_HEADER = (1, 0, SYNCPOINT_COUNT, SYNCPOINT_VALUES, REQUEST_SUMMARY, ACK_SUMMARY, REQUEST_BITS, ACK_BITS)
 
 # What command 1510 assumes of every window image until siicl knows the formats (see there).
 IMAGE_BYTES_PER_PIXEL = 4
@@ -65,6 +73,49 @@ class SupervisorObject(Service):
     def __init__(self, process, number: int) -> None:
         super().__init__(process)
         self.name = f"gsv object from command {number}"
+
+
+class SyncpointDoorbell(Event):
+    """The event a syncpoint client signals to ask the supervisor about the syncpoints it waits on."""
+
+    def __init__(self, queue: SyncpointQueue) -> None:
+        super().__init__("syncpoint doorbell")
+        self.queue = queue
+
+    def signal(self, process) -> None:
+        self.queue.answer()
+
+
+class SyncpointQueue:
+    """The syncpoint state the supervisor shares with the SDK's syncpoint library (command 204).
+
+    The library reads a syncpoint's value from the read-only memory. When the value hasn't reached
+    what it waits for, it flips the syncpoint's request bit and its group's summary bit in the
+    read-write memory, signals the doorbell and waits on the reply event until the supervisor's
+    acknowledged bit equals its request bit, then reads the value again. siicl keeps the values
+    current from the GPU channels' syncpoints and acknowledges every request at once."""
+
+    def __init__(self, process, shared, server) -> None:
+        self.process, self.shared, self.server = process, shared, server
+        self.groups = (SYNCPOINT_COUNT + 0x40) // 64 - 1
+        self.reply = Event("syncpoint reply")
+        self.doorbell = SyncpointDoorbell(self)
+        self.answers = 0
+        self.process.cpu.write(server.address, struct.pack("<8I", *QUEUE_HEADER))
+        self.publish()
+
+    def publish(self) -> None:
+        values = nv_state(self.process)["syncpoints"][:SYNCPOINT_COUNT]
+        self.process.cpu.write(self.server.address + SYNCPOINT_VALUES, struct.pack(f"<{len(values)}Q", *values))
+
+    def answer(self) -> None:
+        cpu = self.process.cpu
+        self.publish()
+        requests = cpu.read(self.shared.address + REQUEST_BITS, 8 * self.groups)
+        cpu.write(self.server.address + ACK_BITS, requests)
+        cpu.write(self.server.address + ACK_SUMMARY, cpu.read(self.shared.address + REQUEST_SUMMARY, 8))
+        self.answers += 1
+        self.reply.signal(self.process)
 
 
 class Session202(Service):
@@ -481,17 +532,18 @@ class GraphicsSupervisor(Service):
         call.move(Session(Session202(self.process)))
         return 0
 
-    # 204 takes two transfer memories (copied) with their sizes, and returns two moved handles: its
-    # client reads them at offsets 12 and 16 and the result at 20. What they are is not known yet.
-    @command(204, "command 204")
+    # 204 takes two transfer memories (copied, read-write then read-only for the client) with their sizes,
+    # and returns two moved handles, which its client reads at offsets 12 and 16 and the result at 20:
+    # the doorbell event it signals and the reply event it waits on (see SyncpointQueue).
+    @command(204, "command 204 (syncpoints)")
     def Command204(self, call: Call) -> int:
         call.note(call.payload[:24].hex())
         shared, server = (self.process.handles.get(h) for h in call.message.copy_handles[:2])
         shared.kept = server.kept = True
-        self.queues = (shared, server)
-        self.process.cpu.write(server.address, struct.pack("<8I", *QUEUE_HEADER))
-        call.move(Session(SupervisorObject(self.process, 204)))
-        call.move(Session(SupervisorObject(self.process, 204)))
+        self.queues = SyncpointQueue(self.process, shared, server)
+        nv_state(self.process).setdefault("watchers", []).append(self.queues.publish)
+        call.move(self.queues.doorbell)
+        call.move(self.queues.reply.readable)
         return 0
 
     # From nn::gs::sdk::BootNativeMemoryManagement(MemoryBlockModeBits): the requested mode bits; the

@@ -146,7 +146,7 @@ Supervisor:
 | 1402 | `nn::nvsrv::BootWithRemoteMemory` | Nothing | Handle: a session for the GPU driver service, `nvsrv` |
 | 201 | `BootGraphicsSystem` | Nothing | Result |
 | 202 | the same | Nothing | Handle: a session (see below) |
-| 204 | the same | Two transfer memories (copied): 0x1000 bytes the game keeps read and write, and 0x2000 bytes it keeps read-only; arguments 1, 0x1FF and their two sizes | Two moved handles, which the client attaches as system events |
+| 204 | the same | Two transfer memories (copied): 0x1000 bytes the game keeps read and write, and 0x2000 bytes it keeps read-only; arguments 1, 0x1FF and their two sizes | Two moved handles: the doorbell event the SDK's syncpoint library signals, and the reply event it waits on. The header and the syncpoint values go in the read-only memory |
 | 115 | `nn::gs::sdk::BootNativeMemoryManagement` | Memory block mode bits (2 in the sample) | The mode bits granted, as a u64 after the result. `CreateNativeMemory` tests bit 1. siicl grants what was asked. |
 | 1101, 1102 | `nn::gs::sdk::BootGraphicsFrameManagement` | Nothing | Result |
 | 497 | `nn::gpu::sdk::BootWithRemoteMemory` | A u64 (4 in the sample) | Handle: a session (see below) |
@@ -200,7 +200,7 @@ The display session from 305:
 - Command 251 attaches the layer to an endpoint, named in 8 bytes.
 - Command 111 shows the layer on a display: the display's and the endpoint's names, of 8 bytes each, and the layer handle.
 
-After command 204, the client checks a header that the supervisor should have written at the start of the read-only transfer memory, made of 32-bit words: 1, a value, a size below 0x1000, then five offsets. Three of the offsets point into the read-only memory and two into the read-write memory. So the supervisor and the game talk through queues in that shared memory, signalled by the two events. siicl writes a header with values that pass the client's checks, but it does not serve the queues yet. Their values are guesses, and the sample has not used the queues so far. Closing the game's handles to the transfer memories does not give the pages back, because the supervisor still holds them, as on the console.
+After command 204, the SDK's syncpoint library checks a header that the supervisor writes at the start of the read-only transfer memory, made of 32-bit words: 1, a word the library keeps, the number of syncpoints (fewer than 64 * 63), then five offsets. Three point into the read-only memory: the syncpoint values (a u64 each), the summary bits the supervisor acknowledged and the request bits it acknowledged. Two point into the read-write memory: the client's summary bits (one per group of 64 syncpoints) and its request bits (one per syncpoint). To wait for a fence, the library reads the syncpoint's value. If it has not reached the fence, the library flips the syncpoint's request bit and its group's summary bit, signals the doorbell, and waits on the reply event until the acknowledged bit equals its request bit. Then it reads the value again. siicl lays out 256 syncpoints so that the arrays don't overlap. It keeps the values current from the GPU channels' syncpoints after each submit, and on the doorbell it copies the request bits into the acknowledged ones and signals the reply. Closing the game's handles to the transfer memories does not give the pages back, because the supervisor still holds them, as on the console.
 
 ### The GPU driver
 

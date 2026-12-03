@@ -211,6 +211,37 @@ def test_the_supervisor_writes_its_queue_header_and_keeps_the_transfer_memories(
     assert shared.kept and server.kept
 
 
+def test_the_syncpoint_queue_publishes_values_and_acknowledges_requests():
+    from siicl.kernel import Event, ReadableEvent, TransferMemory
+    from siicl.services import gfx, nv
+
+    p = process()
+    nv.allocate_syncpoint(p)
+    nv.state(p)["syncpoints"][1] = 7
+    p.space.map(0x1000_0000, 0x3000, 3, 5, "lent")
+    rw, ro = 0x1000_0000, 0x1000_1000
+    handles = [p.handles.add(TransferMemory(rw, 0x1000, 3)), p.handles.add(TransferMemory(ro, 0x2000, 1))]
+    session = services.Session(gfx.GraphicsSupervisor(p))
+    _, msg = send(p, session, tipc(204, struct.pack("<IIQQ", 1, 0x1FF, 0x1000, 0x2000), copy_handles=handles))
+    doorbell, reply = (p.handles.get(h) for h in msg.move_handles)
+    assert isinstance(doorbell, Event) and isinstance(reply, ReadableEvent) and not reply.signaled
+    header = struct.unpack("<8I", p.cpu.read(ro, 32))
+    count, values, request_summary, ack_summary, request_bits, ack_bits = header[2:]
+    groups = (count + 0x40) // 64 - 1
+    assert 0 < groups < 64 and values + 8 * count <= ack_summary and ack_bits + 8 * groups <= 0x2000
+    assert request_summary + 8 <= request_bits
+    assert struct.unpack_from("<QQ", p.cpu.read(ro + values, 16)) == (0, 7)
+
+    nv.state(p)["syncpoints"][1] = 9  # the GPU's work moved on; a watcher of the channel would publish it
+    p.cpu.write(rw + request_bits, struct.pack("<Q", 1 << 1))  # the client asks about syncpoint 1
+    p.cpu.write(rw + request_summary, struct.pack("<Q", 1))
+    doorbell.signal(p)
+    assert reply.signaled
+    assert struct.unpack_from("<Q", p.cpu.read(ro + ack_bits, 8))[0] == 1 << 1
+    assert struct.unpack_from("<Q", p.cpu.read(ro + ack_summary, 8))[0] == 1
+    assert struct.unpack_from("<Q", p.cpu.read(ro + values + 8, 8))[0] == 9
+
+
 def test_supervisor_sessions_hand_out_events_and_signal_them():
     from siicl.kernel import ReadableEvent
     from siicl.services import gfx
