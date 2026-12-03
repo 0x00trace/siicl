@@ -329,11 +329,33 @@ pub fn is_srgb(format: vk::Format) -> bool {
     .contains(&format)
 }
 
+/// Formats a blit from a frame (8-bit, UNORM or sRGB) can write besides the preferred ones:
+/// normalized or float colors, which an integer format, the other numeric class, isn't.
+const BLIT_TARGETS: [vk::Format; 12] = [
+    vk::Format::A2B10G10R10_UNORM_PACK32,
+    vk::Format::A2R10G10B10_UNORM_PACK32,
+    vk::Format::R16G16B16A16_UNORM,
+    vk::Format::R16G16B16A16_SFLOAT,
+    vk::Format::B10G11R11_UFLOAT_PACK32,
+    vk::Format::R5G6B5_UNORM_PACK16,
+    vk::Format::B5G6R5_UNORM_PACK16,
+    vk::Format::A1R5G5B5_UNORM_PACK16,
+    vk::Format::R8G8B8_UNORM,
+    vk::Format::B8G8R8_UNORM,
+    vk::Format::R8G8B8_SRGB,
+    vk::Format::B8G8R8_SRGB,
+];
+
 /// The swapchain format for frames in an sRGB format (`srgb`) or not. A blit converts between
 /// sRGB and linear values where its two formats differ in that, so they must not: then the
-/// frame's values reach the screen as they are, as the Python window shows a frame's bytes. None
-/// when the surface has no such format.
-fn choose_format(formats: &[vk::SurfaceFormatKHR], srgb: bool) -> Option<vk::SurfaceFormatKHR> {
+/// frame's values reach the screen as they are, as the Python window shows a frame's bytes. Only
+/// formats a blit can write (`blit_dst` says whether the device can) are taken. None when the
+/// surface has no such format.
+fn choose_format(
+    formats: &[vk::SurfaceFormatKHR],
+    srgb: bool,
+    blit_dst: impl Fn(vk::Format) -> bool,
+) -> Option<vk::SurfaceFormatKHR> {
     use vk::Format as F;
     let space = vk::ColorSpaceKHR::SRGB_NONLINEAR;
     let wanted = if srgb {
@@ -349,12 +371,15 @@ fn choose_format(formats: &[vk::SurfaceFormatKHR], srgb: bool) -> Option<vk::Sur
     if let [only] = formats
         && only.format == F::UNDEFINED
     {
-        return Some(vk::SurfaceFormatKHR {
-            format: wanted[0],
-            color_space: space,
-        });
+        return wanted
+            .into_iter()
+            .find(|&f| blit_dst(f))
+            .map(|format| vk::SurfaceFormatKHR {
+                format,
+                color_space: space,
+            });
     }
-    let usable = |f: &&vk::SurfaceFormatKHR| f.color_space == space && f.format != F::UNDEFINED;
+    let usable = |f: &&vk::SurfaceFormatKHR| f.color_space == space && blit_dst(f.format);
     wanted
         .iter()
         .find_map(|w| formats.iter().filter(usable).find(|f| f.format == *w))
@@ -362,7 +387,7 @@ fn choose_format(formats: &[vk::SurfaceFormatKHR], srgb: bool) -> Option<vk::Sur
             formats
                 .iter()
                 .filter(usable)
-                .find(|f| is_srgb(f.format) == srgb)
+                .find(|f| BLIT_TARGETS.contains(&f.format) && is_srgb(f.format) == srgb)
         })
         .copied()
 }
@@ -660,7 +685,14 @@ impl Presenter {
                 .surface_loader
                 .get_physical_device_surface_present_modes(physical, self.surface)
                 .map_err(failed("vkGetPhysicalDeviceSurfacePresentModesKHR"))?;
-            let format = choose_format(&formats, srgb).ok_or_else(|| {
+            let instance = self.gpu.instance();
+            let blit_dst = |format| {
+                instance
+                    .get_physical_device_format_properties(physical, format)
+                    .optimal_tiling_features
+                    .contains(vk::FormatFeatureFlags::BLIT_DST)
+            };
+            let format = choose_format(&formats, srgb, blit_dst).ok_or_else(|| {
                 VulkanError(format!(
                     "the window has no {} format, which the frames need to keep their colors",
                     if srgb { "sRGB" } else { "linear" }
@@ -1040,8 +1072,9 @@ mod tests {
     fn the_swapchain_format_keeps_the_frames_values() {
         use vk::Format as F;
         let both = formats(&[F::B8G8R8A8_SRGB, F::B8G8R8A8_UNORM]);
-        let pick =
-            |list: &[vk::SurfaceFormatKHR], srgb| choose_format(list, srgb).map(|f| f.format);
+        let pick = |list: &[vk::SurfaceFormatKHR], srgb| {
+            choose_format(list, srgb, |_| true).map(|f| f.format)
+        };
         assert_eq!(pick(&both, false), Some(F::B8G8R8A8_UNORM));
         assert_eq!(pick(&both, true), Some(F::B8G8R8A8_SRGB));
         // not the first format offered, which would convert
@@ -1057,6 +1090,19 @@ mod tests {
         hdr[0].color_space = vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT;
         assert_eq!(pick(&hdr, false), None);
         assert!(is_srgb(F::R8G8B8A8_SRGB) && !is_srgb(F::R8G8B8A8_UNORM));
+        // an integer format, which a blit from a UNORM frame can't write
+        assert_eq!(pick(&formats(&[F::A2B10G10R10_UINT_PACK32]), false), None);
+        // nor one the device can't blit to
+        let no_blit = |f| f != F::B8G8R8A8_UNORM;
+        let pick_blit =
+            |list: &[vk::SurfaceFormatKHR]| choose_format(list, false, no_blit).map(|f| f.format);
+        let fallback = formats(&[F::B8G8R8A8_UNORM, F::A2B10G10R10_UNORM_PACK32]);
+        assert_eq!(pick_blit(&fallback), Some(F::A2B10G10R10_UNORM_PACK32));
+        assert_eq!(pick_blit(&formats(&[F::B8G8R8A8_UNORM])), None);
+        assert_eq!(
+            pick_blit(&formats(&[F::UNDEFINED])),
+            Some(F::R8G8B8A8_UNORM)
+        );
     }
 
     #[test]

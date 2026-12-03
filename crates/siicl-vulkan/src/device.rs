@@ -806,6 +806,41 @@ impl Gpu {
         usage: vk::ImageUsageFlags,
     ) -> Result<Image> {
         let d = &self.device;
+        // Vulkan doesn't check a request: an image it can't make is refused here.
+        let refused = |why: &str| {
+            Err(VulkanError(format!(
+                "{} can't make a {width}x{height} image of {layers} layers in {format:?} for \
+                 {usage:?}: {why}",
+                self.name
+            )))
+        };
+        if width == 0 || height == 0 || layers == 0 {
+            return refused("it has no texels");
+        }
+        if format == vk::Format::UNDEFINED || usage.is_empty() {
+            return refused("no format or no usage");
+        }
+        // SAFETY: a plain query of a live device.
+        let limits = unsafe {
+            self.instance.get_physical_device_image_format_properties(
+                self.physical,
+                format,
+                vk::ImageType::TYPE_2D,
+                vk::ImageTiling::OPTIMAL,
+                usage,
+                vk::ImageCreateFlags::empty(),
+            )
+        };
+        let Ok(limits) = limits else {
+            return refused("the device doesn't support the format for that usage");
+        };
+        let max = limits.max_extent;
+        if width > max.width || height > max.height || layers > limits.max_array_layers {
+            return refused(&format!(
+                "the device's largest is {}x{} of {} layers",
+                max.width, max.height, limits.max_array_layers
+            ));
+        }
         let extent = vk::Extent3D {
             width,
             height,
@@ -1035,6 +1070,37 @@ mod tests {
             describe_on("GPU", 0x8086, api, intel, false),
             "GPU, Vulkan 1.3.280, driver 0.405.1237"
         );
+    }
+
+    #[test]
+    fn images_the_device_cant_make_are_refused_before_vulkan_sees_them() {
+        let validation = std::env::var_os("SIICL_VALIDATION").is_some();
+        let gpu = match Gpu::new(GpuOptions {
+            validation,
+            window: false,
+        }) {
+            Ok(gpu) => gpu,
+            Err(err) => {
+                eprintln!("skipped: no Vulkan device: {err}");
+                return;
+            }
+        };
+        use vk::{Format as F, ImageUsageFlags as U};
+        let usage = U::TRANSFER_SRC | U::TRANSFER_DST;
+        let image = |format, width, height, layers, usage| {
+            gpu.image_2d(format, width, height, layers, usage)
+                .map(|image| image.extent())
+        };
+        assert!(image(F::R8G8B8A8_UNORM, 64, 36, 1, usage).is_ok());
+        assert!(image(F::R8G8B8A8_UNORM, 0, 36, 1, usage).is_err());
+        assert!(image(F::R8G8B8A8_UNORM, 64, 36, 0, usage).is_err());
+        assert!(image(F::R8G8B8A8_UNORM, u32::MAX, 1, 1, usage).is_err());
+        assert!(image(F::R8G8B8A8_UNORM, 1, 1, u32::MAX, usage).is_err());
+        assert!(image(F::UNDEFINED, 64, 36, 1, usage).is_err());
+        assert!(image(F::R8G8B8A8_UNORM, 64, 36, 1, U::empty()).is_err());
+        // a color format as a depth buffer
+        assert!(image(F::R8G8B8A8_UNORM, 64, 36, 1, U::DEPTH_STENCIL_ATTACHMENT).is_err());
+        assert_eq!(validation_errors(), 0);
     }
 
     #[test]

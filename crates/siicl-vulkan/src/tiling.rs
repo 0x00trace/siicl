@@ -87,10 +87,14 @@ fn saturate(n: u128) -> u64 {
 /// The largest block height and depth, in log2 of GOBs, as `siicl.surfaces` allows.
 const MAX_BLOCK_LOG2: u32 = 5;
 
+/// The most bytes the shader reaches in a buffer: Vulkan lets a driver compute the byte offset of
+/// an array element in 32 bits, whatever the buffer's address.
+const MAX_BUFFER_BYTES: u128 = 1 << 32;
+
 /// The 16-byte pieces of the span's linear image, and the workgroups across and down that move
-/// them; None when there is nothing to move. The shader works in 32-bit integers, and counts the
-/// tiled bytes in 16-byte pieces too, so a span whose pieces or invocations don't fit in them is
-/// refused.
+/// them; None when there is nothing to move. A span whose linear image or block-linear bytes are
+/// past 4 GiB, which the shader's array offsets may not reach, is refused; so is one whose sizes
+/// or invocations don't fit the shader's 32-bit integers.
 fn dispatch_size(span: &Span) -> Result<Option<(u32, u32, u32)>> {
     let too_large = || VulkanError(format!("the GPU can't tile a span this large: {span:?}"));
     if span.block_height_log2 > MAX_BLOCK_LOG2 || span.block_depth_log2 > MAX_BLOCK_LOG2 {
@@ -101,6 +105,9 @@ fn dispatch_size(span: &Span) -> Result<Option<(u32, u32, u32)>> {
     let fits = |n: u128| u32::try_from(n).is_ok();
     let per_slice = u128::from(span.gobs_x) * 4 * span.wide_rows();
     let pieces = span.wide_linear() / 16;
+    if span.wide_linear() > MAX_BUFFER_BYTES || span.wide_tiled() > MAX_BUFFER_BYTES {
+        return Err(too_large());
+    }
     if !fits(per_slice) || !fits(span.wide_tiled() / 16) || !fits(pieces) {
         return Err(too_large());
     }
@@ -355,13 +362,14 @@ mod tests {
             depth,
             legacy: false,
         };
-        // 8 GiB tiled: past what a 32-bit byte offset reaches, but not 16-byte pieces
-        let big = span(256, 256, 16);
-        assert_eq!(big.tiled_size(), 8 << 30);
+        // 4 GiB, as far as a 32-bit byte offset of an array element reaches
+        let big = span(256, 256, 8);
+        assert_eq!((big.tiled_size(), big.linear_size()), (4 << 30, 4 << 30));
         let (total, x, y) = dispatch_size(&big).unwrap().unwrap();
         assert_eq!(u64::from(total), big.linear_size() / 16);
         assert!(u64::from(x) * u64::from(y) * 64 >= u64::from(total));
-        assert!(dispatch_size(&span(256, 256, 128)).is_err(), "64 GiB");
+        assert!(dispatch_size(&span(256, 256, 9)).is_err(), "4.5 GiB");
+        assert!(dispatch_size(&span(256, 256, 16)).is_err(), "8 GiB");
         assert!(dispatch_size(&span(1, u32::MAX, 1)).is_err());
         assert!(
             dispatch_size(&Span {

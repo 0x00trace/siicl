@@ -45,7 +45,8 @@ void main() {
         gob = (xin / 32u) * 256u + (yin / 4u) * 128u + (xin % 32u / 16u) * 64u + (yin % 4u) * 16u;
     }
     uint block = ((bz * p.blocks_y + by) * p.gobs_x + gx) << (p.bh + p.bd); // its first GOB
-    // In 16-byte pieces, which reach 64 GiB, where a byte offset would wrap at 4 GiB.
+    // In 16-byte pieces. The array offsets are bytes, which a driver may compute in 32 bits: the
+    // Rust side keeps both buffers within 4 GiB.
     uint t = (block + ((zz << p.bh) | g)) * 32u + gob / 16u;
     if ((p.flags & 1u) != 0u) {
         p.linear.v[i] = p.tiled.v[t];
