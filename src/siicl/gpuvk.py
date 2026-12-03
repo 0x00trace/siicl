@@ -51,7 +51,7 @@ _ADDRESS = {
     0: vkdraw.ADDRESS_REPEAT, 1: vkdraw.ADDRESS_MIRRORED_REPEAT, 2: vkdraw.ADDRESS_CLAMP_TO_EDGE,
     3: vkdraw.ADDRESS_CLAMP_TO_BORDER, 4: vkdraw.ADDRESS_CLAMP_TO_EDGE,
 }  # fmt: skip
-_VIEW = {"2D": vk.VIEW_TYPE_2D, "3D": vk.VIEW_TYPE_3D, "CUBE": vk.VIEW_TYPE_CUBE}
+_VIEW = {"2D": vk.VIEW_TYPE_2D, "3D": vk.VIEW_TYPE_3D, "CUBE": vk.VIEW_TYPE_CUBE, "ARRAY_2D": vk.VIEW_TYPE_2D_ARRAY}
 MAX_TEXTURE_BYTES = 64 << 20  # textures larger than this are not read
 
 # Program kind: the translator's stage, the descriptor set of its buffers and its Vulkan stage bit.
@@ -397,9 +397,13 @@ class VulkanBackend:
         desc = header.desc()
         if desc.volume and desc.depth == 1 and binding.dim != "3D":
             desc = replace(desc, volume=False)  # one slice of a 3D texture sampled as 2D
-        if (binding.dim == "3D") != desc.is_3d or (binding.dim == "CUBE") != (
-            desc.layers % 6 == 0 and desc.width == desc.height
-        ):
+        if binding.dim == "ARRAY_2D":  # any 2D texture: the view has every layer
+            mismatch = desc.is_3d
+        else:
+            mismatch = (binding.dim == "3D") != desc.is_3d or (binding.dim == "CUBE") != (
+                desc.layers % 6 == 0 and desc.width == desc.height
+            )
+        if mismatch:
             self.note(f"a {binding.dim} texture use of a texture of type {header.texture_type}")
             return "draws skipped: texture dimension mismatch"  # fmt: skip
         cpu = self.resolve(desc.address)

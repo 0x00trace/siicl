@@ -8,7 +8,7 @@ import pytest
 from siicl import drawstate as ds
 from siicl import gpu, gpuvk, png, surfaces, vk, vkdraw
 from siicl import surfaces as s
-from tests.sassasm import bra_self, exit_, program, s2r
+from tests.sassasm import bra_self, exit_, mov_imm, program, s2r
 from tests.test_drawstate import attribute, f
 from tests.test_gpu import COMPUTE, THREE_D, bind, qmd_words, write
 from tests.test_surfaces import bits
@@ -322,14 +322,14 @@ TIC, TSC, CBUF, TEXEL = MEMORY + 0x6000, MEMORY + 0x6200, MEMORY + 0x6400, MEMOR
 QUADRANTS = [(255, 0, 0, 128), (0, 255, 0, 128), (0, 0, 255, 128), (255, 255, 0, 128)]
 
 
-def texture_header(address, width, height, block_height_log2, swizzle, kind=s.TEX_2D):
+def texture_header(address, width, height, block_height_log2, swizzle, kind=s.TEX_2D, layers=1):
     """A version 3 (block-linear) header of an A8B8G8R8 UNORM texture, 2D unless kind says otherwise."""
     fields = {
         (6, 0): 0x08, (9, 7): s.UNORM, (12, 10): s.UNORM, (15, 13): s.UNORM, (18, 16): s.UNORM,
         (21, 19): swizzle[0], (24, 22): swizzle[1], (27, 25): swizzle[2], (30, 28): swizzle[3],
         (63, 41): address >> 9 & 0x7FFFFF, (79, 64): address >> 32, (87, 85): s.HEADER_BLOCKLINEAR,
         (101, 99): block_height_log2, (143, 128): width - 1, (154, 151): kind, (175, 160): height - 1,
-        (191, 191): 1,
+        (189, 176): layers - 1, (191, 191): 1,
     }  # fmt: skip
     return bits(fields)
 
@@ -422,6 +422,45 @@ def test_a_3d_texture_one_slice_deep_is_sampled_in_3d_or_as_its_slice(renderer, 
     executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
     black = bytes((0, 0, 0, 255))
     row = black * 16 + colour * 32 + black * 16
+    rows = [black * 64] * 8 + [row] * 16 + [black * 64] * 8
+    assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
+
+
+ARRAY_PROGRAMS = {
+    # The layer comes before the coordinates, except in TXD, where it follows them (with zero derivatives).
+    "TEX": lambda layer: [mov_imm(4, layer), ipa(5, 0x80), ipa(6, 0x84), tex("TEX", 0, 4, 6, 2, 0x20, "ARRAY_2D")],
+    "TLD": lambda layer: [
+        mov_imm(4, layer), mov_imm(5, 0), mov_imm(6, 0), tex("TLD", 0, 4, 6, 2, 0x20, "ARRAY_2D", mods=("LZ",)),
+    ],
+    "TXD": lambda layer: [
+        ipa(4, 0x80), ipa(5, 0x84), mov_imm(6, layer), *(mov_imm(r, 0) for r in range(8, 12)),
+        tex("TXD", 0, 4, 8, 2, 0x20, "ARRAY_2D"),
+    ],
+}  # fmt: skip
+
+
+@pytest.mark.parametrize(("name", "layer"), [("TEX", 2), ("TLD", 1), ("TXD", 2)])
+def test_a_2d_array_texture_is_sampled_at_the_layer_the_program_names(renderer, tmp_path, name, layer):
+    """A 2D array header of three layers, one colour each, makes a view of every layer, and the
+    program's layer register picks the colour."""
+    memory, read = texture_memory()
+    pixel = ARRAY_PROGRAMS[name](layer)
+    code = pixel_header({0: 0xAA}, 0xF, 0) + program(*pixel, exit_(), bra_self(len(pixel) + 1))
+    memory[PIXEL_PROGRAM - MEMORY : PIXEL_PROGRAM - MEMORY + len(code)] = code
+    rgba = (s.SOURCE_R, s.SOURCE_G, s.SOURCE_B, s.SOURCE_A)
+    header = texture_header(TEXEL, 1, 1, 0, rgba, s.TEX_2D_ARRAY, layers=3)
+    memory[TIC + 32 * 3 - MEMORY : TIC + 32 * 4 - MEMORY] = header
+    desc = s.TextureHeader.parse(header).desc()
+    assert (desc.width, desc.height, desc.layers, desc.is_3d) == (1, 1, 3, False)
+    colours = [bytes((10, 200, 30, 255)), bytes((200, 10, 30, 255)), bytes((30, 10, 200, 255))]
+    texels = s.swizzle(b"".join(colours), desc)
+    memory[TEXEL - MEMORY : TEXEL - MEMORY + len(texels)] = texels
+    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=2, frame_step=1, read=read)
+    executor = run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
+    assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
+    executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
+    black = bytes((0, 0, 0, 255))
+    row = black * 16 + colours[layer] * 32 + black * 16
     rows = [black * 64] * 8 + [row] * 16 + [black * 64] * 8
     assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
 
