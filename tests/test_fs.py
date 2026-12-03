@@ -330,3 +330,47 @@ def test_host_errors_are_answered_with_the_results_a_console_gives(tmp_path):
     data = save.base + 0x1000
     _, msg = file(0, struct.pack("<I4xqq", 0, 0, 4), receives=[ipc.Buffer(data, 4)])
     assert response(msg)[0] == fs.RESULT_PATH_NOT_FOUND
+
+
+def test_sizes_and_entry_kinds_are_checked_before_anything_changes(tmp_path):
+    p = process()
+    p.save_root = tmp_path
+    save = Requests(p, opened(p, open_save(p)[1]))
+    root = save.session.obj.root
+    assert response(save(0, struct.pack("<I4xq", 0, -1), "/a.bin")[1])[0] == fs.RESULT_INVALID_SIZE
+    assert not (root / "a.bin").exists()
+
+    (root / "a.bin").write_bytes(b"12345678")
+    (root / "dir").mkdir()
+    file = Requests(p, opened(p, save(8, struct.pack("<I", fs.MODE_WRITE), "/a.bin")[1]))
+    data = save.base + 0x1000
+    p.cpu.write(data, b"abcdefgh")
+    _, msg = file(1, struct.pack("<I4xqq", 0, 0, 8), sends=[ipc.Buffer(data, 4)])  # 8 bytes asked, 4 sent
+    assert response(msg)[0] == fs.RESULT_INVALID_SIZE and (root / "a.bin").read_bytes() == b"12345678"
+
+    assert response(save(5, b"", "/dir", "/moved")[1])[0] == fs.RESULT_PATH_NOT_FOUND  # RenameFile of a folder
+    assert response(save(6, b"", "/a.bin", "/moved")[1])[0] == fs.RESULT_PATH_NOT_FOUND  # and the other way
+    assert (root / "dir").is_dir() and (root / "a.bin").is_file() and not (root / "moved").exists()
+    assert response(save(6, b"", "/dir", "/moved")[1])[0] == 0 and (root / "moved").is_dir()
+    assert response(save(5, b"", "/a.bin", "/b.bin")[1])[0] == 0 and (root / "b.bin").is_file()
+
+
+def test_a_folder_lists_the_entries_it_had_when_it_was_opened(tmp_path):
+    p = process()
+    p.save_root = tmp_path
+    save = Requests(p, opened(p, open_save(p)[1]))
+    root = save.session.obj.root
+    (root / "a.bin").write_bytes(b"123")
+    (root / "b.bin").write_bytes(b"12345")
+    (root / "sub").mkdir()
+    directory = Requests(p, opened(p, save(9, struct.pack("<I", 3), "/")[1]))
+    (root / "a.bin").unlink()  # deleted while the game reads the listing
+    (root / "c.bin").write_bytes(b"new")
+
+    data = save.base + 0x1000
+    _, msg = directory(0, receives=[ipc.Buffer(data, 4 * 0x310)])
+    assert response(msg)[0] == 0 and response(msg)[1][:8] == struct.pack("<q", 3)
+    entries = [p.cpu.read(data + 0x310 * i, 0x310) for i in range(3)]
+    assert [(e[: e.index(0)], *struct.unpack_from("<bxxxq", e, 0x304)) for e in entries] == [
+        (b"a.bin", 1, 3), (b"b.bin", 1, 5), (b"sub", 0, 0)
+    ]  # fmt: skip

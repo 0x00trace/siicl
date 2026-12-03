@@ -10,6 +10,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from stat import S_ISDIR, S_ISREG
 
 from siicl.services.base import Call, Service, command, service, stub
 
@@ -24,6 +25,7 @@ RESULT_DIRECTORY_NOT_EMPTY = fs_result(8)
 RESULT_TARGET_NOT_FOUND = fs_result(1002)
 RESULT_OUT_OF_RANGE = fs_result(3005)
 RESULT_INVALID_PATH = fs_result(6001)
+RESULT_INVALID_SIZE = fs_result(6062)  # a negative size, or a buffer shorter than the size
 # A file used against its open mode: written past its end without the append bit, read without the
 # read bit, written or resized without the write bit.
 RESULT_APPEND_NOT_PERMITTED = fs_result(6201)
@@ -121,6 +123,8 @@ class File(Service):
 
     @command(1)
     def Write(self, call: Call) -> int:
+        """Arguments: an option word, then the offset and size; the data comes in a send buffer,
+        which must hold size bytes."""
         _, offset, size = call.args("I4xqq")
         data = call.in_buffer(0)[: max(size, 0)]
         call.note(f"{self.label}, offset {offset:#x}, size {size:#x}")
@@ -128,6 +132,8 @@ class File(Service):
             return RESULT_WRITE_NOT_PERMITTED
         if offset < 0 or size < 0:
             return RESULT_OUT_OF_RANGE
+        if len(data) < size:
+            return RESULT_INVALID_SIZE
 
         def write() -> int | None:
             with self.path.open("r+b") as f:
@@ -164,16 +170,23 @@ class File(Service):
 class Directory(Service):
     """An IDirectory: the entries of a host folder, read in 0x310-byte records (a NUL-terminated name
     of up to 0x300 bytes, an attribute byte, the type at 0x304, 0 for a folder and 1 for a file, and
-    the size at 0x308). The filter is a bit set: 1 folders, 2 files."""
+    the size at 0x308). The filter is a bit set: 1 folders, 2 files. The entries are the folder's when
+    it is opened, so that the game can delete entries as it reads them."""
 
     name = "fs IDirectory"
     ENTRY = 0x310
 
     def __init__(self, process, path: Path, filter: int) -> None:
         super().__init__(process)
-        self.entries = [
-            e for e in sorted(path.iterdir()) if (filter & 1 and e.is_dir()) or (filter & 2 and e.is_file())
-        ]
+        self.entries: list[tuple[str, int, int]] = []  # name, type, size
+        for entry in sorted(path.iterdir()):
+            try:
+                info = entry.stat()
+            except FileNotFoundError:
+                continue  # removed while the folder was listed
+            is_dir = S_ISDIR(info.st_mode)
+            if (filter & 1 and is_dir) or (filter & 2 and S_ISREG(info.st_mode)):
+                self.entries.append((entry.name, 0 if is_dir else 1, 0 if is_dir else info.st_size))
         self.next = 0
 
     @command(0)
@@ -181,13 +194,11 @@ class Directory(Service):
         out = call.out_buffer(0)
         records = []
         while self.next < len(self.entries) and (len(records) + 1) * self.ENTRY <= out.size:
-            entry = self.entries[self.next]
+            name, kind, size = self.entries[self.next]
             record = bytearray(self.ENTRY)
-            name = entry.name.encode()[:0x300]
-            record[: len(name)] = name
-            struct.pack_into(
-                "<bxxxq", record, 0x304, 0 if entry.is_dir() else 1, 0 if entry.is_dir() else entry.stat().st_size
-            )
+            encoded = name.encode()[:0x300]
+            record[: len(encoded)] = encoded
+            struct.pack_into("<bxxxq", record, 0x304, kind, size)
             records.append(bytes(record))
             self.next += 1
         call.write(out, b"".join(records))
@@ -237,7 +248,9 @@ class FileSystem(Service):
         """Arguments: an option word (bit 0 asks for a large file) and the size."""
         _, size = call.args("I4xq")
 
-        def create(path: Path) -> None:
+        def create(path: Path) -> int | None:
+            if size < 0:
+                return RESULT_INVALID_SIZE  # before the file is created
             if not path.parent.is_dir():
                 raise FileNotFoundError
             with path.open("xb") as f:
@@ -261,18 +274,26 @@ class FileSystem(Service):
     def DeleteDirectoryRecursively(self, call: Call) -> int:
         return self._run(call, lambda path: shutil.rmtree(path))
 
-    @command(5)
-    def RenameFile(self, call: Call) -> int:
+    def _rename(self, call: Call, is_kind) -> int:
+        """Rename the entry at the first path to the second when is_kind(entry) holds; the console
+        looks the entry up as the kind the command renames, so another kind is not found."""
+
         def rename(old: Path, new: Path) -> None:
+            if not is_kind(old):
+                raise FileNotFoundError
             if new.exists():
                 raise FileExistsError
             old.rename(new)
 
         return self._run(call, rename, paths=2)
 
+    @command(5)
+    def RenameFile(self, call: Call) -> int:
+        return self._rename(call, Path.is_file)
+
     @command(6)
     def RenameDirectory(self, call: Call) -> int:
-        return self.RenameFile(call)
+        return self._rename(call, Path.is_dir)
 
     @command(7)
     def GetEntryType(self, call: Call) -> int:
