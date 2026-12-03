@@ -16,6 +16,9 @@ number and by what the sample sends:
 - 1202: no arguments; the response carries one handle, the chat library's session
 - 1510: an image preference (64 bytes) and a u32; the response carries the image's size and alignment
 - 435: the same arguments; the response carries the image's size
+- 111, 423: create a native memory object and bind it to a range of memory (for each window image)
+- 429: create an image in a native memory object; the response carries the image's number
+- 315: the image's number and a u32, after 429
 """
 
 from __future__ import annotations
@@ -408,6 +411,11 @@ class DisplaySession(Service):
 class GraphicsSupervisor(Service):
     name = "gsv IGraphicsSupervisor"
 
+    def __init__(self, process) -> None:
+        super().__init__(process)
+        self.native_memory: dict[int, tuple] = {}  # command 111's numbers -> (kind, size, binding)
+        self.native_images: dict[int, tuple] = {}  # command 429's numbers -> (preference, count, memory)
+
     @command(4, "command 4 (boot)")
     def Boot(self, call: Call) -> int:
         pid, region = call.args("QQ")
@@ -505,6 +513,55 @@ class GraphicsSupervisor(Service):
     @command(434, "command 434")
     def Command434(self, call: Call) -> int:
         call.note(f"{call.arg('I')}")
+        return 0
+
+    # `nn::gs::sdk::CreateNativeMemoryWithGpukMemHandle` creates a native memory object for a range
+    # of the game's memory that the GPU driver knows by a handle, which the window system does for
+    # each window image. It sends 111 first: a byte (3 in the sample) and an unaligned u64 at the
+    # message's fourth byte, the size. The client reads a u32 after the result, the number it then
+    # names the object by. siicl numbers them from 1.
+    @command(111, "command 111 (create native memory)")
+    def CreateNativeMemory(self, call: Call) -> int:
+        kind, size = call.args("B3xQ")
+        number = len(self.native_memory) + 1
+        self.native_memory[number] = (kind, size, None)
+        call.note(f"kind {kind}, size {size:#x} -> {number}")
+        call.push("I", number)
+        return 0
+
+    # Then 423 binds the object to the memory: the number from 111, the memory's address and size
+    # (two unaligned u64s), the driver's handle (a u32), a u64 (the memory's offset in the driver's
+    # memory) and two zero u64s. The response carries only the result.
+    @command(423, "command 423 (bind native memory)")
+    def BindNativeMemory(self, call: Call) -> int:
+        number, address, size, handle, offset = call.args("IQQIQ")
+        kind = self.native_memory.get(number, (None,))[0]
+        self.native_memory[number] = (kind, size, (address, handle, offset))
+        call.note(f"{number}: {address:#x} + {size:#x}, handle {handle}, offset {offset:#x}")
+        return 0
+
+    # `nn::gpu::sdk::CreateNativeImageArray` then makes the window image in that memory with 429: the
+    # image preference of command 1510 (with 1 in the version word), a u32 (1 in the sample, probably
+    # the number of array layers) and the native memory's number from command 111. The client reads
+    # a u32 after the result, the image's number. siicl numbers the images from 1.
+    @command(429, "command 429 (create native image)")
+    def CreateNativeImage(self, call: Call) -> int:
+        words = call.args("16III")
+        preference, count, memory = words[:16], words[16], words[17]
+        number = len(self.native_images) + 1
+        self.native_images[number] = (preference, count, memory)
+        extent = preference[2]
+        width, height = (extent & 0xFFFF) + 1, (extent >> 16) + 1
+        call.note(f"{width}x{height}, format {preference[4]}, {count}, memory {memory} -> {number}")
+        call.push("I", number)
+        return 0
+
+    # The window system sends 315 for each window image it has made: the image's number from command
+    # 429 and a u32 (1 in the sample). The response carries only the result.
+    @command(315, "command 315 (window image)")
+    def Command315(self, call: Call) -> int:
+        image, value = call.args("II")
+        call.note(f"image {image}, {value}")
         return 0
 
     @command(1402, "command 1402 (GPU driver session)")

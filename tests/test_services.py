@@ -250,6 +250,35 @@ def test_the_supervisor_answers_the_size_of_a_window_image():
     assert (result, size) == (0, 1216 * 256)
 
 
+def test_the_supervisor_makes_a_window_image_in_native_memory():
+    from siicl.services import gfx
+
+    p = process()
+    supervisor = gfx.GraphicsSupervisor(p)
+    session = services.Session(supervisor)
+    tls = p.main_thread.tls
+
+    send(p, session, tipc(111, struct.pack("<B3xQ", 3, 0x40000)))
+    assert struct.unpack_from("<II", p.cpu.read(tls, 16), 8) == (0, 1)
+    send(p, session, tipc(111, struct.pack("<B3xQ", 3, 0x40000)))
+    assert struct.unpack_from("<II", p.cpu.read(tls, 16), 8) == (0, 2)
+
+    text, _ = send(p, session, tipc(423, struct.pack("<IQQIQQQ", 2, 0x5000_1000, 0x40000, 7, 0x1000, 0, 0)))
+    assert "2: 0x50001000 + 0x40000, handle 7, offset 0x1000" in text
+    assert struct.unpack_from("<I", p.cpu.read(tls, 12), 8) == (0,)
+    assert supervisor.native_memory[2] == (3, 0x40000, (0x5000_1000, 7, 0x1000))
+
+    preference = struct.pack("<16I", 0, 1, (64 - 1) | (32 - 1) << 16, 0, 5, 0x20, 1, 1, *[0] * 8)
+    text, _ = send(p, session, tipc(429, preference + struct.pack("<II", 1, 2)))
+    assert "(64x32, format 5, 1, memory 2 -> 1)" in text
+    assert struct.unpack_from("<II", p.cpu.read(tls, 16), 8) == (0, 1)
+    assert supervisor.native_images[1][1:] == (1, 2)
+
+    text, _ = send(p, session, tipc(315, struct.pack("<II", 1, 1)))
+    assert "image 1, 1" in text
+    assert struct.unpack_from("<I", p.cpu.read(tls, 12), 8) == (0,)
+
+
 def test_the_supervisor_hands_the_chat_library_a_session_with_an_event():
     from siicl.kernel import ReadableEvent
     from siicl.services import gfx
