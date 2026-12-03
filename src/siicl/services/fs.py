@@ -470,15 +470,16 @@ class FileSystemProxy(Service):
         space, program, user_lo, user_hi, system_id, kind, rank, index = call.args("B7xQQQQBBH")
         name = f"{SAVE_TYPES.get(kind, f'type {kind}')} save"
         owner = program or getattr(self.process, "program_id", 0)
+        key = f"{space}-{kind}-{owner:016x}-{user_hi:016x}{user_lo:016x}-{system_id:016x}-{rank}-{index}"
         call.note(
             f"{SAVE_SPACES.get(space, f'space {space}')} space, {name}, program {owner:#x}"
             + (" (the caller)" if not program else "")
             + f", user {user_hi:016x}{user_lo:016x}, system ID {system_id:#x}, rank {rank}, index {index}"
+            + f": folder {key}"
         )
         root = getattr(self.process, "save_root", None)
         if root is None:
             return RESULT_TARGET_NOT_FOUND
-        key = f"{space}-{kind}-{owner:016x}-{user_hi:016x}{user_lo:016x}-{system_id:016x}-{rank}-{index}"
         folder, store = root / key, getattr(self.process, "save_store", None)
         store = store / key if store is not None else None
         if not folder.is_dir():

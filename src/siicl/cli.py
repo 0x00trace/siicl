@@ -8,6 +8,7 @@ import os
 import shutil
 import struct
 import sys
+import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -182,20 +183,21 @@ def cmd_boot(args: argparse.Namespace) -> int:
     label = f"{title_id:016X}" if title_id is not None else source.stem
     out_dir = paths.ensure_outside_repo(Path(args.out) if args.out else paths.cache_dir() / label)
     gputrace.Trace.folder_from_environment()  # refused here, before the boot, when it is in the repository
-    # The save data the game works on, a folder that each boot empties. Without --save the boot starts
-    # as a console that has never run the game; with it, each save starts as a copy of its folder in
-    # the --save folder, and the game's commits replace that folder. The two must not overlap, or
-    # emptying the first would delete the saves the second keeps.
-    save_root, store = out_dir / "save", None
+    # The save data the game works on is a folder that the boot makes in out_dir and removes when it
+    # ends. Without --save the boot starts as a console that has never run the game; with it, each save
+    # starts as a copy of its folder in the --save folder, and the game's commits replace that folder,
+    # which must then not hold out_dir.
+    store = None
     if args.save:
         store = paths.ensure_outside_repo(Path(args.save).expanduser())
-        if store.is_relative_to(save_root) or save_root.is_relative_to(store):
+        if out_dir.is_relative_to(store):
             print(
-                f"siicl: --save {store} overlaps {save_root}, the save data each boot empties; "
-                "choose a folder outside it",
+                f"siicl: --save {store} holds {out_dir}, where the boot keeps the copy of the save data the "
+                "game works on; choose a folder outside it",
                 file=sys.stderr,
             )
             return 2
+    frames_dir, log_path = out_dir / "frames", out_dir / "boot.log"
     out_dir.mkdir(parents=True, exist_ok=True)
     backend = _cpu_backend(args.cpu)
     if backend is None:
@@ -207,34 +209,38 @@ def cmd_boot(args: argparse.Namespace) -> int:
     process.input_script = script
     process.window = None
     process.gpu = args.gpu if args.gpu is not None else ("vulkan" if args.window else _default_gpu())
-    process.frames_dir = out_dir / "frames"
+    process.frames_dir = frames_dir
     process.max_frames, process.frame_step = args.frames, args.frame_step
-    for old in process.frames_dir.glob("frame-*.png"):
+    for old in frames_dir.glob("frame-*.png"):
         old.unlink()
-    log_path = out_dir / "boot.log"
     reader = nup.NupReader(source) if not source.is_dir() else None
     if reader is not None:
         process.romfs = _romfs_image(reader)
-    process.save_root = save_root
-    shutil.rmtree(save_root, ignore_errors=True)
     if store is not None:
         process.save_store = store
         store.mkdir(parents=True, exist_ok=True)
-    with log_path.open("w") as log:
-        print(
-            f"siicl boot log for {source.name}" + (f", title {title_id:016X}" if title_id is not None else ""), file=log
-        )
-        if args.window:
-            print(_open_window(process, label), file=log)
-        end = boot.boot(process, log, max_seconds=args.seconds)
-        backend = process.services.get("gpu backend")
-        if backend is not None:
-            print(backend.summary(), file=log)
-            backend.close()
-        if process.window is not None:
-            process.window.close()
-    if reader is not None:
-        reader.close()
+    # A folder of this boot's own, so that a boot never removes save data it did not make, such as the
+    # working copy of another boot with the same output folder.
+    process.save_root = Path(tempfile.mkdtemp(prefix="save-", dir=out_dir))
+    try:
+        with log_path.open("w") as log:
+            print(
+                f"siicl boot log for {source.name}" + (f", title {title_id:016X}" if title_id is not None else ""),
+                file=log,
+            )
+            if args.window:
+                print(_open_window(process, label), file=log)
+            end = boot.boot(process, log, max_seconds=args.seconds)
+            backend = process.services.get("gpu backend")
+            if backend is not None:
+                print(backend.summary(), file=log)
+                backend.close()
+            if process.window is not None:
+                process.window.close()
+    finally:
+        shutil.rmtree(process.save_root, ignore_errors=True)
+        if reader is not None:
+            reader.close()
     print(f"stopped at {process.seconds:.6f} s: {boot.describe_end(process, end)}")
     print(f"Wrote {log_path}", file=sys.stderr)
     return 0

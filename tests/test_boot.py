@@ -181,25 +181,41 @@ def _boot_process(monkeypatch):
     return booted
 
 
-def test_boot_command_starts_each_boot_with_empty_save_data(tmp_path, monkeypatch):
-    booted, src, out = _boot_process(monkeypatch), _game(tmp_path), tmp_path / "out"
-    (out / "save" / "a-save").mkdir(parents=True)
+def test_each_boot_works_on_empty_save_data_in_a_folder_of_its_own(tmp_path, monkeypatch):
+    src, out, real, roots = _game(tmp_path), tmp_path / "out", boot.boot, []
+    monkeypatch.setattr(
+        boot,
+        "boot",
+        lambda p, log, **kw: roots.append((p.save_root, list(p.save_root.iterdir()))) or real(p, log, **kw),
+    )
+    # Folders the boot did not make: one of its own name from earlier versions, and the working copy
+    # of another boot that runs with the same output folder.
+    for name in ("save", "save-live"):
+        (out / name / "a-save").mkdir(parents=True)
+        (out / name / "a-save" / "a.bin").write_bytes(b"kept")
     assert cli.main(["boot", str(src), "--out", str(out)]) == 0
-    assert booted[0].save_root == out / "save" and booted[0].save_store is None
-    assert not (out / "save").exists()
+    assert cli.main(["boot", str(src), "--out", str(out)]) == 0
+    assert roots[0][0] != roots[1][0] and [files for _, files in roots] == [[], []]
+    assert all(root.parent == out.resolve() and root.name.startswith("save-") for root, _ in roots)
+    assert not any(root.exists() for root, _ in roots)  # removed when the boot ends
+    assert sorted(f.name for f in out.glob("save*")) == ["save", "save-live"]
+    assert all((out / name / "a-save" / "a.bin").read_bytes() == b"kept" for name in ("save", "save-live"))
 
 
 def test_boot_command_keeps_save_data_in_the_save_folder(tmp_path, monkeypatch):
     booted, src, out, kept = _boot_process(monkeypatch), _game(tmp_path), tmp_path / "out", tmp_path / "kept"
-    (out / "save" / "a-save").mkdir(parents=True)
     (kept / "a-save").mkdir(parents=True)
     (kept / "a-save" / "a.bin").write_bytes(b"seeded")
     assert cli.main(["boot", str(src), "--out", str(out), "--save", str(kept)]) == 0
-    assert booted[0].save_root == out / "save" and booted[0].save_store == kept.resolve()
-    assert not (out / "save").exists()  # the copy the game works on starts afresh
+    assert booted[0].save_root.parent == out.resolve() and booted[0].save_store == kept.resolve()
     assert (kept / "a-save" / "a.bin").read_bytes() == b"seeded"
     assert cli.main(["boot", str(src), "--out", str(out), "--save", str(tmp_path / "new")]) == 0
     assert (tmp_path / "new").is_dir()
+    # A folder in the output folder will do, even the one earlier versions emptied at each boot.
+    (out / "save" / "a-save").mkdir(parents=True)
+    (out / "save" / "a-save" / "a.bin").write_bytes(b"kept")
+    assert cli.main(["boot", str(src), "--out", str(out), "--save", str(out / "save")]) == 0
+    assert (out / "save" / "a-save" / "a.bin").read_bytes() == b"kept"
 
 
 def test_boot_command_refuses_a_gpu_trace_folder_inside_the_repository(tmp_path, capsys, monkeypatch):
@@ -210,14 +226,9 @@ def test_boot_command_refuses_a_gpu_trace_folder_inside_the_repository(tmp_path,
     assert not inside.exists() and not (tmp_path / "out").exists()
 
 
-@pytest.mark.parametrize(
-    "save", ["out/save", "out/save/kept", "out", "."], ids=["same", "inside", "parent", "grandparent"]
-)
-def test_boot_command_refuses_a_save_folder_that_overlaps_the_save_data_it_empties(tmp_path, capsys, save):
-    src, out, kept = _game(tmp_path), tmp_path / "out", tmp_path / save
-    (out / "save" / "kept" / "a-save").mkdir(parents=True)
-    (out / "save" / "kept" / "a-save" / "a.bin").write_bytes(b"kept")
-    assert cli.main(["boot", str(src), "--out", str(out), "--save", str(kept)]) == 2
-    assert "overlaps" in capsys.readouterr().err
-    assert (out / "save" / "kept" / "a-save" / "a.bin").read_bytes() == b"kept"
+@pytest.mark.parametrize("save", ["out", "."], ids=["same", "parent"])
+def test_boot_command_refuses_a_save_folder_that_holds_its_output_folder(tmp_path, capsys, save):
+    src, out = _game(tmp_path), tmp_path / "out"
+    assert cli.main(["boot", str(src), "--out", str(out), "--save", str(tmp_path / save)]) == 2
+    assert "where the boot keeps the copy of the save data" in capsys.readouterr().err
     assert not (out / "boot.log").exists()
