@@ -240,9 +240,13 @@ class Trace:
     def presented(self, text: str) -> None:
         self.flush()
         self.line(f"present {text}")
+        self.sync()
+        self.present += 1
+
+    def sync(self) -> None:
+        """Write out the lines the log holds, so that a failure to write them is noted."""
         if self.error is None:
             self._write(self.log.flush)
-        self.present += 1
 
     def close(self) -> None:
         try:

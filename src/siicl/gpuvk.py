@@ -49,6 +49,8 @@ USER_CLIP_ENABLE = 0x1510
 # A texture header's component sources (0 zero, 2-5 R-A, 6 and 7 one) as VkComponentSwizzle values.
 # Depth-stencil formats, whose stencil a texture can sample as unsigned integers.
 _STENCIL_FORMATS = {surfaces.VK_D24_UNORM_S8_UINT, surfaces.VK_D32_SFLOAT_S8_UINT}
+_Z24S8 = 0x29  # the texture format of the stencil in the low byte of each word and the depth above it
+_STORED = "\0"  # in a dispatch's trace, where a count of the memory it stored to goes (_describe_tic)
 _SWIZZLE = {0: 1, 2: 3, 3: 4, 4: 5, 5: 6, 6: 2, 7: 2}
 # A sampler's address modes as VkSamplerAddressMode; the mirror-once modes (5-7) are approximated.
 _ADDRESS = {
@@ -368,6 +370,14 @@ def sampler(desc: surfaces.SamplerDesc, note: Callable[[str], None] = lambda tex
     )
 
 
+def _stencil_above(data: bytes) -> bytes:
+    """Z24S8 texels, the stencil in the low byte of each little-endian word and the depth in the 24
+    bits above it, as D24_UNORM_S8_UINT's linear texels (siicl.vkdraw), the depth below the stencil."""
+    out = bytearray(len(data))
+    out[0::4], out[1::4], out[2::4], out[3::4] = data[1::4], data[2::4], data[3::4], data[0::4]
+    return bytes(out)
+
+
 def _describe(desc: SurfaceDesc) -> str:
     return f"{desc.address:#x} {desc.format.name} {desc.width}x{desc.height}"
 
@@ -514,10 +524,11 @@ class VulkanBackend:
             f"copy {source:#x} -> {target:#x} length {count} lines {lines} launch {launch:#x}: {', '.join(ends)}"
         )
 
-    def _describe_tic(self, pool: int, limit: int, tic: int) -> str:
+    def _describe_tic(self, pool: int, limit: int, tic: int, stored: list[SurfaceDesc] | None = None) -> str:
         """For the trace: entry tic of a texture header pool, the surface it describes, and whether
         the backend rendered that surface or, in the presents with images, how much of its memory is
-        not zero."""
+        not zero. For an image a dispatch stores to, that is read after the dispatch: its surface is
+        added to `stored`, and the text ends in _STORED in place of the count."""
         if not pool or tic > limit:
             return f"tic {tic} outside its pool"
         raw = self._read_gpu(pool + 32 * tic, 32)
@@ -540,9 +551,15 @@ class VulkanBackend:
             return text + f", rendered as {_describe(rendered[1])} (write {rendered[0]})"
         text += self._in_rendered(cpu)
         if self.trace.images:  # reading the memory costs: only in the presents with images
-            data = self._read_gpu(desc.address, min(surfaces.surface_size(desc), 1 << 22))
-            text += ", memory not mapped" if data is None else f", {_nonzero(data)}"
+            if stored is not None:
+                stored.append(desc)
+                return text + _STORED
+            text += self._nonzero_memory(desc)
         return text
+
+    def _nonzero_memory(self, desc: SurfaceDesc) -> str:
+        data = self._read_gpu(desc.address, min(surfaces.surface_size(desc), 1 << 22))
+        return ", memory not mapped" if data is None else f", {_nonzero(data)}"
 
     def _program_summary(self, code: bytes) -> tuple[str, list, dict]:
         """For the trace: a compute program's instruction count and memory instructions, with the
@@ -571,36 +588,59 @@ class VulkanBackend:
         found = self._programs_seen[key] = (text, textures, images)
         return found
 
-    def _trace_dispatch(self, event: gpu.Dispatch, outcome: str) -> None:
-        """For the trace: a dispatch's outcome, its QMD's program and launch shape, the texture
-        headers of the textures and images the program reads, and the images of a scaled copy."""
+    def _describe_dispatch(self, event: gpu.Dispatch) -> tuple[str, list[SurfaceDesc]] | None:
+        """For the trace: what a dispatch launches, read before it runs, as what it stores can change
+        its constant buffers and texture headers, and the images it stores to (_describe_tic); None
+        in a present without lines. A failure to read it is noted, and changes nothing the dispatch
+        does."""
+        if self.trace is None or not self.trace.active:
+            return None
+        stored: list[SurfaceDesc] = []
+        try:
+            return self._dispatch_text(event, stored), stored
+        except (ValueError, vk.VulkanError) as err:
+            self.note(f"the trace of a dispatch failed: {err}")
+            return f", not described: {err}", []
+
+    def _trace_dispatch(self, outcome: str, described: tuple[str, list[SurfaceDesc]] | None) -> None:
+        """For the trace: a dispatch's outcome, what it launched (_describe_dispatch) with how much
+        of each image it stored to is not zero, then the images of a scaled copy."""
         note, self._dispatch_note = self._dispatch_note, ""
         dumps, self._dispatch_dumps = self._dispatch_dumps, []
-        if not self.trace.active:
+        if described is None:
             self.trace.skip()
             return
-        self._dispatch_line(event, outcome, note)
-        for desc, what in dumps:
-            self.trace.dump(desc, what)
+        text, stored = described
+        try:
+            for desc in stored:
+                text = text.replace(_STORED, self._nonzero_memory(desc), 1)
+        except (ValueError, vk.VulkanError) as err:
+            self.note(f"the trace of a dispatch failed: {err}")
+            text = text.replace(_STORED, "")
+        self.trace.line(f"dispatch: {outcome}{text}{note}")
+        try:
+            for desc, what in dumps:
+                self.trace.dump(desc, what)
+        except (ValueError, vk.VulkanError) as err:
+            self.note(f"the trace of a dispatch failed: {err}")
 
-    def _dispatch_line(self, event: gpu.Dispatch, outcome: str, note: str) -> None:
-        """The line of _trace_dispatch."""
-        text = f"dispatch: {outcome}, QMD at {event.qmd_address:#x}" + (" inline" if event.inline else "")
+    def _dispatch_text(self, event: gpu.Dispatch, stored: list[SurfaceDesc]) -> str:
+        """The QMD of a dispatch, its program and launch shape, and the texture headers of the
+        textures and images the program reads; the images' surfaces are added to `stored`."""
+        text = f", QMD at {event.qmd_address:#x}" + (" inline" if event.inline else "")
         if event.inline:
             words = event.qmd
         else:
             raw = self._read_gpu(event.qmd_address, 0x100)
             words = struct.unpack("<64I", raw) if raw is not None else ()
         if len(words) < 64:
-            self.trace.line(f"{text}, QMD not mapped{note}")
-            return
+            return f"{text}, QMD not mapped"
         qmd = gpu.Qmd.parse(tuple(words))
         cbufs = {bank: f"{size} bytes at {address:#x}" for bank, (address, size) in sorted(qmd.cbufs.items())}
         text += f", program {qmd.program:#x} grid {qmd.grid} block {qmd.block} constant buffers {cbufs}"
         code = self._compute_code(qmd.program, keep=False)
         if isinstance(code, str):
-            self.trace.line(f"{text}\n       program {code}{note}")
-            return
+            return f"{text}\n       program {code}"
         summary, textures, images = self._program_summary(code)
         text += f"\n       {summary}"
         regs = event.regs or {}
@@ -620,11 +660,11 @@ class VulkanBackend:
                 return f"constant buffer {bank} has no word at {offset:#x}"
             return int.from_bytes(data[offset : offset + 4], "little")
 
-        def describe(*words: int | str) -> str:
+        def describe(*words: int | str, stored: list[SurfaceDesc] | None = None) -> str:
             unread = [w for w in words if isinstance(w, str)]
             if unread:
                 return f"handle not read: {unread[0]}"
-            return self._describe_tic(pool, limit, functools.reduce(operator.or_, words) & 0xFFFFF)
+            return self._describe_tic(pool, limit, functools.reduce(operator.or_, words) & 0xFFFFF, stored)
 
         for bank, offset, offset2, dim, shadow in textures:
             handle = f"c[{bank}][{offset:#x}]" + (f" | c[{bank}][{offset2:#x}]" if offset2 >= 0 else "")
@@ -633,8 +673,8 @@ class VulkanBackend:
             text += f"\n       texture {handle} {dim}{compare}: {describe(*words)}"
         for (bank, index), (dim, channels) in images.items():
             text += f"\n       image c[{bank}][{4 * index:#x}] {dim} channels {channels}: "
-            text += describe(word(bank, 4 * index))
-        self.trace.line(text + note)
+            text += describe(word(bank, 4 * index), stored=stored)
+        return text
 
     def _describe_state(self, state: drawstate.DrawState) -> str:
         """For the trace: the targets of a draw with the memory they map to, its first viewport and
@@ -727,7 +767,7 @@ class VulkanBackend:
                     border = how.border | 1 if how.border <= vkdraw.BORDER_INT_OPAQUE_WHITE else how.border
                     nearest = vkdraw.FILTER_NEAREST
                     how = replace(how, mag_filter=nearest, min_filter=nearest, mipmap=vkdraw.MIPMAP_NEAREST,
-                                  border=border)  # fmt: skip
+                                  border=border, compare=None)  # fmt: skip
                 textures[number, b.binding] = (desc, how, components, _VIEW[b.dim], stencil)
 
         return textures
@@ -736,9 +776,10 @@ class VulkanBackend:
         """The surface a texture header names, its view's swizzle and whether the view is of its stencil,
         uploaded when guest memory has changed, or why a draw that samples it is skipped.
 
-        A depth-stencil header whose swizzle's x names the component of type UINT samples the stencil:
-        the view of the stencil aspect holds it in R, so the sources naming it read R, and the others
-        (the depth) read zero."""
+        A depth-stencil format's depth and stencil are its components R and G, the stencil the one of
+        type UINT, and a header whose swizzle names that one, in any lane, samples the stencil. The
+        view of either aspect holds it in R: the sources naming that aspect's component read R, and
+        the ones naming the other's read zero."""
         header = surfaces.TextureHeader.parse(raw)
         if header.format is None:
             self.texture_counts[f"unknown format {header.components:#x}/{header.data_types[0]}"] += 1
@@ -750,14 +791,15 @@ class VulkanBackend:
             self.note(f"{binding.dim} textures are not bound")
             return "draws skipped: 1D texture"
         components = tuple(_SWIZZLE.get(source, 1) for source in header.swizzle)
-        part = header.swizzle[0] - 2  # the component x reads (R, G, B, A), when one
-        stencil = header.format.vk in _STENCIL_FORMATS and 0 <= part < 4 and header.data_types[part] == surfaces.UINT
-        if stencil:
-            if binding.shadow:
+        stencil = False
+        if header.format.vk in _STENCIL_FORMATS:
+            unsigned = {source: header.data_types[source - 2] == surfaces.UINT for source in (2, 3)}  # R, G
+            stencil = any(unsigned[source] for source in header.swizzle if source in unsigned)
+            if stencil and binding.shadow:
                 self.note("a depth comparison with a stencil texture")
                 return "draws skipped: depth comparison of a stencil texture"
             components = tuple(
-                3 if source == part + 2 else 1 if 2 <= source <= 5 else _SWIZZLE.get(source, 1)
+                (3 if unsigned[source] == stencil else 1) if source in unsigned else _SWIZZLE.get(source, 1)
                 for source in header.swizzle
             )
         desc = header.desc()
@@ -814,6 +856,8 @@ class VulkanBackend:
         if texture is not None and texture.crc == crc:
             texture.epoch = self.epoch
             return texture.desc, components, stencil
+        if header.components == _Z24S8:
+            data = _stencil_above(data)
         cpu_desc = desc.with_address(cpu)
         try:
             for level in range(desc.levels):
@@ -1173,16 +1217,14 @@ class VulkanBackend:
         return True
 
     def dispatch(self, event: gpu.Dispatch) -> None:
+        described = self._describe_dispatch(event)  # before the dispatch writes to guest memory
         try:
             outcome = self._dispatch(event)
         except (ValueError, vk.VulkanError) as err:
             self.note(f"a dispatch failed: {err}")
             outcome = "dispatches that failed"
         if self.trace is not None:
-            try:
-                self._trace_dispatch(event, outcome)
-            except (ValueError, vk.VulkanError) as err:  # the trace changes nothing the dispatch did
-                self.note(f"the trace of a dispatch failed: {err}")
+            self._trace_dispatch(outcome, described)
         self.counts[outcome] += 1
 
     def _compute_code(self, address: int, *, keep: bool = True) -> bytes | str:
@@ -1459,6 +1501,8 @@ class VulkanBackend:
         return f"{path.name} ({source} {desc.format.name} at {desc.address:#x})"
 
     def summary(self) -> str:
+        if self.trace is not None:  # a write that fails says so here
+            self.trace.sync()
         parts = [f"{n} {what}" for what, n in sorted(self.counts.items())]
         shown = f", {self.window_shown} shown in the window" if self.window_shown else ""
         lines = [f"vulkan: {', '.join(parts) or 'nothing'}, {len(self.frames)} frames written{shown}"]

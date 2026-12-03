@@ -565,34 +565,42 @@ def test_a_rendered_surface_is_sampled_and_noted_only_when_its_size_or_format_di
         assert (tmp_path / str(width) / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
 
 
-STENCIL_PROGRAM = [
-    ipa(4, 0x80),
-    ipa(5, 0x84),
-    tex("TEX", 0, 4, 5, 2, 0x20),
-    ("I2FP.F32.U32 R0, R0", 0x245, {16: 0, 32: 0, 75: 2, 84: 2}),
-    (
-        "FMUL R0, R0, 0.0039215688593685626984",
-        0x820,
-        {16: 0, 24: 0, 32: struct.unpack("<I", struct.pack("<f", 1 / 255))[0], 84: 4},
-    ),
-    ("I2FP.F32.U32 R3, R3", 0x245, {16: 3, 32: 3, 75: 2, 84: 2}),
-    exit_(),
-    bra_self(7),
-]
+def stencil_program(lane=0):
+    """A pixel program that samples the texture whose handle is at c[2][0x20] and writes the unsigned
+    integer in `lane` over 255, and alpha one."""
+    one_255 = struct.unpack("<I", struct.pack("<f", 1 / 255))[0]
+    return [
+        ipa(4, 0x80),
+        ipa(5, 0x84),
+        tex("TEX", 0, 4, 5, 2, 0x20),
+        (f"I2FP.F32.U32 R{lane}, R{lane}", 0x245, {16: lane, 32: lane, 75: 2, 84: 2}),
+        (f"FMUL R{lane}, R{lane}, 0.0039215688593685626984", 0x820, {16: lane, 24: lane, 32: one_255, 84: 4}),
+        ("I2FP.F32.U32 R3, R3", 0x245, {16: 3, 32: 3, 75: 2, 84: 2}),
+        exit_(),
+        bra_self(7),
+    ]
 
 
-def test_the_stencil_of_a_depth_stencil_surface_is_sampled_as_an_unsigned_integer(drawer, tmp_path):
-    """A header of the D32 float and S8 layout whose swizzle's x names its UINT component samples the
-    stencil a clear wrote, as an integer the program converts to a colour."""
+STENCIL_PROGRAM = stencil_program()
+
+
+@pytest.mark.parametrize(("lane", "compare"), [(0, False), (0, True), (1, False)], ids=["x", "x-compare", "y"])
+def test_the_stencil_of_a_depth_stencil_surface_is_sampled_as_an_unsigned_integer(drawer, tmp_path, lane, compare):
+    """A header of the D32 float and S8 layout whose swizzle names its UINT component, in any lane,
+    samples the stencil a clear wrote, as an integer the program converts to a colour. A sampler
+    that compares changes nothing: the program's sample doesn't compare."""
     renderer = drawer
     if not renderer.gpu.format_features(s.VK_D32_SFLOAT_S8_UINT):
         pytest.skip(f"{renderer.gpu.name} has no D32_SFLOAT_S8_UINT")
     source = ADDRESS + 0x100_0000
     memory, read = texture_memory()
-    pixel = pixel_header({0: 0xAA}, 0xF, 0) + program(*STENCIL_PROGRAM)
+    pixel = pixel_header({0: 0xAA}, 0xF, 0) + program(*stencil_program(lane))
     memory[PIXEL_PROGRAM - MEMORY : PIXEL_PROGRAM - MEMORY + len(pixel)] = pixel
-    swizzle = (s.SOURCE_G, s.SOURCE_ZERO, s.SOURCE_ZERO, s.SOURCE_ONE_INT)
+    swizzle = [s.SOURCE_ZERO, s.SOURCE_ZERO, s.SOURCE_ZERO, s.SOURCE_ONE_INT]
+    swizzle[lane] = s.SOURCE_G
     types = (s.FLOAT, s.UINT, s.UNORM, s.UNORM)
+    if compare:  # a depth comparison that never passes
+        memory[TSC + 32 * 5 - MEMORY : TSC + 32 * 5 + 4 - MEMORY] = struct.pack("<I", 2 | 2 << 3 | 2 << 6 | 1 << 9)
     header = texture_header(source, 64, 32, 0, swizzle, fmt=0x05, types=types)
     memory[TIC + 32 * 3 - MEMORY : TIC + 32 * 4 - MEMORY] = header
     stencil_clear = [
@@ -607,8 +615,37 @@ def test_the_stencil_of_a_depth_stencil_surface_is_sampled_as_an_unsigned_intege
     assert backend.texture_counts == {"rendered surfaces sampled": 1}
     assert backend.shader_counts["pixel programs translated, sampling textures, integer texture variant"] == 1
     executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
-    black, red = bytes((0, 0, 0, 255)), bytes((0x80, 0, 0, 255))
-    rows = [black * 64] * 8 + [black * 16 + red * 32 + black * 16] * 16 + [black * 64] * 8
+    black, inside = bytes((0, 0, 0, 255)), bytearray((0, 0, 0, 255))
+    inside[lane] = 0x80
+    rows = [black * 64] * 8 + [black * 16 + inside * 32 + black * 16] * 16 + [black * 64] * 8
+    assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
+
+
+@pytest.mark.parametrize("aspect", ["stencil", "depth"])
+def test_a_z24s8_texture_in_guest_memory_has_its_stencil_in_the_low_byte(drawer, tmp_path, aspect):
+    """Z24S8 keeps the stencil in the low byte of each word and the depth in the 24 bits above it,
+    the other way round from D24_UNORM_S8_UINT: a header naming its UINT component samples the low
+    byte, and one naming its UNORM component the depth."""
+    renderer = drawer
+    if not renderer.gpu.format_features(s.VK_D24_UNORM_S8_UINT):
+        pytest.skip(f"{renderer.gpu.name} has no D24_UNORM_S8_UINT")
+    memory, read = texture_memory()
+    if aspect == "stencil":
+        pixel = pixel_header({0: 0xAA}, 0xF, 0) + program(*stencil_program())
+        memory[PIXEL_PROGRAM - MEMORY : PIXEL_PROGRAM - MEMORY + len(pixel)] = pixel
+        swizzle, colour = (s.SOURCE_R, s.SOURCE_ZERO, s.SOURCE_ZERO, s.SOURCE_ONE_INT), (0x80, 0, 0, 255)
+    else:  # texture_memory's program writes what it samples
+        swizzle, colour = (s.SOURCE_G, s.SOURCE_G, s.SOURCE_G, s.SOURCE_ONE_FLOAT), (0x3F, 0x3F, 0x3F, 255)
+    header = texture_header(TEXEL, 16, 16, 1, swizzle, fmt=0x29, types=(s.UINT, s.UNORM, s.UNORM, s.UNORM))
+    memory[TIC + 32 * 3 - MEMORY : TIC + 32 * 4 - MEMORY] = header
+    texels = s.swizzle(struct.pack("<I", 0x3F1234 << 8 | 0x80) * 256, s.TextureHeader.parse(header).desc())
+    memory[TEXEL - MEMORY : TEXEL - MEMORY + len(texels)] = texels
+    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=1, read=read)
+    executor = run(backend, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
+    assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
+    executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
+    black, inside = bytes((0, 0, 0, 255)), bytes(colour)
+    rows = [black * 64] * 8 + [black * 16 + inside * 32 + black * 16] * 16 + [black * 64] * 8
     assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
 
 
@@ -703,6 +740,63 @@ def test_a_trace_that_cannot_write_stops_without_stopping_the_gpu(tmp_path, monk
     assert {text: n for text, n in backend.notes.items() if "trace" in text} == {
         "the GPU trace stopped: [Errno 28] No space left on device": 1
     }
+
+
+def test_the_trace_gives_the_bindings_a_dispatch_read_before_it_wrote(renderer, tmp_path, monkeypatch):
+    """A launch whose constant buffer is in the surface it stores to: the trace names the texture
+    header the handle named when the launch read it, not the texels stored over the handle."""
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
+    memory, read, put = store_texels_memory()
+    put(LUT + 0x20, struct.pack("<I", 2))
+    words = qmd_words(COMPUTE_PROGRAM, (2, 1, 1), (2, 4, 4), 0, 16, {0: (LUT, 0x100), 3: (CONSTANTS, 0x10)})
+    backend = gpuvk.VulkanBackend(renderer, read=read, write=put)
+    run(backend, *inline_launch(words))
+    assert backend.counts["dispatches carried out"] == 1, backend.counts
+    assert memory[LUT + 0x20 - MEMORY : LUT + 0x24 - MEMORY] != struct.pack("<I", 2)  # stored over
+    backend.trace.close()
+    lines = (tmp_path / "trace.log").read_text(encoding="utf-8").splitlines()
+    assert any(line.startswith("       image c[0][0x20] 3D channels 4: tic 2 ") for line in lines), lines
+
+
+def test_a_dispatch_the_trace_cannot_describe_keeps_its_line(renderer, tmp_path, monkeypatch):
+    """Its line says why there is nothing more, so the lines after it keep the numbers they have
+    whichever present the log starts at."""
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
+    memory, read, put = store_texels_memory()
+    backend = gpuvk.VulkanBackend(renderer, read=read, write=put)
+
+    def fail(code):
+        raise ValueError("summary failed")
+
+    monkeypatch.setattr(backend, "_program_summary", fail)
+    run(backend, *inline_launch(STORE_TEXELS_QMD))
+    backend.copy_launched(0x1000, 0x2000, 4, 1, 0x181)
+    backend.trace.close()
+    assert backend.counts["dispatches carried out"] == 1, backend.counts
+    lines = (tmp_path / "trace.log").read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "000001 f1 dispatch: dispatches carried out, not described: summary failed", lines
+    assert lines[1].startswith("000002 f1 copy "), lines
+
+
+def test_the_summary_says_when_the_end_of_the_trace_cannot_be_written(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(tmp_path))
+
+    class Buffered:
+        def write(self, text):
+            pass
+
+        def flush(self):
+            raise OSError(28, "No space left on device")
+
+        def close(self):
+            self.flush()
+
+    backend = gpuvk.VulkanBackend(object(), read=lambda address, size: None)
+    log, backend.trace.log = backend.trace.log, Buffered()
+    backend.copy_launched(0x1000, 0x2000, 4, 1, 0x181)  # a line after the last present
+    assert "vulkan note (1x): the GPU trace stopped: [Errno 28] No space left on device" in backend.summary()
+    backend.trace.close()
+    log.close()
 
 
 def test_the_trace_says_when_a_texture_handle_is_not_read(tmp_path, monkeypatch):
