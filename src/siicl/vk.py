@@ -51,7 +51,7 @@ LAYOUT_UNDEFINED, LAYOUT_GENERAL, LAYOUT_TRANSFER_SRC, LAYOUT_TRANSFER_DST = 0, 
 DESCRIPTOR_STORAGE_IMAGE, DESCRIPTOR_STORAGE_BUFFER = 3, 7
 STAGE_COMPUTE_BIT = 0x20
 BIND_POINT_COMPUTE = 1
-MEMORY_DEVICE_LOCAL, MEMORY_HOST_VISIBLE, MEMORY_HOST_COHERENT = 0x1, 0x2, 0x4
+MEMORY_DEVICE_LOCAL, MEMORY_HOST_VISIBLE, MEMORY_HOST_COHERENT, MEMORY_HOST_CACHED = 0x1, 0x2, 0x4, 0x8
 BUFFER_USAGE = 0x1 | 0x2 | 0x20  # transfer source, transfer destination, storage
 IMAGE_USAGE = 0x1 | 0x2 | 0x8  # transfer source, transfer destination, storage
 PIPE_TOP, PIPE_COMPUTE, PIPE_TRANSFER, PIPE_HOST = 0x1, 0x800, 0x1000, 0x4000
@@ -875,14 +875,16 @@ class Gpu:
 
     # -- memory
 
-    def _memory_type(self, bits: int, flags: int) -> int:
-        for i in range(self.memory.memoryTypeCount):
-            if bits >> i & 1 and self.memory.memoryTypes[i].propertyFlags & flags == flags:
-                return i
+    def _memory_type(self, bits: int, flags: int, prefer: int = 0) -> int:
+        """The first memory type of `bits` with all of `flags`, and with `prefer` too if one has it."""
+        for want in (flags | prefer, flags) if prefer else (flags,):
+            for i in range(self.memory.memoryTypeCount):
+                if bits >> i & 1 and self.memory.memoryTypes[i].propertyFlags & want == want:
+                    return i
         raise VulkanError(f"no memory type with flags {flags:#x}")
 
-    def _allocate(self, reqs: MemoryRequirements, flags: int, cleanup: list) -> Handle:
-        info = MemoryAllocateInfo(ST_ALLOCATE, None, reqs.size, self._memory_type(reqs.memoryTypeBits, flags))
+    def _allocate(self, reqs: MemoryRequirements, flags: int, cleanup: list, prefer: int = 0) -> Handle:
+        info = MemoryAllocateInfo(ST_ALLOCATE, None, reqs.size, self._memory_type(reqs.memoryTypeBits, flags, prefer))
         mem = Handle()
         _check(self.vk.AllocateMemory(self.device, byref(info), None, byref(mem)), "vkAllocateMemory")
         cleanup.append(lambda: self.vk.FreeMemory(self.device, mem, None))
@@ -897,7 +899,10 @@ class Gpu:
         cleanup.append(lambda: vk.DestroyBuffer(dev, buf, None))
         reqs = MemoryRequirements()
         vk.GetBufferMemoryRequirements(dev, buf, byref(reqs))
-        mem = self._allocate(reqs, MEMORY_HOST_VISIBLE | MEMORY_HOST_COHERENT, cleanup)
+        # Cached memory where the device has it: the CPU reads results and read-back images from these
+        # buffers, and reading uncached (write-combined) memory, which NVIDIA's first host-visible type
+        # is, is many times slower.
+        mem = self._allocate(reqs, MEMORY_HOST_VISIBLE | MEMORY_HOST_COHERENT, cleanup, prefer=MEMORY_HOST_CACHED)
         _check(vk.BindBufferMemory(dev, buf, mem, 0), "vkBindBufferMemory")
         ptr = c_void_p()
         _check(vk.MapMemory(dev, mem, 0, len(data), 0, byref(ptr)), "vkMapMemory")
