@@ -470,6 +470,21 @@ def test_clip_distances(tmp_path):
         translate.translate_graphics(instructions(bad), header, "vertex")
 
 
+def test_clip_distances_the_user_clip_enables_leave_out_are_dropped(tmp_path):
+    import dataclasses
+
+    header = GraphicsHeader.parse(HEADER)
+    header = dataclasses.replace(header, output_extra=header.output_extra | 0b101)
+    lines = [mov_imm(0, 0x3F800000), ast(0x2C0, 0, ""), ast(0x2C8, 0, ""), exit_(), bra_self(4)]
+    clip_distance = lambda tr: any(op == 71 and tuple(w[1:3]) == (11, 3) for op, w in spirv_ops(tr.spirv))  # noqa: E731
+    tr = translate.translate_graphics(instructions(lines), header, "vertex", clip_enable=0b100)
+    validate(tr, tmp_path)
+    assert clip_distance(tr)
+    tr = translate.translate_graphics(instructions(lines), header, "vertex", clip_enable=0)
+    validate(tr, tmp_path)
+    assert not clip_distance(tr)
+
+
 def uldc(u: int, offset: int):
     return raw(0xAB9, {16: u, 38: offset, 54: 2, 73: 4})
 
