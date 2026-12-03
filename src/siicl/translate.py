@@ -47,9 +47,10 @@ class Binding:
     handle), and one combined image sampler per texture use (by bank, offset, dimension and shadow).
 
     A texture instruction names its handle by a constant buffer bank and a byte offset in it (bound
-    textures; bindless handles are not translated). The draw side reads the 32-bit handle there, takes
-    the texture and sampler it names, and binds them at the texture's binding. A handle the program uses
-    with two dimensions, or with and without a compare, has a binding for each.
+    textures). The draw side reads the 32-bit handle there, ORs in the word at offset2 when that is not
+    -1, takes the texture and sampler the handle names, and binds them at the texture's binding. A handle
+    in a register is traced back to the constant buffer words it is loaded from (see TextureHandle). A
+    handle the program uses with two dimensions, or with and without a compare, has a binding for each.
     """
 
     binding: int
@@ -59,6 +60,7 @@ class Binding:
     dim: str = ""  # surface: 1D, 1D_ARRAY, 2D, 2D_ARRAY or 3D; texture: 1D, 2D, 3D or CUBE
     channels: int = 0  # surface: 32-bit words per texel, 1 (R32ui) or 4 (Rgba32ui)
     offset: int = 0  # texture: byte offset of the handle in the bank
+    offset2: int = -1  # texture: byte offset of a second word the handle is the OR with, or -1
     arrayed: bool = False  # texture: an array texture (not translated yet, so always False)
     shadow: bool = False  # texture: sampled with a compare to a reference (a depth image)
 
@@ -106,27 +108,128 @@ TEX_COORDS = {"1D": 1, "2D": 2, "3D": 3, "CUBE": 3}
 TEX_NAMES = ("TEX", "TLD", "TXD", "TXQ")
 
 
-def texture_handle(ins: sass.Instruction) -> tuple[int, int]:
-    """The constant buffer bank and byte offset of a texture instruction's handle."""
+@dataclass(frozen=True)
+class TextureHandle:
+    """Where a texture instruction's handle comes from.
+
+    The handle is the OR of the 32-bit words at byte offsets offset and offset2 (-1: none) of a constant
+    buffer bank. A bound handle names the word itself. A handle in a uniform register (from bank 2 after
+    `ULDC`) or in a regular register (bindless) is traced back through the loads that give it, and traced
+    names the register; the translation compares it at run time with the words and sets STATUS_TRACED if
+    they differ.
+    """
+
+    bank: int
+    offset: int
+    offset2: int = -1
+    traced: sass.Operand | None = None
+
+
+def _tex_source_count(ins: sass.Instruction) -> int:
+    """Source values of a TEX: coordinates, LOD or bias, compare reference, then an offset or a handle."""
+    mods = set(ins.mods)
+    dim = ins.operands[-2].value
+    return TEX_COORDS.get(dim, 0) + bool(mods & {"LB", "LL"}) + ("DC" in mods) + ("AOFFI" in mods) + ("B" in mods)
+
+
+def _same_reg(a: sass.Operand, b: sass.Operand) -> bool:
+    return a.kind == b.kind and a.value == b.value
+
+
+def _writer(instructions: list[sass.Instruction], index: int, op: sass.Operand) -> int:
+    """The last instruction before index whose destination is the register op, in program order.
+
+    The destination is taken as the first register operand of the file, so this can miss a write of a
+    register pair or of a second destination; a traced value is therefore checked at run time.
+    """
+    for j in range(index - 1, -1, -1):
+        dst = next((o for o in instructions[j].operands if o.kind in ("reg", "ureg")), None)
+        if dst is not None and _same_reg(dst, op):
+            return j
+    raise Unsupported(f"no instruction writes {op.kind} {op.value} before {index * 16:#x}")
+
+
+def _guards_agree(writer: sass.Instruction, use: sass.Instruction) -> bool:
+    if writer.guard is None:
+        return True
+    g, u = writer.guard, use.guard
+    return u is not None and (g.kind, g.value, g.not_) == (u.kind, u.value, u.not_)
+
+
+def _trace(
+    instructions: list[sass.Instruction], index: int, op: sass.Operand, use: sass.Instruction, depth: int = 0
+) -> sass.Operand | list[tuple[int, int]]:
+    """The value of op before instruction index: an immediate operand, or the cbuf words (bank, byte
+    offset) whose OR it is. use is the instruction the value is traced for (its guard must hold where the
+    loads are guarded)."""
+    if op.kind == "imm":
+        return op
+    if op.kind == "cbuf":
+        if op.index is not None and not sass._is_zero_reg(op.index):
+            raise Unsupported("a traced value loaded at a register offset")
+        return [(op.bank, op.value)]
+    if op.kind not in ("reg", "ureg") or sass._is_zero_reg(op) or depth > 4:
+        raise Unsupported(f"a traced {op.kind} operand")
+    j = _writer(instructions, index, op)
+    w = instructions[j]
+    if not _guards_agree(w, use):
+        raise Unsupported(f"a traced value written under another guard at {j * 16:#x}")
+    mods = {m for m in w.mods if m}
+    if w.name in ("MOV", "UMOV") and not mods:
+        return _trace(instructions, j, w.operands[1], use, depth + 1)
+    if w.name in ("LDC", "ULDC") and not mods:
+        return _trace(instructions, j, w.operands[1], use, depth + 1)
+    if w.name in ("LOP3", "ULOP3") and w.operands[5].value == 0xFC and sass._is_pt(w.operands[0]):
+        a = _trace(instructions, j, w.operands[2], use, depth + 1)
+        b = _trace(instructions, j, w.operands[3], use, depth + 1)
+        if isinstance(a, list) and isinstance(b, list):
+            return a + b
+    raise Unsupported(f"a traced value from {w.text()}")
+
+
+def _tex_handle_reg(ins: sass.Instruction) -> sass.Operand:
+    """The register of a bindless TEX's handle: its last source value (a, b, then a+1 and b+1 in use)."""
+    count, b = _tex_source_count(ins), ins.operands[3]
+    if count not in (2, 3, 4) or sass._is_zero_reg(b):
+        raise Unsupported(f"bindless {ins.name} with {count} source values")
+    return sass.Operand("reg", b.value + (count == 4))
+
+
+def texture_handle(instructions: list[sass.Instruction], index: int) -> TextureHandle:
+    """The handle of the texture instruction at index."""
+    ins = instructions[index]
     ops = ins.operands
-    if len(ops) >= 6 and ops[4].kind == "imm" and ops[5].kind == "imm":
-        return ops[4].value, ops[5].value * 4
-    if ops[4].kind == "ureg":
-        raise Unsupported(f"{ins.name} with its handle in a uniform register")
-    raise Unsupported(f"bindless {ins.name}")
+    if "B" in ins.mods:
+        if ins.name != "TEX" or set(ins.mods) & {"LB", "LL", "DC", "AOFFI"}:
+            raise Unsupported(f"bindless {'.'.join(m for m in (ins.name, *ins.mods) if m)}")
+        traced = _tex_handle_reg(ins)
+    elif ops[4].kind == "ureg":
+        if ops[5].value != 0:
+            raise Unsupported(f"{ins.name} with its handle in a uniform register and {ops[5].value:#x}")
+        traced = ops[4]
+    else:
+        return TextureHandle(ops[4].value, ops[5].value * 4)
+    words = _trace(instructions, index, traced, ins)
+    if not isinstance(words, list) or len(words) > 2 or len({bank for bank, _ in words}) != 1:
+        raise Unsupported(f"{ins.name} with a handle traced to {words}")
+    offsets = sorted({offset for _, offset in words})
+    if any(offset % 4 for offset in offsets):
+        raise Unsupported(f"{ins.name} with a handle traced to unaligned words {words}")
+    return TextureHandle(words[0][0], offsets[0], offsets[1] if len(offsets) == 2 else -1, traced)
 
 
-def textures(instructions: list[sass.Instruction]) -> list[tuple[int, int, str, bool]]:
-    """The (bank, offset, dimension, shadow) of each texture use, sorted.
+def textures(instructions: list[sass.Instruction]) -> list[tuple[int, int, int, str, bool]]:
+    """The (bank, offset, offset2, dimension, shadow) of each texture use, sorted.
 
     TXQ has no dimension: it takes the one the program samples the handle with, or 2D.
     """
-    found: set[tuple[int, int, str, bool]] = set()
+    found: set[tuple[int, int, int, str, bool]] = set()
     queries = []
-    for ins in instructions:
+    for i, ins in enumerate(instructions):
         if ins.name not in TEX_NAMES:
             continue
-        handle = texture_handle(ins)
+        h = texture_handle(instructions, i)
+        handle = (h.bank, h.offset, h.offset2)
         if ins.name == "TXQ":
             queries.append(handle)
             continue
@@ -135,7 +238,7 @@ def textures(instructions: list[sass.Instruction]) -> list[tuple[int, int, str, 
             raise Unsupported(f"{ins.name} of a {dim} texture")
         found.add((*handle, dim, "DC" in ins.mods))
     for handle in queries:
-        if not any(use[:2] == handle for use in found):
+        if not any(use[:3] == handle for use in found):
             found.add((*handle, "2D", False))
     return sorted(found)
 
@@ -263,8 +366,9 @@ class _Translator:
             self.interface.append(var)
             self.bindings.append(b)
             self.images[handle] = (var, ty, dim)
-        self.textures: dict[tuple[int, int, str, bool], tuple[int, int, int]] = {}  # -> (var, sampled, image)
-        for bank, offset, dim, shadow in textures(self.ins):
+        # (bank, offset, offset2, dim, shadow) -> (var, sampled image type, image type)
+        self.textures: dict[tuple[int, int, int, str, bool], tuple[int, int, int]] = {}
+        for bank, offset, offset2, dim, shadow in textures(self.ins):
             if dim == "1D":
                 m.capability("Sampled1D")
             image = m.image(
@@ -277,13 +381,16 @@ class _Translator:
             )
             ty = m.sampled_image(image)
             var = m.variable(m.pointer("UniformConstant", ty), "UniformConstant")
-            b = Binding(len(self.bindings), "texture", bank=bank, dim=dim, offset=offset, shadow=shadow)
+            b = Binding(
+                len(self.bindings), "texture", bank=bank, dim=dim, offset=offset, offset2=offset2, shadow=shadow
+            )
             m.decorate(var, "DescriptorSet", 0)
             m.decorate(var, "Binding", b.binding)
-            m.name(var, f"texture_{bank}_{offset:x}_{dim}{'_shadow' if shadow else ''}")
+            second = f"_{offset2:x}" if offset2 >= 0 else ""
+            m.name(var, f"texture_{bank}_{offset:x}{second}_{dim}{'_shadow' if shadow else ''}")
             self.interface.append(var)
             self.bindings.append(b)
-            self.textures[bank, offset, dim, shadow] = (var, ty, image)
+            self.textures[bank, offset, offset2, dim, shadow] = (var, ty, image)
         self.shared_words = self.info.shared_size // 4 if self.info else 0
         if self.stage == "vertex":
             if self.header.output_position:
@@ -1717,6 +1824,8 @@ def _tex_sources(t: _Translator, ins: sass.Instruction, count: int) -> list[int]
         return [_tex_reg(t, a), _tex_reg(t, b)]
     if count == 3:
         return [_tex_reg(t, a), _tex_reg(t, a + 1 if a < 255 else a), _tex_reg(t, b)]
+    if count == 4 and "B" in ins.mods and a < 255 and b < 255:  # seen with a bindless handle last
+        return [_tex_reg(t, a), _tex_reg(t, a + 1), _tex_reg(t, b), _tex_reg(t, b + 1)]
     raise Unsupported(f"{ins.name} with {count} source values")
 
 
@@ -1732,12 +1841,46 @@ def _tex_vector(t: _Translator, ty: int, values: list[int]) -> int:
     return values[0] if len(values) == 1 else t.v("OpCompositeConstruct", t.m.vector(ty, len(values)), *values)
 
 
+def _check_traced(t: _Translator, actual: int, expected: int) -> None:
+    """Set STATUS_TRACED if a value traced at translation differs at run time."""
+    after = t.if_(t.b("OpINotEqual", actual, expected))
+    t.status_or(STATUS_TRACED)
+    t.end_if(after)
+
+
+def _tex_handle(t: _Translator) -> TextureHandle:
+    """The handle of the current texture instruction; a traced one is checked at run time."""
+    h = texture_handle(t.ins, t.index)
+    if h.traced is not None:
+        expected = t.cbuf_word(h.bank, t.u(h.offset // 4))
+        if h.offset2 >= 0:
+            expected = t.v("OpBitwiseOr", t.u32, expected, t.cbuf_word(h.bank, t.u(h.offset2 // 4)))
+        _check_traced(t, t.src(h.traced), expected)
+    return h
+
+
 def _tex_lookup(t: _Translator, ins: sass.Instruction) -> tuple[str, int, int, int]:
     """(dimension, sampled image type, sampled image, image type) of a texture instruction."""
-    bank, offset = texture_handle(ins)
+    h = _tex_handle(t)
     dim = ins.operands[-2].value
-    var, ty, image = t.textures[bank, offset, dim, "DC" in ins.mods]
+    var, ty, image = t.textures[h.bank, h.offset, h.offset2, dim, "DC" in ins.mods]
     return dim, ty, t.v("OpLoad", ty, var), image
+
+
+def _tex_offset(t: _Translator, ins: sass.Instruction, n: int) -> int:
+    """The ConstOffset of a TEX.AOFFI: its last source value (b), four signed bits per coordinate.
+
+    The register must be traced to an immediate; the value is checked at run time."""
+    reg = ins.operands[3]
+    value = 0
+    if not sass._is_zero_reg(reg):
+        traced = _trace(t.ins, t.index, reg, ins)
+        if not isinstance(traced, sass.Operand):
+            raise Unsupported(f"{ins.name}.AOFFI with an offset computed at run time")
+        value = traced.value & 0xFFFFFFFF
+        _check_traced(t, t.load("R", reg.value), t.u(value))
+    parts = [t.m.const(t.i32, (((value >> 4 * k) & 0xF) ^ 8) - 8 & 0xFFFFFFFF) for k in range(n)]
+    return parts[0] if n == 1 else t.m.composite(t.m.vector(t.i32, n), *parts)
 
 
 def _f32s(t: _Translator, values: list[int]) -> list[int]:
@@ -1746,22 +1889,28 @@ def _f32s(t: _Translator, values: list[int]) -> list[int]:
 
 @_rule("TEX")
 def _tex(t: _Translator, ins: sass.Instruction) -> None:
-    mods = _mods(ins, {"SCR", "LZ", "LB", "LL", "DC", "NODEP"})
+    mods = _mods(ins, {"SCR", "LZ", "LB", "LL", "DC", "NODEP", "AOFFI", "B"})
     dim, _, sampled, _ = _tex_lookup(t, ins)
     lod = next((x for x in ("LZ", "LB", "LL") if x in mods), "")
     shadow = "DC" in mods
     if lod in ("", "LB") and t.stage != "fragment":
         raise Unsupported(f"TEX with an implicit LOD in a {t.stage} program")
     n = TEX_COORDS[dim]
-    values = _f32s(t, _tex_sources(t, ins, n + (lod in ("LB", "LL")) + shadow))
+    if "AOFFI" in mods and (lod in ("LB", "LL") or shadow or dim == "CUBE"):
+        raise Unsupported(f"TEX.AOFFI.{lod or 'DC'} of a {dim} texture" if dim != "CUBE" else "TEX.AOFFI of a cube")
+    sources = _tex_sources(t, ins, _tex_source_count(ins))
+    values = _f32s(t, sources[: len(sources) - bool(mods & {"AOFFI", "B"})])
     coords = _tex_vector(t, t.f32, values[:n])
-    operands = []
+    mask, operands = 0, []
     if lod == "LZ":
-        operands = [0x2, t.m.f32(0)]
+        mask, operands = spirv.IMAGE_OPERANDS["Lod"], [t.m.f32(0)]
     elif lod == "LL":
-        operands = [0x2, values[n]]
+        mask, operands = spirv.IMAGE_OPERANDS["Lod"], [values[n]]
     elif lod == "LB":
-        operands = [0x1, values[n]]
+        mask, operands = spirv.IMAGE_OPERANDS["Bias"], [values[n]]
+    if "AOFFI" in mods:
+        mask, operands = mask | spirv.IMAGE_OPERANDS["ConstOffset"], [*operands, _tex_offset(t, ins, n)]
+    operands = [mask, *operands] if mask else []
     if shadow:
         op = "OpImageSampleDrefImplicitLod" if lod in ("", "LB") else "OpImageSampleDrefExplicitLod"
         result = t.as_u(t.v(op, t.f32, sampled, coords, values[-1], *operands))
@@ -1811,12 +1960,12 @@ def _txq(t: _Translator, ins: sass.Instruction) -> None:
     _mods(ins, {"NODEP"})
     if ins.operands[3].value != "TEX_HEADER_DIMENSION":
         raise Unsupported(f"TXQ {ins.operands[3].value}")
-    bank, offset = texture_handle(ins)
-    key = next(k for k in t.textures if k[:2] == (bank, offset))
+    h = _tex_handle(t)
+    key = next(k for k in t.textures if k[:3] == (h.bank, h.offset, h.offset2))
     var, ty, image_ty = t.textures[key]
     image = t.v("OpImage", image_ty, t.v("OpLoad", ty, var))
     lod = t.v("OpBitcast", t.i32, _tex_reg(t, ins.operands[2].value))
-    n = {"1D": 1, "2D": 2, "3D": 3, "CUBE": 2}[key[2]]
+    n = {"1D": 1, "2D": 2, "3D": 3, "CUBE": 2}[key[3]]
     size = t.v("OpImageQuerySizeLod", t.i32 if n == 1 else t.m.vector(t.i32, n), image, lod)
     sizes = [size] if n == 1 else [t.v("OpCompositeExtract", t.i32, size, k) for k in range(n)]
     sizes = [t.as_u(x) for x in sizes] + [t.u(0)] * (3 - n)

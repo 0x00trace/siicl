@@ -251,14 +251,18 @@ _DIMS = {"1D": 0, "2D": 1, "3D": 2, "CUBE": 3, "ARRAY_2D": 5}
 _LODS = {"": 0, "LZ": 1, "LB": 2, "LL": 3}
 
 
-def tex(name, d, a, b, d2, offset, dim="2D", mask=0xF, mods=(), handle="cbuf"):
-    """A texture instruction with a bound handle in bank 2 at a byte offset (in the words of the test)."""
+def tex(name, d, a, b, d2, offset, dim="2D", mask=0xF, mods=(), handle="cbuf", field=0):
+    """A texture instruction with a bound handle in bank 2 at a byte offset (in the words of the test).
+
+    With handle="ureg", offset is the number of the uniform register that holds the handle."""
     opcode = {"TEX": 0xB60, "TLD": 0xB66, "TXD": 0xB6C, "TXQ": 0xB6F}[name]
     opcode = {"cbuf": opcode, "bindless": 0x361, "ureg": opcode | 0xF00}[handle]
     lod = next((m for m in mods if m in _LODS), "")
     f = {16: d, 24: a, 32: b, 64: d2, 72: mask, 84: 1, 87: _LODS[lod], 78: "DC" in mods, 76: "AOFFI" in mods}
-    if handle != "bindless":
+    if handle == "cbuf":
         f |= {54: 2, 40: offset // 4}
+    elif handle == "ureg":
+        f |= {54: field, 40: offset}
     if name == "TXQ":
         f |= {62: 0}
     else:
@@ -269,7 +273,7 @@ def tex(name, d, a, b, d2, offset, dim="2D", mask=0xF, mods=(), handle="cbuf"):
     ops = [r(d2), r(d), r(a)] + ([] if name == "TXQ" else [r(b)])
     if name == "TXQ":
         ops.append("TEX_HEADER_DIMENSION")
-    ops += {"cbuf": ["0x2", f"{offset // 4:#x}"], "ureg": ["UR0", "0x2"], "bindless": []}[handle]
+    ops += {"cbuf": ["0x2", f"{offset // 4:#x}"], "ureg": [f"UR{offset}", f"{field:#x}"], "bindless": []}[handle]
     if name != "TXQ":
         ops.append(dim)
     if mask != 0xF:
@@ -361,14 +365,25 @@ def test_texture_write_mask(d, d2, mask, written):
 @pytest.mark.parametrize(
     ("line", "stage", "match"),
     [
-        (tex("TEX", 0, 4, 6, 255, 0x20, mask=0x1, mods=("LZ", "AOFFI")), "fragment", "AOFFI"),
-        (tex("TEX", 0, 4, 5, 255, 0, mods=("LZ",), handle="bindless"), "fragment", "bindless"),
-        (tex("TEX", 0, 4, 5, 255, 0, mods=("LZ",), handle="ureg"), "fragment", "uniform register"),
+        (tex("TEX", 0, 4, 6, 255, 0x20, mask=0x1, mods=("LZ", "AOFFI", "DC")), "fragment", "AOFFI"),
+        (tex("TEX", 0, 4, 5, 255, 0, mods=("LZ",), handle="bindless"), "fragment", "traced to"),
+        (tex("TEX", 0, 4, 5, 255, 0, mods=("LB",), handle="bindless"), "fragment", "bindless TEX.B.LB"),
+        (tex("TEX", 0, 4, 5, 255, 4, mods=("LZ",), handle="ureg", field=2), "fragment", "uniform register"),
+        (tex("TEX", 0, 4, 5, 255, 4, mods=("LZ",), handle="ureg"), "fragment", "writes ureg 4"),
         (tex("TEX", 0, 4, 5, 255, 0x20, "ARRAY_2D", mask=0x1, mods=("LZ",)), "fragment", "ARRAY_2D"),
         (tex("TEX", 0, 4, 6, 2, 0x20, mods=("LB", "DC")), "fragment", "4 source values"),
         (tex("TEX", 0, 4, 5, 255, 0x20, mask=0x1), "vertex", "implicit LOD"),
     ],
-    ids=["offset", "bindless", "uniform-register", "array", "four-sources", "implicit-in-vertex"],
+    ids=[
+        "offset-with-compare",
+        "bindless-immediate",
+        "bindless-bias",
+        "uniform-register-field",
+        "uniform-register-unwritten",
+        "array",
+        "four-sources",
+        "implicit-in-vertex",
+    ],
 )
 def test_unsupported_texture_forms(line, stage, match):
     header = GraphicsHeader.parse(pixel_header({}, 0xF, 0) if stage == "fragment" else HEADER)
@@ -453,3 +468,84 @@ def test_clip_distances(tmp_path):
     with pytest.raises(translate.Unsupported, match="clip distance 1"):
         bad = [mov_imm(0, 0), ast(0x2C4, 0, ""), exit_(), bra_self(3)]
         translate.translate_graphics(instructions(bad), header, "vertex")
+
+
+def uldc(u: int, offset: int):
+    return raw(0xAB9, {16: u, 38: offset, 54: 2, 73: 4})
+
+
+def ldc(d: int, offset: int, guard: int = 7):
+    return raw(0xB82, {16: d, 24: 255, 38: offset, 54: 2, 73: 4}, guard)
+
+
+def lop3_or_cbuf(d: int, a: int, offset: int, guard: int = 7):
+    """LOP3.LUT Rd, Ra, c[0x2][offset], RZ, 0xfc, PT: Rd = Ra | the word."""
+    return raw(0xA12, {16: d, 24: a, 38: offset, 54: 2, 64: 255, 72: 0xFC, 81: 7, 87: 7}, guard)
+
+
+def handles(tr):
+    return [(b.bank, b.offset, b.offset2, b.dim) for b in tr.bindings if b.kind == "texture"]
+
+
+def has_traced_check(tr) -> bool:
+    return spirv.OPS["OpINotEqual"] in {op for op, _ in spirv_ops(tr.spirv)}
+
+
+@pytest.mark.parametrize("words", [1, 2])
+def test_uniform_register_handle_is_traced_to_its_words(tmp_path, words):
+    ulop3 = raw(0x292, {16: 6, 24: 4, 32: 5, 64: 63, 72: 0xFC, 81: 7, 87: 7})
+    setup = [uldc(4, 0x30), uldc(5, 0x34), ulop3] if words == 2 else [uldc(6, 0x30)]
+    lines = [*setup, tex("TEX", 0, 4, 5, 255, 6, handle="ureg"), tex("TXQ", 2, 255, 255, 255, 6, handle="ureg")]
+    header = GraphicsHeader.parse(pixel_header({}, 0xF, 0))
+    tr = translate.translate_graphics(texture_program(*lines), header, "fragment")
+    validate(tr, tmp_path)
+    assert handles(tr) == [(2, 0x30, 0x34 if words == 2 else -1, "2D")]
+    assert has_traced_check(tr)
+
+
+@pytest.mark.parametrize("guard", [7, 0])
+def test_bindless_handle_is_traced_to_its_words(tmp_path, guard):
+    """TEX.B.LZ of a 3D texture: coordinates in R12, R13 and R2, the handle in R3."""
+    coords = [mov_imm(12, 0x3F000000), mov_imm(13, 0x3F000000), mov_imm(2, 0x3F000000)]
+    setup = [ldc(3, 0x40, guard), lop3_or_cbuf(3, 3, 0x44, guard)]
+    sample = tex("TEX", 0, 12, 2, 255, 0, dim="3D", mods=("LZ",), handle="bindless")
+    lines = [*coords, *setup, sample if guard == 7 else raw(*sample[1:], guard)]
+    header = GraphicsHeader.parse(pixel_header({}, 0xF, 0))
+    tr = translate.translate_graphics(texture_program(*lines), header, "fragment")
+    validate(tr, tmp_path)
+    assert handles(tr) == [(2, 0x40, 0x44, "3D")]
+    assert has_traced_check(tr)
+
+
+def test_bindless_handle_loaded_under_another_guard_is_unsupported():
+    coords = [mov_imm(12, 0), mov_imm(13, 0), mov_imm(2, 0)]
+    sample = tex("TEX", 0, 12, 2, 255, 0, dim="3D", mods=("LZ",), handle="bindless")
+    header = GraphicsHeader.parse(pixel_header({}, 0xF, 0))
+    with pytest.raises(translate.Unsupported, match="another guard"):
+        translate.translate_graphics(texture_program(*coords, ldc(3, 0x40, 0), sample), header, "fragment")
+
+
+def image_operands(binary: bytes, name: str) -> list[int]:
+    """The image operand masks of each sample instruction called name."""
+    return [words[4] for op, words in spirv_ops(binary) if op == spirv.OPS[name] and len(words) > 4]
+
+
+@pytest.mark.parametrize(("lod", "mask"), [((), 0x8), (("LZ",), 0xA)])
+def test_constant_texture_offset(tmp_path, lod, mask):
+    """TEX.AOFFI: x in bits 0-3 and y in bits 4-7 of the last source register, each 4-bit signed."""
+    lines = [mov_imm(10, 0xF1), tex("TEX", 0, 4, 10, 255, 0x20, mask=0x1, mods=(*lod, "AOFFI"))]
+    header = GraphicsHeader.parse(pixel_header({}, 0xF, 0))
+    tr = translate.translate_graphics(texture_program(*lines), header, "fragment")
+    validate(tr, tmp_path)
+    name = "OpImageSampleExplicitLod" if lod else "OpImageSampleImplicitLod"
+    assert image_operands(tr.spirv, name) == [mask]
+    consts = {tuple(words[2:]) for op, words in spirv_ops(tr.spirv) if op == spirv.OPS["OpConstant"]}
+    assert (1,) in consts and (0xFFFFFFFF,) in consts
+    assert has_traced_check(tr)
+
+
+def test_texture_offset_computed_at_run_time_is_unsupported():
+    lines = [ldc(10, 0x50), tex("TEX", 0, 4, 10, 255, 0x20, mask=0x1, mods=("LZ", "AOFFI"))]
+    header = GraphicsHeader.parse(pixel_header({}, 0xF, 0))
+    with pytest.raises(translate.Unsupported, match="offset computed at run time"):
+        translate.translate_graphics(texture_program(*lines), header, "fragment")
