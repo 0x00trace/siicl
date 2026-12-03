@@ -8,6 +8,7 @@
 use std::fmt;
 
 pub mod nvshader;
+pub mod program;
 pub mod sass;
 #[doc(hidden)]
 pub mod sassasm;
