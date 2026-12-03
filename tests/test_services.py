@@ -754,6 +754,56 @@ def test_bsd_refuses_a_port_in_use_and_ephemeral_ports_skip_ports_in_use():
     assert bind(socket(), 5000) == (0, 0)  # free again once closed
 
 
+def test_bsd_tcp_and_udp_ports_are_apart():
+    from siicl.services import net
+
+    p = process()
+    session = services.Session(net.Sockets(p))
+    buffer = p.main_thread.stack_top - 0x100
+
+    def call(command, payload, sockaddr=None):
+        kw = {}
+        if sockaddr is not None:
+            p.cpu.write(buffer, sockaddr)
+            kw["sends"] = [ipc.Buffer(buffer, len(sockaddr))]
+        elif command == 16:
+            kw["receives"] = [ipc.Buffer(buffer, 16)]
+        _, msg = send(p, session, cmif(command, payload, **kw))
+        return struct.unpack_from("<ii", response(msg)[1])
+
+    def socket(kind):
+        return call(2, struct.pack("<iii", net.AF_INET, kind, 0))[0]
+
+    def sockaddr(port):
+        return struct.pack(">BBH4s8x", 16, net.AF_INET, port, bytes((127, 0, 0, 1)))
+
+    def bind(fd, port):
+        return call(13, struct.pack("<i", fd), sockaddr(port))
+
+    def port_of(fd):
+        call(16, struct.pack("<i", fd))
+        return struct.unpack(">H", p.cpu.read(buffer + 2, 2))[0]
+
+    tcp, udp = socket(net.SOCK_STREAM), socket(net.SOCK_DGRAM | 0x20000000)  # a flag beside the type
+    assert bind(tcp, 5000) == (0, 0) and bind(udp, 5000) == (0, 0)
+    assert bind(socket(net.SOCK_STREAM), 5000) == (-1, net.BSD_EADDRINUSE)
+    assert bind(socket(net.SOCK_DGRAM), 5000) == (-1, net.BSD_EADDRINUSE)
+
+    # An ephemeral port is passed over only for the type that holds it.
+    p.services["bsd"].next_port = 5000
+    first, second = socket(net.SOCK_STREAM), socket(net.SOCK_STREAM)
+    assert bind(first, 0) == (0, 0) and port_of(first) == 5001
+    assert bind(second, 6000) == (0, 0)
+    p.services["bsd"].next_port = 6000
+    other = socket(net.SOCK_DGRAM)
+    assert bind(other, 0) == (0, 0) and port_of(other) == 6000
+
+    # A listener is found only by sockets of its type.
+    assert call(18, struct.pack("<ii", tcp, 1)) == (0, 0)
+    assert call(14, struct.pack("<i", socket(net.SOCK_DGRAM)), sockaddr(5000)) == (-1, net.BSD_ENETUNREACH)
+    assert call(14, struct.pack("<i", socket(net.SOCK_STREAM)), sockaddr(5000)) == (0, 0)
+
+
 def test_csrng_gives_the_same_random_bytes_in_every_run():
     from siicl.services import misc
 
