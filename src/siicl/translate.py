@@ -37,14 +37,27 @@ class Unsupported(ValueError):
 
 @dataclass(frozen=True)
 class Binding:
-    """One descriptor of set 0."""
+    """One descriptor of set 0.
+
+    The translator numbers the descriptors of set 0 in this order: 0 is the status buffer, then one storage
+    buffer per constant buffer bank the program reads (by bank), one storage image per surface handle (by
+    handle), and one combined image sampler per texture use (by bank, offset, dimension and shadow).
+
+    A texture instruction names its handle by a constant buffer bank and a byte offset in it (bound
+    textures; bindless handles are not translated). The draw side reads the 32-bit handle there, takes
+    the texture and sampler it names, and binds them at the texture's binding. A handle the program uses
+    with two dimensions, or with and without a compare, has a binding for each.
+    """
 
     binding: int
-    kind: str  # "status", "cbuf" or "surface"
-    bank: int = 0  # cbuf: constant buffer bank
+    kind: str  # "status", "cbuf", "surface" or "texture"
+    bank: int = 0  # cbuf: constant buffer bank; texture: the bank that holds the handle
     handle: tuple[int, int] = (0, 0)  # surface: the two numbers of the instruction's handle
-    dim: str = ""  # surface: 1D, 1D_ARRAY, 2D, 2D_ARRAY or 3D
+    dim: str = ""  # surface: 1D, 1D_ARRAY, 2D, 2D_ARRAY or 3D; texture: 1D, 2D, 3D or CUBE
     channels: int = 0  # surface: 32-bit words per texel, 1 (R32ui) or 4 (Rgba32ui)
+    offset: int = 0  # texture: byte offset of the handle in the bank
+    arrayed: bool = False  # texture: an array texture (not translated yet, so always False)
+    shadow: bool = False  # texture: sampled with a compare to a reference (a depth image)
 
 
 @dataclass
@@ -84,6 +97,44 @@ def surfaces(instructions: list[sass.Instruction]) -> dict[tuple[int, int], tupl
             raise Unsupported(f"surface {handle} has atomics and stores of {mask} components")
         out[handle] = (dim, 1 if atomic else 4)
     return out
+
+
+TEX_COORDS = {"1D": 1, "2D": 2, "3D": 3, "CUBE": 3}
+TEX_NAMES = ("TEX", "TLD", "TXD", "TXQ")
+
+
+def texture_handle(ins: sass.Instruction) -> tuple[int, int]:
+    """The constant buffer bank and byte offset of a texture instruction's handle."""
+    ops = ins.operands
+    if len(ops) >= 6 and ops[4].kind == "imm" and ops[5].kind == "imm":
+        return ops[4].value, ops[5].value * 4
+    if ops[4].kind == "ureg":
+        raise Unsupported(f"{ins.name} with its handle in a uniform register")
+    raise Unsupported(f"bindless {ins.name}")
+
+
+def textures(instructions: list[sass.Instruction]) -> list[tuple[int, int, str, bool]]:
+    """The (bank, offset, dimension, shadow) of each texture use, sorted.
+
+    TXQ has no dimension: it takes the one the program samples the handle with, or 2D.
+    """
+    found: set[tuple[int, int, str, bool]] = set()
+    queries = []
+    for ins in instructions:
+        if ins.name not in TEX_NAMES:
+            continue
+        handle = texture_handle(ins)
+        if ins.name == "TXQ":
+            queries.append(handle)
+            continue
+        dim = ins.operands[-2].value
+        if dim not in TEX_COORDS:
+            raise Unsupported(f"{ins.name} of a {dim} texture")
+        found.add((*handle, dim, "DC" in ins.mods))
+    for handle in queries:
+        if not any(use[:2] == handle for use in found):
+            found.add((*handle, "2D", False))
+    return sorted(found)
 
 
 def translate(
@@ -209,6 +260,27 @@ class _Translator:
             self.interface.append(var)
             self.bindings.append(b)
             self.images[handle] = (var, ty, dim)
+        self.textures: dict[tuple[int, int, str, bool], tuple[int, int, int]] = {}  # -> (var, sampled, image)
+        for bank, offset, dim, shadow in textures(self.ins):
+            if dim == "1D":
+                m.capability("Sampled1D")
+            image = m.image(
+                self.f32,
+                "Cube" if dim == "CUBE" else dim,
+                arrayed=False,
+                fmt="Unknown",
+                depth=shadow,
+                with_sampler=True,
+            )
+            ty = m.sampled_image(image)
+            var = m.variable(m.pointer("UniformConstant", ty), "UniformConstant")
+            b = Binding(len(self.bindings), "texture", bank=bank, dim=dim, offset=offset, shadow=shadow)
+            m.decorate(var, "DescriptorSet", 0)
+            m.decorate(var, "Binding", b.binding)
+            m.name(var, f"texture_{bank}_{offset:x}_{dim}{'_shadow' if shadow else ''}")
+            self.interface.append(var)
+            self.bindings.append(b)
+            self.textures[bank, offset, dim, shadow] = (var, ty, image)
         self.shared_words = self.info.shared_size // 4 if self.info else 0
         if self.stage == "vertex":
             if self.header.output_position:
@@ -1576,3 +1648,131 @@ def _sured(t: _Translator, ins: sass.Instruction) -> None:
 @_rule("SUATOM")
 def _suatom(t: _Translator, ins: sass.Instruction) -> None:
     _su_atomic(t, ins, with_result=True)
+
+
+# -- textures --------------------------------------------------------------------------------------
+#
+# A texture instruction reads its n source values from two registers fields a and b: one value is a, two
+# are a and b, and three are a, a+1 and b. The values are the coordinates, then the LOD or bias (LL,
+# LB), then the reference of a compare (DC). It writes the components its mask selects, packed in RGBA
+# order: the first two to the destination and the one after it, the rest to the second destination and
+# the one after that. A compare gives its result in the first three components and 1.0 in the fourth.
+
+
+def _tex_reg(t: _Translator, n: int) -> int:
+    return t.u(0) if n >= 255 else t.load("R", n)
+
+
+def _tex_sources(t: _Translator, ins: sass.Instruction, count: int) -> list[int]:
+    a, b = ins.operands[2].value, ins.operands[3].value
+    if count == 1:
+        return [_tex_reg(t, a)]
+    if count == 2:
+        return [_tex_reg(t, a), _tex_reg(t, b)]
+    if count == 3:
+        return [_tex_reg(t, a), _tex_reg(t, a + 1 if a < 255 else a), _tex_reg(t, b)]
+    raise Unsupported(f"{ins.name} with {count} source values")
+
+
+def _tex_write(t: _Translator, ins: sass.Instruction, components: list[int]) -> None:
+    """Write the components (u32 values) the mask selects, packed."""
+    mask = ins.operands[-1].value
+    picked = [value for k, value in enumerate(components) if mask >> k & 1]
+    for k, value in enumerate(picked):
+        t.dst(ins.operands[1] if k < 2 else ins.operands[0], value, k % 2)
+
+
+def _tex_vector(t: _Translator, ty: int, values: list[int]) -> int:
+    return values[0] if len(values) == 1 else t.v("OpCompositeConstruct", t.m.vector(ty, len(values)), *values)
+
+
+def _tex_lookup(t: _Translator, ins: sass.Instruction) -> tuple[str, int, int, int]:
+    """(dimension, sampled image type, sampled image, image type) of a texture instruction."""
+    bank, offset = texture_handle(ins)
+    dim = ins.operands[-2].value
+    var, ty, image = t.textures[bank, offset, dim, "DC" in ins.mods]
+    return dim, ty, t.v("OpLoad", ty, var), image
+
+
+def _f32s(t: _Translator, values: list[int]) -> list[int]:
+    return [t.as_f(x) for x in values]
+
+
+@_rule("TEX")
+def _tex(t: _Translator, ins: sass.Instruction) -> None:
+    mods = _mods(ins, {"SCR", "LZ", "LB", "LL", "DC", "NODEP"})
+    dim, _, sampled, _ = _tex_lookup(t, ins)
+    lod = next((x for x in ("LZ", "LB", "LL") if x in mods), "")
+    shadow = "DC" in mods
+    if lod in ("", "LB") and t.stage != "fragment":
+        raise Unsupported(f"TEX with an implicit LOD in a {t.stage} program")
+    n = TEX_COORDS[dim]
+    values = _f32s(t, _tex_sources(t, ins, n + (lod in ("LB", "LL")) + shadow))
+    coords = _tex_vector(t, t.f32, values[:n])
+    operands = []
+    if lod == "LZ":
+        operands = [0x2, t.m.f32(0)]
+    elif lod == "LL":
+        operands = [0x2, values[n]]
+    elif lod == "LB":
+        operands = [0x1, values[n]]
+    if shadow:
+        op = "OpImageSampleDrefImplicitLod" if lod in ("", "LB") else "OpImageSampleDrefExplicitLod"
+        result = t.as_u(t.v(op, t.f32, sampled, coords, values[-1], *operands))
+        components = [result] * 3 + [t.u(0x3F800000)]
+    else:
+        op = "OpImageSampleImplicitLod" if lod in ("", "LB") else "OpImageSampleExplicitLod"
+        texel = t.v(op, t.vec4f, sampled, coords, *operands)
+        components = [t.as_u(t.v("OpCompositeExtract", t.f32, texel, k)) for k in range(4)]
+    _tex_write(t, ins, components)
+
+
+@_rule("TLD")
+def _tld(t: _Translator, ins: sass.Instruction) -> None:
+    mods = _mods(ins, {"SCR", "LZ", "LL", "NODEP"})
+    if not mods & {"LZ", "LL"}:
+        raise Unsupported("TLD without LZ or LL")
+    dim, _, sampled, image_ty = _tex_lookup(t, ins)
+    if dim == "CUBE":
+        raise Unsupported("TLD of a cube texture")
+    n = TEX_COORDS[dim]
+    values = [t.v("OpBitcast", t.i32, x) for x in _tex_sources(t, ins, n + ("LL" in mods))]
+    lod = values[n] if "LL" in mods else t.m.const(t.i32, 0)
+    image = t.v("OpImage", image_ty, sampled)
+    texel = t.v("OpImageFetch", t.vec4f, image, _tex_vector(t, t.i32, values[:n]), 0x2, lod)
+    _tex_write(t, ins, [t.as_u(t.v("OpCompositeExtract", t.f32, texel, k)) for k in range(4)])
+
+
+@_rule("TXD")
+def _txd(t: _Translator, ins: sass.Instruction) -> None:
+    _mods(ins, {"NODEP"})
+    dim, _, sampled, _ = _tex_lookup(t, ins)
+    if dim not in ("1D", "2D"):
+        raise Unsupported(f"TXD of a {dim} texture")
+    n = TEX_COORDS[dim]
+    a, b = ins.operands[2].value, ins.operands[3].value
+    coords = _f32s(t, [_tex_reg(t, a + k if a < 255 else a) for k in range(n)])
+    # Derivatives from b on: x by x, x by y, then y by x and y by y (the layout yuzu uses; not yet measured).
+    derivs = _f32s(t, [_tex_reg(t, b + k if b < 255 else b) for k in range(2 * n)])
+    dx = _tex_vector(t, t.f32, derivs[0::2])
+    dy = _tex_vector(t, t.f32, derivs[1::2])
+    texel = t.v("OpImageSampleExplicitLod", t.vec4f, sampled, _tex_vector(t, t.f32, coords), 0x4, dx, dy)
+    _tex_write(t, ins, [t.as_u(t.v("OpCompositeExtract", t.f32, texel, k)) for k in range(4)])
+
+
+@_rule("TXQ")
+def _txq(t: _Translator, ins: sass.Instruction) -> None:
+    _mods(ins, {"NODEP"})
+    if ins.operands[3].value != "TEX_HEADER_DIMENSION":
+        raise Unsupported(f"TXQ {ins.operands[3].value}")
+    bank, offset = texture_handle(ins)
+    key = next(k for k in t.textures if k[:2] == (bank, offset))
+    var, ty, image_ty = t.textures[key]
+    image = t.v("OpImage", image_ty, t.v("OpLoad", ty, var))
+    lod = t.v("OpBitcast", t.i32, _tex_reg(t, ins.operands[2].value))
+    n = {"1D": 1, "2D": 2, "3D": 3, "CUBE": 2}[key[2]]
+    size = t.v("OpImageQuerySizeLod", t.i32 if n == 1 else t.m.vector(t.i32, n), image, lod)
+    sizes = [size] if n == 1 else [t.v("OpCompositeExtract", t.i32, size, k) for k in range(n)]
+    sizes = [t.as_u(x) for x in sizes] + [t.u(0)] * (3 - n)
+    levels = t.as_u(t.v("OpImageQueryLevels", t.i32, image))
+    _tex_write(t, ins, [*sizes, levels])

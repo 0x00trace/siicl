@@ -28,6 +28,7 @@ OPS = {
     "OpTypeFloat": 22,
     "OpTypeVector": 23,
     "OpTypeImage": 25,
+    "OpTypeSampledImage": 27,
     "OpTypeArray": 28,
     "OpTypeRuntimeArray": 29,
     "OpTypeStruct": 30,
@@ -49,9 +50,17 @@ OPS = {
     "OpMemberDecorate": 72,
     "OpCompositeConstruct": 80,
     "OpCompositeExtract": 81,
+    "OpImageSampleImplicitLod": 87,
+    "OpImageSampleExplicitLod": 88,
+    "OpImageSampleDrefImplicitLod": 89,
+    "OpImageSampleDrefExplicitLod": 90,
+    "OpImageFetch": 95,
     "OpImageRead": 98,
     "OpImageWrite": 99,
+    "OpImage": 100,
+    "OpImageQuerySizeLod": 103,
     "OpImageQuerySize": 104,
+    "OpImageQueryLevels": 106,
     "OpConvertFToU": 109,
     "OpConvertFToS": 110,
     "OpConvertSToF": 111,
@@ -132,7 +141,7 @@ OPS = {
 }
 
 # Enumerants, by operand kind.
-CAPABILITY = {"Shader": 1, "Int64": 11, "ImageQuery": 50, "Image1D": 44, "ImageBuffer": 47}
+CAPABILITY = {"Shader": 1, "Int64": 11, "ImageQuery": 50, "Image1D": 44, "ImageBuffer": 47, "Sampled1D": 43}
 CAPABILITY |= {"GroupNonUniform": 61, "GroupNonUniformBallot": 64, "SignedZeroInfNanPreserve": 4466}
 STORAGE = {"UniformConstant": 0, "Input": 1, "Output": 3, "Workgroup": 4, "Function": 7, "Private": 6}
 STORAGE |= {"Image": 11, "StorageBuffer": 12}
@@ -142,8 +151,8 @@ BUILTIN = {"NumWorkgroups": 24, "WorkgroupId": 26, "LocalInvocationId": 27, "Sub
 BUILTIN |= {"Position": 0, "PointSize": 1, "FragCoord": 15, "FragDepth": 22, "VertexIndex": 42, "InstanceIndex": 43}
 EXECUTION_MODE = {"LocalSize": 17, "SignedZeroInfNanPreserve": 4461, "OriginUpperLeft": 7, "DepthReplacing": 12}
 EXECUTION_MODEL = {"Vertex": 0, "Fragment": 4, "GLCompute": 5}
-DIM = {"1D": 0, "2D": 1, "3D": 2, "Buffer": 5}
-IMAGE_FORMAT = {"Rgba32ui": 30, "R32ui": 33}
+DIM = {"1D": 0, "2D": 1, "3D": 2, "Cube": 3, "Buffer": 5}
+IMAGE_FORMAT = {"Unknown": 0, "Rgba32ui": 30, "R32ui": 33}
 SCOPE = {"Device": 1, "Workgroup": 2, "Subgroup": 3}
 SEMANTICS = {"Relaxed": 0, "AcquireRelease": 0x8, "WorkgroupMemory": 0x100, "ImageMemory": 0x800}
 GLSL = {"RoundEven": 2, "Trunc": 3, "Floor": 8, "Ceil": 9, "Sin": 13, "Cos": 14, "Exp2": 29, "Log2": 30}
@@ -263,9 +272,17 @@ class Module:
     def function_type(self, ret: int, *params: int) -> int:
         return self._type(("fn", ret, params), "OpTypeFunction", ret, *params)
 
-    def image(self, sampled: int, dim: str, *, arrayed: bool, fmt: str) -> int:
-        key = ("image", sampled, dim, arrayed, fmt)
-        return self._type(key, "OpTypeImage", sampled, DIM[dim], 0, int(arrayed), 0, 2, IMAGE_FORMAT[fmt])
+    def image(
+        self, sampled: int, dim: str, *, arrayed: bool, fmt: str, depth: bool = False, with_sampler: bool = False
+    ) -> int:
+        """An image type: a storage image, or with_sampler an image to sample (depth: compared to a reference)."""
+        key = ("image", sampled, dim, arrayed, fmt, depth, with_sampler)
+        usage = 1 if with_sampler else 2
+        operands = (sampled, DIM[dim], int(depth), int(arrayed), 0, usage, IMAGE_FORMAT[fmt])
+        return self._type(key, "OpTypeImage", *operands)
+
+    def sampled_image(self, image: int) -> int:
+        return self._type(("sampled_image", image), "OpTypeSampledImage", image)
 
     def const(self, type_id: int, value: int) -> int:
         """A scalar constant; value is the bit pattern (64-bit types take two words)."""

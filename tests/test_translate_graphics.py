@@ -6,7 +6,7 @@ import pytest
 
 from siicl import sass, spirv, translate
 from siicl.nvshader import GraphicsHeader, ShaderError
-from tests.sassasm import bra_self, exit_, program
+from tests.sassasm import bra_self, exit_, mov_imm, program
 from tests.test_translate import validate
 
 
@@ -243,3 +243,141 @@ def test_stage_must_match_header():
     for lines in ([ipa(0, 0x80), exit_(), bra_self(2)], [kill(), exit_(), bra_self(2)]):
         with pytest.raises(translate.Unsupported, match="in a vertex program"):
             translate.translate_graphics(instructions(lines), vertex, "vertex")
+
+
+# -- textures ----------------------------------------------------------------------------------------
+
+_DIMS = {"1D": 0, "2D": 1, "3D": 2, "CUBE": 3, "ARRAY_2D": 5}
+_LODS = {"": 0, "LZ": 1, "LB": 2, "LL": 3}
+
+
+def tex(name, d, a, b, d2, offset, dim="2D", mask=0xF, mods=(), handle="cbuf"):
+    """A texture instruction with a bound handle in bank 2 at a byte offset (in the words of the test)."""
+    opcode = {"TEX": 0xB60, "TLD": 0xB66, "TXD": 0xB6C, "TXQ": 0xB6F}[name]
+    opcode = {"cbuf": opcode, "bindless": 0x361, "ureg": opcode | 0xF00}[handle]
+    lod = next((m for m in mods if m in _LODS), "")
+    f = {16: d, 24: a, 32: b, 64: d2, 72: mask, 84: 1, 87: _LODS[lod], 78: "DC" in mods, 76: "AOFFI" in mods}
+    if handle != "bindless":
+        f |= {54: 2, 40: offset // 4}
+    if name == "TXQ":
+        f |= {62: 0}
+    else:
+        f |= {61: _DIMS[dim]}
+    r = lambda n: "RZ" if n == 255 else f"R{n}"  # noqa: E731
+    shown = [m for m in ("B" if handle == "bindless" else "", lod, *mods) if m and m not in _LODS or m == lod and m]
+    text = ".".join([name, *dict.fromkeys(shown)])
+    ops = [r(d2), r(d), r(a)] + ([] if name == "TXQ" else [r(b)])
+    if name == "TXQ":
+        ops.append("TEX_HEADER_DIMENSION")
+    ops += {"cbuf": ["0x2", f"{offset // 4:#x}"], "ureg": ["UR0", "0x2"], "bindless": []}[handle]
+    if name != "TXQ":
+        ops.append(dim)
+    if mask != 0xF:
+        ops.append(f"{mask:#x}")
+    return (f"{text} {', '.join(ops)}", opcode, f)
+
+
+def texture_program(*lines):
+    coords = [mov_imm(k, 0x3F000000 + k) for k in range(4, 10)]
+    return instructions([*coords, *lines, exit_(), bra_self(len(coords) + len(lines) + 1)])
+
+
+def texture_bindings(tr):
+    return [(b.bank, b.offset, b.dim, b.shadow) for b in tr.bindings if b.kind == "texture"]
+
+
+def names(binary: bytes) -> set[str]:
+    out = set()
+    for opcode, words in spirv_ops(binary):
+        if opcode == 5:  # OpName
+            out.add(struct.pack(f"<{len(words) - 1}I", *words[1:]).split(b"\0")[0].decode())
+    return out
+
+
+PIXEL_TEXTURE_FORMS = {
+    "implicit-2d": [tex("TEX", 0, 4, 5, 255, 0x20)],
+    "lod-zero": [tex("TEX", 0, 4, 6, 2, 0x20, mask=0x7, mods=("LZ",))],
+    "bias": [tex("TEX", 0, 4, 6, 2, 0x28, mask=0x3, mods=("LB",))],
+    "lod-zero-3d": [tex("TEX", 0, 4, 6, 2, 0x28, "3D", mods=("LZ",))],
+    "explicit-lod": [tex("TEX", 0, 4, 6, 2, 0x20, mods=("LL",))],
+    "shadow": [tex("TEX", 0, 4, 6, 255, 0x24, mask=0x1, mods=("DC",))],
+    "shadow-lod-zero-1d": [tex("TEX", 0, 4, 6, 2, 0x24, "1D", mods=("LZ", "DC"))],
+    "cube": [tex("TEX", 0, 4, 6, 2, 0x28, "CUBE", mods=("LZ",))],
+    "fetch": [tex("TLD", 0, 4, 5, 255, 0x30, mask=0x5, mods=("LZ",))],
+    "fetch-lod": [tex("TLD", 0, 4, 6, 2, 0x30, mods=("LL",))],
+    "gradient": [tex("TXD", 0, 4, 6, 2, 0x30)],
+    "query": [tex("TXQ", 0, 4, 255, 2, 0x34)],
+}
+PIXEL_TEXTURE_BINDINGS = {
+    "implicit-2d": [(2, 0x20, "2D", False)],
+    "lod-zero": [(2, 0x20, "2D", False)],
+    "bias": [(2, 0x28, "2D", False)],
+    "lod-zero-3d": [(2, 0x28, "3D", False)],
+    "explicit-lod": [(2, 0x20, "2D", False)],
+    "shadow": [(2, 0x24, "2D", True)],
+    "shadow-lod-zero-1d": [(2, 0x24, "1D", True)],
+    "cube": [(2, 0x28, "CUBE", False)],
+    "fetch": [(2, 0x30, "2D", False)],
+    "fetch-lod": [(2, 0x30, "2D", False)],
+    "gradient": [(2, 0x30, "2D", False)],
+    "query": [(2, 0x34, "2D", False)],
+}
+
+
+@pytest.mark.parametrize("form", PIXEL_TEXTURE_FORMS)
+def test_texture_program_is_valid_spirv(form, tmp_path):
+    header = GraphicsHeader.parse(pixel_header({}, 0xF, 0))
+    tr = translate.translate_graphics(texture_program(*PIXEL_TEXTURE_FORMS[form]), header, "fragment")
+    validate(tr, tmp_path)
+    assert texture_bindings(tr) == PIXEL_TEXTURE_BINDINGS[form]
+
+
+def test_texture_binding_numbers():
+    # The handle at 0x20 is sampled as 2D and 3D, and the one at 0x24 is queried, so TXQ takes its 3D.
+    lines = [
+        tex("TXQ", 0, 255, 255, 2, 0x24),
+        tex("TEX", 0, 4, 5, 255, 0x24, "3D", mask=0x1, mods=("LZ",)),
+        tex("TEX", 0, 4, 5, 255, 0x20, mask=0x1),
+        tex("TEX", 0, 4, 6, 2, 0x20, "3D"),
+    ]
+    header = GraphicsHeader.parse(pixel_header({}, 0xF, 0))
+    tr = translate.translate_graphics(texture_program(*lines), header, "fragment")
+    assert [(b.binding, b.kind) for b in tr.bindings] == [(0, "status"), (1, "texture"), (2, "texture"), (3, "texture")]
+    assert texture_bindings(tr) == [(2, 0x20, "2D", False), (2, 0x20, "3D", False), (2, 0x24, "3D", False)]
+
+
+@pytest.mark.parametrize(
+    ("d", "d2", "mask", "written"),
+    [(10, 255, 0x5, {10, 11}), (10, 12, 0xD, {10, 11, 12}), (10, 12, 0xF, {10, 11, 12, 13}), (255, 12, 0x7, {12})],
+    ids=["two", "three", "four", "discard-first-two"],
+)
+def test_texture_write_mask(d, d2, mask, written):
+    header = GraphicsHeader.parse(pixel_header({}, 0, 0))
+    tr = translate.translate_graphics(texture_program(tex("TEX", d, 4, 5, d2, 0x20, mask=mask)), header, "fragment")
+    regs = {int(n[1:]) for n in names(tr.spirv) if n[0] == "R" and n[1:].isdigit()}
+    assert regs - set(range(4, 10)) == written
+
+
+@pytest.mark.parametrize(
+    ("line", "stage", "match"),
+    [
+        (tex("TEX", 0, 4, 6, 255, 0x20, mask=0x1, mods=("LZ", "AOFFI")), "fragment", "AOFFI"),
+        (tex("TEX", 0, 4, 5, 255, 0, mods=("LZ",), handle="bindless"), "fragment", "bindless"),
+        (tex("TEX", 0, 4, 5, 255, 0, mods=("LZ",), handle="ureg"), "fragment", "uniform register"),
+        (tex("TEX", 0, 4, 5, 255, 0x20, "ARRAY_2D", mask=0x1, mods=("LZ",)), "fragment", "ARRAY_2D"),
+        (tex("TEX", 0, 4, 6, 2, 0x20, mods=("LB", "DC")), "fragment", "4 source values"),
+        (tex("TEX", 0, 4, 5, 255, 0x20, mask=0x1), "vertex", "implicit LOD"),
+    ],
+    ids=["offset", "bindless", "uniform-register", "array", "four-sources", "implicit-in-vertex"],
+)
+def test_unsupported_texture_forms(line, stage, match):
+    header = GraphicsHeader.parse(pixel_header({}, 0xF, 0) if stage == "fragment" else HEADER)
+    with pytest.raises(translate.Unsupported, match=match):
+        translate.translate_graphics(texture_program(line), header, stage)
+
+
+def test_vertex_texture_with_lod_zero(tmp_path):
+    lines = [tex("TEX", 0, 4, 5, 255, 0x20, mask=0x3, mods=("LZ",)), tex("TXQ", 2, 255, 255, 255, 0x20, mask=0x3)]
+    tr = translate.translate_graphics(texture_program(*lines), GraphicsHeader.parse(HEADER), "vertex")
+    validate(tr, tmp_path)
+    assert texture_bindings(tr) == [(2, 0x20, "2D", False)]
