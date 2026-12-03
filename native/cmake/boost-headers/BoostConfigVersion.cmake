@@ -1,0 +1,16 @@
+# The version of the Boost headers that BoostConfig.cmake hands out, from boost/version.hpp.
+
+file(STRINGS "${SIICL_BOOST_INCLUDE}/boost/version.hpp" _siicl_boost_line REGEX "^#define BOOST_VERSION [0-9]+")
+string(REGEX REPLACE ".* ([0-9]+)$" "\\1" _siicl_boost_number "${_siicl_boost_line}")
+math(EXPR _major "${_siicl_boost_number} / 100000")
+math(EXPR _minor "${_siicl_boost_number} / 100 % 1000")
+math(EXPR _patch "${_siicl_boost_number} % 100")
+set(PACKAGE_VERSION "${_major}.${_minor}.${_patch}")
+if (PACKAGE_FIND_VERSION VERSION_GREATER PACKAGE_VERSION)
+    set(PACKAGE_VERSION_COMPATIBLE FALSE)
+else()
+    set(PACKAGE_VERSION_COMPATIBLE TRUE)
+    if (PACKAGE_FIND_VERSION STREQUAL PACKAGE_VERSION)
+        set(PACKAGE_VERSION_EXACT TRUE)
+    endif()
+endif()

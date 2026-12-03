@@ -2,3 +2,6 @@
 	path = native/dynarmic
 	url = https://github.com/0x00trace/dynarmic
 	branch = siicl
+[submodule "native/lz4"]
+	path = native/lz4
+	url = https://github.com/lz4/lz4

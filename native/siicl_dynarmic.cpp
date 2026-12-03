@@ -2,8 +2,6 @@
 
 #include "siicl_dynarmic.h"
 
-#include <sys/mman.h>
-
 #include <algorithm>
 #include <cstring>
 #include <memory>
@@ -14,6 +12,14 @@
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/A64/config.h>
 #include <dynarmic/interface/exclusive_monitor.h>
+
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -29,10 +35,29 @@ using Dynarmic::A64::Vector;
 constexpr HaltReason STOPPED = HaltReason::UserDefined1;
 constexpr HaltReason HALTED = HaltReason::UserDefined2;
 
+// A zeroed table of count entries, one for each page of the guest address space. Only the entries
+// of pages the guest uses are touched, and only those take memory. dynarmic reads entries of any
+// page, mapped or not, so every entry must be readable from the start. Windows has no
+// MAP_NORESERVE: there the whole table counts against the commit limit (2.1 GiB of tables for a
+// 39-bit space), though it still takes physical memory only where it is touched.
 template<typename T>
 T* reserve(size_t count) {
+#ifdef _WIN32
+    return static_cast<T*>(VirtualAlloc(nullptr, count * sizeof(T), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
     void* p = mmap(nullptr, count * sizeof(T), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     return p == MAP_FAILED ? nullptr : static_cast<T*>(p);
+#endif
+}
+
+template<typename T>
+void release(T* table, size_t count) {
+#ifdef _WIN32
+    (void)count;
+    VirtualFree(table, 0, MEM_RELEASE);
+#else
+    munmap(table, count * sizeof(T));
+#endif
 }
 
 struct Fault {
@@ -358,13 +383,13 @@ void sd_machine_destroy(sd_machine* m) {
         return;
     }
     if (m->fast) {
-        munmap(m->fast, m->pages * sizeof(void*));
+        release(m->fast, m->pages);
     }
     if (m->host) {
-        munmap(m->host, m->pages * sizeof(uint8_t*));
+        release(m->host, m->pages);
     }
     if (m->perm) {
-        munmap(m->perm, m->pages);
+        release(m->perm, m->pages);
     }
     delete m;
 }
