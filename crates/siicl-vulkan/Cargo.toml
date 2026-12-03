@@ -1,0 +1,14 @@
+[package]
+name = "siicl-vulkan"
+description = "siicl's Vulkan backend: the device, GPU-side surface work, the draws and the window."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ash = "0.38"
