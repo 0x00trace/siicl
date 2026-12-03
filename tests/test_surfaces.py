@@ -192,6 +192,20 @@ def test_texture_header_parse():
         s.TextureHeader.parse(bytes(31))
 
 
+def test_pitch_texture_header_parse():
+    address = 0x12_3456_7A20  # 32-byte aligned
+    data = bits({
+        (6, 0): 0x08, (9, 7): s.UNORM, (12, 10): s.UNORM, (15, 13): s.UNORM, (18, 16): s.UNORM,
+        (63, 37): address >> 5 & 0x7FFFFFF, (79, 64): address >> 32, (87, 85): s.HEADER_PITCH,
+        (111, 96): 0x500 >> 5, (143, 128): 319, (154, 151): s.TEX_2D, (175, 160): 179,
+    })  # fmt: skip
+    h = s.TextureHeader.parse(data)
+    assert (h.address, h.pitch, h.block_height_log2) == (address, 0x500, 0) and h.plausible
+    desc = h.desc()
+    assert (desc.address, desc.width, desc.height, desc.pitch) == (address, 320, 180, 0x500)
+    assert not s.TextureHeader.parse(data[:12] + bytes(4) + data[16:]).plausible  # no pitch
+
+
 def test_sampler_parse():
     w0 = 2 | 3 << 3 | 0 << 6 | 1 << 9 | 3 << 10 | 4 << 20
     w1 = 2 | 3 << 4 | 3 << 6 | (0x2000 - 0x80) << 12  # LOD bias -0.5

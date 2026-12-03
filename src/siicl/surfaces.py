@@ -312,7 +312,8 @@ SOURCE_ZERO, SOURCE_R, SOURCE_G, SOURCE_B, SOURCE_A, SOURCE_ONE_INT, SOURCE_ONE_
 
 @dataclass(frozen=True)
 class TextureHeader:
-    """A 32-byte texture header in the block-linear layout (header version 3)."""
+    """A 32-byte texture header in the block-linear layout (header version 3) or the pitch layout
+    (header version 2, whose pitch replaces the block sizes)."""
 
     components: int
     data_types: tuple[int, int, int, int]  # R, G, B, A
@@ -335,6 +336,7 @@ class TextureHeader:
     min_view_level: int
     max_view_level: int
     msaa_mode: int
+    pitch: int = 0  # pitch layout: bytes from one row to the next
 
     SIZE = 32
 
@@ -344,17 +346,18 @@ class TextureHeader:
             raise ValueError(f"texture header needs {cls.SIZE} bytes, got {len(data)}")
         v = int.from_bytes(data[: cls.SIZE], "little")
         b = lambda hi, lo: _bits(v, hi, lo)  # noqa: E731
+        pitch_layout = b(87, 85) == HEADER_PITCH
         return cls(
             components=b(6, 0),
             data_types=(b(9, 7), b(12, 10), b(15, 13), b(18, 16)),
             swizzle=(b(21, 19), b(24, 22), b(27, 25), b(30, 28)),
-            address=b(63, 41) << 9 | b(79, 64) << 32,
+            address=(b(63, 37) << 5 if pitch_layout else b(63, 41) << 9) | b(79, 64) << 32,
             header_version=b(87, 85),
-            block_width_log2=b(98, 96),
-            block_height_log2=b(101, 99),
-            block_depth_log2=b(104, 102),
-            tile_width_spacing=b(108, 106),
-            gob_3d=bool(b(109, 109)),
+            block_width_log2=0 if pitch_layout else b(98, 96),
+            block_height_log2=0 if pitch_layout else b(101, 99),
+            block_depth_log2=0 if pitch_layout else b(104, 102),
+            tile_width_spacing=0 if pitch_layout else b(108, 106),
+            gob_3d=False if pitch_layout else bool(b(109, 109)),
             depth_texture=bool(b(123, 123)),
             max_mip_level=b(127, 124),
             width=b(143, 128) + 1,
@@ -366,6 +369,7 @@ class TextureHeader:
             min_view_level=b(227, 224),
             max_view_level=b(231, 228),
             msaa_mode=b(235, 232),
+            pitch=b(111, 96) << 5 if pitch_layout else 0,
         )
 
     @property
@@ -374,9 +378,9 @@ class TextureHeader:
 
     @property
     def plausible(self) -> bool:
-        """True when the entry looks like a real block-linear header (pools hold stale bytes)."""
+        """True when the entry looks like a real block-linear or pitch header (pools hold stale bytes)."""
         return (
-            self.header_version == HEADER_BLOCKLINEAR
+            (self.header_version == HEADER_BLOCKLINEAR or self.header_version == HEADER_PITCH and self.pitch != 0)
             and self.format is not None
             and self.address != 0
             and self.block_width_log2 == 0
@@ -403,6 +407,8 @@ class TextureHeader:
             layers = 6
         elif t == TEX_CUBE_ARRAY:
             layers = 6 * self.depth_or_layers
+        if self.header_version == HEADER_PITCH:
+            return SurfaceDesc(self.address, width, height, fmt, depth, layers, 1, pitch=self.pitch)
         return SurfaceDesc(
             self.address, width, height, fmt, depth, layers, self.max_mip_level + 1,
             self.block_height_log2, self.block_depth_log2,
