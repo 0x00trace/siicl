@@ -391,7 +391,7 @@ pub struct Instruction {
     pub separator: &'static str,
     /// The guard is a uniform predicate (UP0 rather than P0), for uniform-datapath instructions.
     pub uniform_guard: bool,
-    /// nvdisasm prints "c[0x6] [0x398]" for some packed-half operands.
+    /// nvdisasm prints `c[0x6] [0x398]` for some packed-half operands.
     pub cbuf_space: bool,
 }
 

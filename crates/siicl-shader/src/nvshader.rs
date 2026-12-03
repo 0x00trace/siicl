@@ -1,37 +1,37 @@
 //! Compiled NVIDIA GPU shader binaries (magic 0x19866891), as a VZIP archive stores them, and
-//! the program header (SPH) of a graphics stage. A port of \`nvshader.py\`.
+//! the program header (SPH) of a graphics stage. A port of `nvshader.py`.
 //!
 //! Each binary holds one GPU program in the 128-bit instruction encoding that NVIDIA has used
 //! since Volta; the sample's programs are Ampere (SM 8.6-class) code. The layout was worked out
-//! from one sample and is described in \`docs/shader-format.md\`. All integers are little-endian:
+//! from one sample and is described in `docs/shader-format.md`. All integers are little-endian:
 //!
 //! | Offset | Size | Field |
 //! |---|---|---|
-//! | 0x00 | 4 | [\`MAGIC\`] |
+//! | 0x00 | 4 | [`MAGIC`] |
 //! | 0x04 | 4 | Code size: program header, instructions and padding |
 //! | 0x08 | 4 | Control section size |
 //! | 0x0C | 4 | Zero |
 //! | 0x10 | 8 | Hash |
 //! | 0x18 | code size | Code |
-//! | 0x18 + code size | control size | Control section, starting with [\`CONTROL_MAGIC\`] |
+//! | 0x18 + code size | control size | Control section, starting with [`CONTROL_MAGIC`] |
 //!
 //! Vertex and fragment programs start their code with a 0x80-byte program header
-//! ([\`GraphicsHeader\`]). Compute programs have none, and [\`parse\`] tells the two apart by
-//! whether the first word is a plausible header ([\`ProgramHeader::plausible\`]). A compute
+//! ([`GraphicsHeader`]). Compute programs have none, and [`parse`] tells the two apart by
+//! whether the first word is a plausible header ([`ProgramHeader::plausible`]). A compute
 //! program keeps its launch parameters in the control section instead
-//! ([\`ShaderBinary::compute_info\`]).
+//! ([`ShaderBinary::compute_info`]).
 //!
 //! Each instruction is 16 bytes, read as two 64-bit halves, low and high. Bits 0-11 of the low
-//! half are the opcode ([\`opcode\`]); for arithmetic opcodes bits 0-8 name the operation and
-//! bits 9-11 the operand form. A program ends with \`EXIT\` ([\`OP_EXIT\`]), then a \`BRA\` to its
-//! own address ([\`is_branch_to_self\`]), then \`NOP\` padding.
+//! half are the opcode ([`opcode`]); for arithmetic opcodes bits 0-8 name the operation and
+//! bits 9-11 the operand form. A program ends with `EXIT` ([`OP_EXIT`]), then a `BRA` to its
+//! own address ([`is_branch_to_self`]), then `NOP` padding.
 //!
-//! The readers don't copy: a [\`ShaderBinary\`] holds slices of the bytes given to [\`parse\`],
+//! The readers don't copy: a [`ShaderBinary`] holds slices of the bytes given to [`parse`],
 //! and the program bytes and a compute program's constant data are slices of those.
 //!
-//! Left out of the port: the Python module's helpers that run NVIDIA's \`nvdisasm\`
-//! (\`find_nvdisasm\`, \`Disassembly\`, \`disassemble\` and \`disassembly_lines\`). They serve the
-//! \`siicl vzip\` research commands, which stay in Python.
+//! Left out of the port: the Python module's helpers that run NVIDIA's `nvdisasm`
+//! (`find_nvdisasm`, `Disassembly`, `disassemble` and `disassembly_lines`). They serve the
+//! `siicl vzip` research commands, which stay in Python.
 
 use std::borrow::Cow;
 
@@ -39,7 +39,7 @@ use crate::{Error, Result};
 
 /// The first word of a shader binary.
 pub const MAGIC: u32 = 0x1986_6891;
-/// [\`MAGIC\`] as the file stores it.
+/// [`MAGIC`] as the file stores it.
 pub const MAGIC_BYTES: [u8; 4] = MAGIC.to_le_bytes();
 /// The first word of the control section.
 pub const CONTROL_MAGIC: u32 = 0x9876_1234;
@@ -63,7 +63,7 @@ pub const STAGES: [(u32, &str); 5] = [
     (5, "fragment"),
 ];
 
-/// The stage a shader type names in [\`STAGES\`], or \`"unknown"\`.
+/// The stage a shader type names in [`STAGES`], or `"unknown"`.
 pub fn stage_name(shader_type: u32) -> &'static str {
     STAGES
         .iter()
@@ -71,19 +71,19 @@ pub fn stage_name(shader_type: u32) -> &'static str {
         .map_or("unknown", |&(_, name)| name)
 }
 
-/// \`NOP\`, the padding after a program.
+/// `NOP`, the padding after a program.
 pub const OP_NOP: u32 = 0x918;
-/// \`EXIT\`, which ends a thread.
+/// `EXIT`, which ends a thread.
 pub const OP_EXIT: u32 = 0x94D;
-/// \`BRA\`, the relative branch.
+/// `BRA`, the relative branch.
 pub const OP_BRA: u32 = 0x947;
-/// \`KILL\`, which discards a pixel.
+/// `KILL`, which discards a pixel.
 pub const OP_KILL: u32 = 0x95B;
-/// \`ULDC\`, which loads a constant into a uniform register (Turing and later).
+/// `ULDC`, which loads a constant into a uniform register (Turing and later).
 pub const OP_ULDC: u32 = 0xAB9;
 
 /// Names of opcodes in the 128-bit encoding (bits 0-11 of an instruction). Only opcodes this
-/// project has checked are named; [\`opcode_name\`] prints others as hex.
+/// project has checked are named; [`opcode_name`] prints others as hex.
 pub const FIXED_NAMES: [(u32, &str); 18] = [
     (0x918, "NOP"),
     (0x94D, "EXIT"),
@@ -129,7 +129,7 @@ pub fn opcode(word_lo: u64) -> u32 {
     (word_lo & 0xFFF) as u32
 }
 
-/// The name of an opcode, or \`0x\` and three hex digits for one this project hasn't named.
+/// The name of an opcode, or `0x` and three hex digits for one this project hasn't named.
 pub fn opcode_name(op: u32) -> Cow<'static, str> {
     let find = |table: &[(u32, &'static str)], op| {
         table.iter().find(|&&(o, _)| o == op).map(|&(_, name)| name)
@@ -145,7 +145,7 @@ pub fn opcode_name(op: u32) -> Cow<'static, str> {
     Cow::Owned(format!("0x{op:03x}"))
 }
 
-/// Whether an instruction is a \`BRA\` with a relative target of -16 bytes, the loop that ends
+/// Whether an instruction is a `BRA` with a relative target of -16 bytes, the loop that ends
 /// every program.
 pub fn is_branch_to_self(word_lo: u64) -> bool {
     opcode(word_lo) == OP_BRA && word_lo >> 32 == 0xFFFF_FFF0
@@ -169,7 +169,7 @@ pub struct ProgramHeader {
     /// 1 for vertex, tessellation and geometry programs; 2 for pixel programs.
     pub sph_type: u32,
     pub version: u32,
-    /// The stage, as [\`STAGES\`] numbers it.
+    /// The stage, as [`STAGES`] numbers it.
     pub shader_type: u32,
     /// Multiple render targets are enabled.
     pub mrt_enable: bool,
@@ -190,7 +190,7 @@ impl ProgramHeader {
     }
 
     /// Whether the word can start a program header: a known header type, version
-    /// [\`SPH_VERSION\`] and a stage in [\`STAGES\`]. The first instruction of a compute program
+    /// [`SPH_VERSION`] and a stage in [`STAGES`]. The first instruction of a compute program
     /// can look like a header type, but not like this.
     pub fn plausible(&self) -> bool {
         matches!(self.sph_type, 1 | 2)
@@ -259,7 +259,7 @@ pub struct GraphicsHeader {
 }
 
 impl GraphicsHeader {
-    /// Reads the program header at the start of \`data\`, which may go on past it.
+    /// Reads the program header at the start of `data`, which may go on past it.
     pub fn parse(data: &[u8]) -> Result<Self> {
         if data.len() < SPH_SIZE {
             return Err(Error::shader(format!(
@@ -319,7 +319,7 @@ impl GraphicsHeader {
     }
 
     /// Pixel: the interpolation kind of each component of the 32 generic attributes, from
-    /// [\`PIXEL_INTERPOLATION\`]. Empty for vertex types.
+    /// [`PIXEL_INTERPOLATION`]. Empty for vertex types.
     pub fn interpolation(&self) -> &[[&'static str; 4]] {
         if self.pixel { &self.interpolation } else { &[] }
     }
@@ -329,7 +329,7 @@ impl GraphicsHeader {
         if self.pixel { &self.targets } else { &[] }
     }
 
-    /// The stage that the header names, or \`"unknown"\`.
+    /// The stage that the header names, or `"unknown"`.
     pub fn stage(&self) -> &'static str {
         stage_name(self.program.shader_type)
     }
@@ -365,7 +365,7 @@ impl GraphicsHeader {
     }
 }
 
-/// Fills \`masks\` with the 4-bit masks of \`data\`, two per byte, low nibble first.
+/// Fills `masks` with the 4-bit masks of `data`, two per byte, low nibble first.
 fn nibbles(data: &[u8], masks: &mut [u8; 32]) {
     for (i, mask) in masks.iter_mut().enumerate() {
         *mask = (data[i / 2] >> (4 * (i % 2))) & 0xF;
@@ -378,7 +378,7 @@ pub struct ShaderBinary<'a> {
     pub code_size: u32,
     pub control_size: u32,
     pub hash: u64,
-    /// The first word of the program header of a graphics stage; \`None\` for a compute program.
+    /// The first word of the program header of a graphics stage; `None` for a compute program.
     pub header: Option<ProgramHeader>,
     /// The instruction words, after the program header if there is one.
     pub code: &'a [u8],
@@ -386,21 +386,21 @@ pub struct ShaderBinary<'a> {
 }
 
 impl<'a> ShaderBinary<'a> {
-    /// The stage that the program header names, \`"unknown"\`, or \`"compute"\` without a header.
+    /// The stage that the program header names, `"unknown"`, or `"compute"` without a header.
     pub fn stage(&self) -> &'static str {
         self.header
             .map_or("compute", |header| stage_name(header.shader_type))
     }
 
-    /// Whether the control section starts with [\`CONTROL_MAGIC\`].
+    /// Whether the control section starts with [`CONTROL_MAGIC`].
     pub fn control_magic_ok(&self) -> bool {
         self.control.starts_with(&CONTROL_MAGIC.to_le_bytes())
     }
 
-    /// The (low, high) 64-bit halves of each instruction, up to the \`BRA\` that ends the
+    /// The (low, high) 64-bit halves of each instruction, up to the `BRA` that ends the
     /// program.
     ///
-    /// Fails with a \`ShaderError\` if the program has no \`EXIT\` followed by a \`BRA\` to itself.
+    /// Fails with a `ShaderError` if the program has no `EXIT` followed by a `BRA` to itself.
     pub fn instructions(&self) -> Result<Vec<(u64, u64)>> {
         Ok(self
             .program_bytes()?
@@ -411,8 +411,8 @@ impl<'a> ShaderBinary<'a> {
             .collect())
     }
 
-    /// The program's instructions, up to the \`BRA\` that ends it: the code without the padding
-    /// after it. Fails like [\`Self::instructions\`].
+    /// The program's instructions, up to the `BRA` that ends it: the code without the padding
+    /// after it. Fails like [`Self::instructions`].
     pub fn program_bytes(&self) -> Result<&'a [u8]> {
         let mut seen_exit = false;
         for (i, insn) in self
@@ -435,7 +435,7 @@ impl<'a> ShaderBinary<'a> {
     }
 
     /// The launch parameters that a compute program's control section holds
-    /// (\`docs/shader-format.md\`).
+    /// (`docs/shader-format.md`).
     pub fn compute_info(&self) -> Result<ComputeInfo<'a>> {
         if self.header.is_some() {
             return Err(Error::shader(format!(
@@ -479,7 +479,7 @@ impl<'a> ShaderBinary<'a> {
     }
 }
 
-/// Launch parameters of a compute program (\`docs/shader-format.md\`).
+/// Launch parameters of a compute program (`docs/shader-format.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ComputeInfo<'a> {
     /// Threads per workgroup in x, y and z.
@@ -492,10 +492,10 @@ pub struct ComputeInfo<'a> {
     pub constants: &'a [u8],
 }
 
-/// Reads a shader binary, borrowing \`data\`.
+/// Reads a shader binary, borrowing `data`.
 ///
-/// Fails with a \`ShaderError\` when the magic is wrong or the sizes in the header don't add up
-/// to the length of \`data\`.
+/// Fails with a `ShaderError` when the magic is wrong or the sizes in the header don't add up
+/// to the length of `data`.
 pub fn parse(data: &[u8]) -> Result<ShaderBinary<'_>> {
     if data.len() < HEADER_SIZE || data[..4] != MAGIC_BYTES {
         return Err(Error::shader(
