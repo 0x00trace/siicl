@@ -4,7 +4,8 @@ trace.log gets a line for each clear, draw and present. For the presents SIICL_G
 names ("first-last", from 1; the first one when not set), each render target is also written as a
 PNG when a pass stops writing it, and each uploaded texture when it is uploaded, with the minimum,
 mean and maximum of each channel in the log. The folder holds images of a game, so a folder inside
-the repository is refused (siicl.paths.OutputPathError).
+the repository is refused (siicl.paths.OutputPathError), and so is a trace.log that is a link, which
+the trace would write through as it goes. A PNG replaces a link of its name rather than following it.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from siicl import paths, png, surfaces
 from siicl.surfaces import SurfaceDesc
 
 MAX_SIDE = 960  # larger images are written with every nth pixel
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)  # POSIX: opening a link fails; Windows has no such flag
 
 # Vulkan format -> (struct code of a channel, channels, value of 1.0, order of the channels as RGBA)
 _CHANNELS = {
@@ -89,15 +91,31 @@ class Trace:
     def __init__(self, folder: Path, renderer, presents: tuple[int, int] = (1, 1)) -> None:
         self.folder, self.renderer, self.presents = paths.ensure_outside_repo(Path(folder)), renderer, presents
         self.folder.mkdir(parents=True, exist_ok=True)
-        self.log = open(self.folder / "trace.log", "w")
+        self.log = open(
+            self.log_path(self.folder), "w", opener=lambda path, flags: os.open(path, flags | _NOFOLLOW, 0o666)
+        )
         self.index, self.present = 0, 1
         self.pending: dict[tuple, SurfaceDesc] = {}  # the targets of the pass being drawn
 
     @staticmethod
+    def log_path(folder: Path) -> Path:
+        """The trace.log of folder; refused when it is a link. The trace writes it line by line, so it
+        can't write a new file and replace the link with it, as it does the PNGs."""
+        log = folder / "trace.log"
+        if paths.is_link(log):
+            raise paths.OutputPathError(f"{log} is a link; siicl writes only to a file of its own")
+        return log
+
+    @staticmethod
     def folder_from_environment() -> Path | None:
-        """The folder SIICL_GPU_TRACE names, or None; refused inside the repository."""
+        """The folder SIICL_GPU_TRACE names, or None; refused inside the repository, or when its
+        trace.log is a link."""
         folder = os.environ.get("SIICL_GPU_TRACE")
-        return paths.ensure_outside_repo(Path(folder)) if folder else None
+        if not folder:
+            return None
+        folder = paths.ensure_outside_repo(Path(folder))
+        Trace.log_path(folder)
+        return folder
 
     @classmethod
     def from_environment(cls, renderer) -> Trace | None:

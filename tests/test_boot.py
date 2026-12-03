@@ -8,6 +8,7 @@ from siicl import addrspace, boot, cli, dynarmic, kernel, paths
 from siicl import npdm as npdm_mod
 from siicl.addrspace import MemoryState
 from tests.builders import AS, assemble, build_npdm, build_nso, build_nup
+from tests.test_png import symlink
 
 pytestmark = [
     pytest.mark.skipif(not AS, reason="aarch64-linux-gnu-binutils is not installed"),
@@ -245,6 +246,17 @@ def test_boot_command_refuses_a_gpu_trace_folder_inside_the_repository(tmp_path,
     assert cli.main(["boot", str(_game(tmp_path)), "--out", str(tmp_path / "out")]) == 1
     assert "inside the SIICL repository" in capsys.readouterr().err
     assert not inside.exists() and not (tmp_path / "out").exists()
+
+
+def test_boot_command_refuses_a_gpu_trace_log_that_is_a_link(tmp_path, capsys, monkeypatch):
+    trace, elsewhere = tmp_path / "trace", tmp_path / "elsewhere"
+    trace.mkdir()
+    elsewhere.write_bytes(b"not the trace's")
+    symlink(trace / "trace.log", elsewhere)
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(trace))
+    assert cli.main(["boot", str(_game(tmp_path)), "--out", str(tmp_path / "out")]) == 1
+    assert "is a link" in capsys.readouterr().err
+    assert elsewhere.read_bytes() == b"not the trace's" and not (tmp_path / "out").exists()
 
 
 @pytest.mark.parametrize("save", ["out", "."], ids=["same", "parent"])

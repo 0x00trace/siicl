@@ -43,6 +43,32 @@ def test_write_creates_folder(tmp_path):
     assert decode(path.read_bytes())[3] == bytes(range(8))
 
 
+def symlink(link, target):
+    """Make link a symbolic link to target, or skip where the user may not make one (Windows without
+    developer mode)."""
+    try:
+        link.symlink_to(target)
+    except OSError as err:
+        pytest.skip(f"no symbolic links here: {err}")
+
+
+def test_write_replaces_a_link_rather_than_following_it(tmp_path):
+    elsewhere = tmp_path / "elsewhere.png"
+    elsewhere.write_bytes(b"not the writer's")
+    link = tmp_path / "frames" / "frame-0001.png"
+    link.parent.mkdir()
+    symlink(link, elsewhere)
+    png.write(link, 2, 1, bytes(range(8)))
+    assert elsewhere.read_bytes() == b"not the writer's"
+    assert not link.is_symlink() and decode(link.read_bytes())[3] == bytes(range(8))
+    assert [f.name for f in link.parent.iterdir()] == ["frame-0001.png"]  # nothing left beside it
+
+    (tmp_path / "frames" / "frame-0002.png").mkdir()  # a folder is not replaced
+    with pytest.raises(OSError):
+        png.write(tmp_path / "frames" / "frame-0002.png", 2, 1, bytes(range(8)))
+    assert sorted(f.name for f in link.parent.iterdir()) == ["frame-0001.png", "frame-0002.png"]
+
+
 def test_rejects_bad_input():
     with pytest.raises(ValueError):
         png.encode(2, 2, bytes(15))
