@@ -237,6 +237,45 @@ def test_the_display_session_opens_the_default_display():
     assert p.handles.get(msg.move_handles[0]).signaled
 
 
+def test_the_display_session_creates_and_attaches_a_layer():
+    from siicl.services import gfx
+
+    p = process()
+    session = services.Session(gfx.DisplaySession(p))
+
+    text, _ = send(p, session, tipc(201, struct.pack("<QII", 0x1000, 2, 3)))
+    assert text == "vi2 session command 201 (create layer)(layer 0x1000, slots 2, 3)"
+    assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
+
+    text, _ = send(p, session, tipc(212, struct.pack("<Q", 0x1000)))
+    assert text == "vi2 session command 212 (get layer info)(layer 0x1000)"
+    assert struct.unpack_from("<IQ", p.cpu.read(p.main_thread.tls, 20), 8) == (0, 0)
+
+    text, _ = send(p, session, tipc(251, struct.pack("<Q", 0x1000) + b"default\0"))
+    assert text == "vi2 session command 251 (attach layer)(layer 0x1000, 'default')"
+    assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
+
+    text, _ = send(p, session, tipc(111, b"default\0" + b"default\0" + struct.pack("<Q", 0x1000)))
+    assert text == "vi2 session command 111 (set display layer)('default', 'default', layer 0x1000)"
+    assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
+
+
+def test_the_display_session_reserves_timestamp_recorders():
+    from siicl.services import gfx
+
+    p = process()
+    session = services.Session(gfx.DisplaySession(p))
+
+    text, _ = send(p, session, tipc(5))
+    assert text == "vi2 session command 5 (timestamp recorder count)"
+    result, max_index = struct.unpack_from("<II", p.cpu.read(p.main_thread.tls, 16), 8)
+    assert result == 0 and max_index == 7
+
+    text, _ = send(p, session, tipc(51, struct.pack("<I", max_index)))
+    assert text == "vi2 session command 51 (reserve timestamp recorders)(7)"
+    assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
+
+
 def test_hid_hands_out_shared_memory_that_takes_the_size_the_game_maps(tmp_path):
     from siicl.services import hid
 

@@ -173,11 +173,16 @@ The GPU memory manager, from the 497 session's command 22:
 The display session from 305:
 
 - Command 3 returns a u32 below 8, and command 1 a u32 below 0x400. siicl answers 1 to both.
+- Command 5 returns the highest slot of the timestamp recorders, below 8. The client passes it to command 51 and uses the slots up to it. siicl answers 7.
 - Command 11 takes a u32 and returns an event, which the client polls until it is signaled. siicl hands it out already signaled.
 - Command 21 returns a result.
 - Command 31 takes a u32 and returns an event, which the game resets.
 - Command 101 takes a display name ("default") and a u32.
 - Command 263 takes a display name ("default") and returns a result.
+- Command 201 creates a layer: the client's layer handle (a u64) and two slot indices.
+- Command 212 takes the layer handle and returns a u64 the client keeps with the layer. siicl answers 0.
+- Command 251 attaches the layer to an endpoint, named in 8 bytes.
+- Command 111 shows the layer on a display: the display's and the endpoint's names, of 8 bytes each, and the layer handle.
 
 After command 204, the client checks a header that the supervisor should have written at the start of the read-only transfer memory, made of 32-bit words: 1, a value, a size below 0x1000, then five offsets. Three of the offsets point into the read-only memory and two into the read-write memory. So the supervisor and the game talk through queues in that shared memory, signalled by the two events. siicl writes a header with values that pass the client's checks, but it does not serve the queues yet. Their values are guesses, and the sample has not used the queues so far. Closing the game's handles to the transfer memories does not give the pages back, because the supervisor still holds them, as on the console.
 

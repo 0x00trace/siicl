@@ -267,6 +267,13 @@ class DisplaySession(Service):
         call.push("I", 1)
         return 0
 
+    # The highest timestamp-recorder slot, a u32 below 8. The client passes it to command 51 and uses the
+    # slots up to it. siicl answers 7, all eight slots.
+    @command(5, "command 5 (timestamp recorder count)")
+    def TimestampRecorderCount(self, call: Call) -> int:
+        call.push("I", 7)
+        return 0
+
     @command(21, "command 21")
     def Command21(self, call: Call) -> int:
         return 0
@@ -281,6 +288,12 @@ class DisplaySession(Service):
         call.move(event.readable)
         return 0
 
+    # Reserves the timestamp-recorder slots up to the one command 5 answered.
+    @command(51, "command 51 (reserve timestamp recorders)")
+    def ReserveTimestampRecorders(self, call: Call) -> int:
+        call.note(f"{call.arg('I')}")
+        return 0
+
     @command(263, "command 263")
     def Command263(self, call: Call) -> int:
         call.note(repr(call.payload[:12].split(b"\0", 1)[0].decode("ascii", "replace")))
@@ -291,6 +304,39 @@ class DisplaySession(Service):
     def OpenDisplay(self, call: Call) -> int:
         name = call.payload[:8].split(b"\0", 1)[0].decode("ascii", "replace")
         call.note(f"{name!r}, {call.arg('I', 8)}")
+        return 0
+
+    # Two names of 8 bytes, a display and an endpoint, and the client's layer handle (a u64). It shows the
+    # layer on the display. The client reads only the result.
+    @command(111, "command 111 (set display layer)")
+    def SetDisplayLayer(self, call: Call) -> int:
+        display = call.payload[:8].split(b"\0", 1)[0].decode("ascii", "replace")
+        endpoint = call.payload[8:16].split(b"\0", 1)[0].decode("ascii", "replace")
+        layer = call.arg("Q", 16)
+        call.note(f"{display!r}, {endpoint!r}, layer {layer:#x}")
+        return 0
+
+    # The client's layer handle (a u64) and two slot indices. The client reads only the result.
+    @command(201, "command 201 (create layer)")
+    def CreateLayer(self, call: Call) -> int:
+        layer, slot_a, slot_b = call.args("QII")
+        call.note(f"layer {layer:#x}, slots {slot_a}, {slot_b}")
+        return 0
+
+    # The client's layer handle. The client keeps the u64 after the result with the layer. siicl answers 0.
+    @command(212, "command 212 (get layer info)")
+    def Command212(self, call: Call) -> int:
+        layer = call.arg("Q")
+        call.note(f"layer {layer:#x}")
+        call.push("Q", 0)
+        return 0
+
+    # The client's layer handle (a u64) and an endpoint name of 8 bytes. The client reads only the result.
+    @command(251, "command 251 (attach layer)")
+    def AttachLayer(self, call: Call) -> int:
+        layer = call.arg("Q")
+        endpoint = call.payload[8:16].split(b"\0", 1)[0].decode("ascii", "replace")
+        call.note(f"layer {layer:#x}, {endpoint!r}")
         return 0
 
     # A u32 (1 in the sample); the client reads one handle, then the result, and polls the handle until
