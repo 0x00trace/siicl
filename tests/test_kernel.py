@@ -900,3 +900,20 @@ def test_set_gpu_memory_attribute_records_the_bits(tmp_path):
     )
     assert (p.cpu.x(20), p.cpu.x(21)) == (0, svcs.INVALID_ADDRESS)
     assert p.services["gpu memory attributes"] == {(HEAP, 0x2000): 0x20}
+
+
+class _Window:
+    def __init__(self, closed: bool) -> None:
+        self.closed, self.polls = closed, 0
+
+    def poll(self) -> list:
+        self.polls += 1
+        return []
+
+
+def test_a_run_lets_the_window_handle_its_messages_between_presents(tmp_path):
+    for closed in (False, True):
+        p = kernel.Process({"rtld": build_nso(assemble("1: b 1b", tmp_path), bss=0)}, npdm())
+        p.window = _Window(closed)  # the program never presents
+        p.run(io.StringIO(), max_seconds=0.001)
+        assert (p.window.polls > 0) == (not closed)

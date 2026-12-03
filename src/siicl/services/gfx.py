@@ -247,25 +247,28 @@ class GpuMemory:
 
     def map(self, space: int, gpu_address: int, size: int, handle: int, offset: int) -> None:
         """Maps size bytes at a GPU address to the memory of a handle from offset. It replaces what was
-        mapped there, as a new entry in the GPU's page tables does."""
+        mapped there, as a new entry in the GPU's page tables does. An empty range maps nothing."""
+        if size <= 0:
+            return
         self.unmap(space, gpu_address, size)
         self.mappings.setdefault(space, {})[gpu_address] = (size, handle, offset)
         bisect.insort(self._starts.setdefault(space, []), gpu_address)
 
     def unmap(self, space: int, gpu_address: int, size: int) -> None:
         """Unmaps a range of GPU addresses, keeping the parts of mappings outside it."""
+        if size <= 0:
+            return
         mappings, starts = self.mappings.get(space, {}), self._starts.get(space, [])
         end = gpu_address + size
-        # The mappings that overlap the range: the last that starts before it, and those inside it.
-        first = max(bisect.bisect_right(starts, gpu_address) - 1, 0)
-        overlapping = []
-        for start in starts[first : bisect.bisect_left(starts, end)]:
-            msize = mappings[start][0]
-            if start < end and start + msize > gpu_address:
-                overlapping.append(start)
+        # The mappings that overlap the range are next to each other in starts: the last that starts
+        # at or before the range, if it reaches into it, and those that start inside it.
+        lo, hi = max(bisect.bisect_right(starts, gpu_address) - 1, 0), bisect.bisect_left(starts, end)
+        if lo < hi and starts[lo] + mappings[starts[lo]][0] <= gpu_address:
+            lo += 1
+        overlapping = starts[lo:hi]
+        del starts[lo:hi]
         for start in overlapping:
             msize, handle, offset = mappings.pop(start)
-            starts.remove(start)
             mend = start + msize
             if start < gpu_address:
                 mappings[start] = (gpu_address - start, handle, offset)

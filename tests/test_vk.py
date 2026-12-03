@@ -6,6 +6,7 @@ of tests/test_translate.py, with inputs chosen to hit edge cases.
 
 import copy
 import struct
+from types import SimpleNamespace
 
 import pytest
 
@@ -207,3 +208,13 @@ def test_brx_to_an_address_outside_its_table_stops(gpu):
     launch = launch_for(prog, {1: struct.pack("<4I", 0x50, 0x70, 0x90, 0x60)})
     assert gpu.run(tr, launch).status == translate.STATUS_BRX
     assert [launch.surfaces[0, 1].data[4 * t] for t in range(4)] == [0x11, 0x22, 0x33, 0]
+
+
+def test_the_driver_version_is_read_as_its_vendor_packs_it(monkeypatch):
+    gpu = SimpleNamespace(
+        name="GPU", api_version=1 << 22 | 3 << 12 | 280, vendor=0x8086, driver_version=101 << 14 | 5333
+    )
+    monkeypatch.setattr(vk.paths, "WINDOWS", True)  # Intel's Windows driver: 18 bits major, 14 minor
+    assert vk.Gpu.description(gpu) == "GPU, Vulkan 1.3.280, driver 101.5333"
+    monkeypatch.setattr(vk.paths, "WINDOWS", False)  # Mesa's: Vulkan's own packing
+    assert vk.Gpu.description(gpu) == "GPU, Vulkan 1.3.280, driver 0.405.1237"
