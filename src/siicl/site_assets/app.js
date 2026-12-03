@@ -360,7 +360,10 @@
     $("history-sub").textContent =
       "Each point is a commit on " + branch + ". Point at a chart, or focus it and use the arrow keys, to read the commits.";
     const commits = data.commits;
-    const domain = [instant(commits[0].date), instant(commits[commits.length - 1].date)];
+    // First-parent order is not the order of the dates, so the time axis spans the earliest to the latest.
+    // The rows keep their order, which the arrow keys follow.
+    const span = (rows) => rows.map((c) => instant(c.date)).reduce(([lo, hi], t) => [Math.min(lo, t), Math.max(hi, t)], [Infinity, -Infinity]);
+    const domain = span(commits);
     const planned = commits.filter((c) => c.done != null);
     const last = commits[commits.length - 1];
     const root = $("charts");
@@ -373,7 +376,7 @@
         figure: [number(end.done), "of " + end.total + " stages done"],
         rows: planned,
         domain,
-        start: instant(planned[0].date),
+        start: span(planned)[0],
         series: [
           { key: "total", name: "Stages in all", end: "in all", cls: "ref", step: true },
           { key: "done", name: "Stages done", end: "done", cls: "main", step: true, area: true },

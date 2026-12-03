@@ -212,6 +212,7 @@ def web_url(remote: str) -> str | None:
     # doesn't have.
     login, colon, rest = remote.partition(":")
     host = login.rpartition("@")[2]
+    rest = re.split(r"[?#]", rest, maxsplit=1)[0]
     path = _repo_path(rest) if not rest.startswith("/") else None
     if not colon or "/" in login or HOST.fullmatch(host) is None or path is None:
         return None
@@ -307,7 +308,9 @@ def history(root: Path) -> dict:
     the stages, and each advance of the progress paragraph.
 
     A progress note that only rewords the last one in form (its lead, markdown, case or line breaks) keeps the
-    commit that made the advance and takes the newer wording.
+    commit that made the advance and takes the newer wording. A commit that finishes the current milestone can
+    also change that milestone's note, which is no longer the current one: its note counts when it differs from
+    the one in the last readable roadmap.
     """
     commits = first_parent_log(root)
     if not commits:
@@ -317,8 +320,20 @@ def history(root: Path) -> dict:
     rows, events, notes = [], [], []
     # The stages of the last readable roadmap, to compare the next readable one with.
     stages: StageStates = {}
+    # The current milestone and the progress notes of the last readable roadmap, to see a milestone finish.
+    was_current: int | None = None
+    was_notes: dict[int, str] = {}
     previous_doc: str | None = None
     last_note: tuple[int, str] | None = None
+
+    def record(c: Commit, pr: int | None, note: tuple[int, str]) -> None:
+        nonlocal last_note
+        if last_note is not None and _same_note(note, last_note):
+            notes[-1]["text"] = note[1]
+        else:
+            notes.append({"sha": c.sha, "date": c.date, "pr": pr, "milestone": note[0], "text": note[1]})
+        last_note = note
+
     for c, doc in zip(commits, docs, strict=True):
         pr, title = pull_request(c.subject, c.body)
         kind, scope, text = describe(title)
@@ -343,13 +358,19 @@ def history(root: Path) -> dict:
             stages = now
             row["done"] = sum(status == roadmap.DONE for _, status in now.values())
             row["total"] = len(now)
+            number = roadmap.current(milestones).number
+            now_notes = roadmap.details(doc).progress
+            # The milestones this commit finished, whose notes are no longer the current one.
+            for finished in range(was_current, number) if was_current is not None else ():
+                note = (finished, now_notes[finished]) if finished in now_notes else None
+                if note is not None and (
+                    finished not in was_notes or not _same_note(note, (finished, was_notes[finished]))
+                ):
+                    record(c, pr, note)
+            was_current, was_notes = number, now_notes
         note = _progress_note(doc, milestones)
-        if note is not None and last_note is not None and _same_note(note, last_note):
-            notes[-1]["text"] = note[1]
-            last_note = note
-        elif note is not None:
-            notes.append({"sha": c.sha, "date": c.date, "pr": pr, "milestone": note[0], "text": note[1]})
-            last_note = note
+        if note is not None:
+            record(c, pr, note)
         previous_doc = doc
         rows.append(row)
     return {"commits": rows, "events": events, "progress": notes}

@@ -151,6 +151,20 @@ def test_details_reads_the_progress_paragraph_in_both_forms(paragraph, expected)
     assert roadmap.details(doc).progress == ({1: expected} if expected else {})
 
 
+def test_details_ends_a_progress_paragraph_at_a_heading():
+    # A heading straight after the paragraph, with no blank line between them, is still a heading.
+    doc = DOC.replace(
+        "### Stages\n\n| Stage | Work | Status |",
+        "Progress on the sample: the game\nstarts.\n### Stages\n\n| Stage | Work | Status |",
+    ).replace(
+        "| In progress |\n\n## Milestone 1", "| In progress |\n\nProgress on the sample: it reads.\n## Milestone 1"
+    )
+    d = roadmap.details(doc)
+    assert d.progress == {0: "It reads.", 1: "The game starts."}
+    assert d.cells[(1, 1)]["Work"] == "Place the modules"
+    assert (1, 9) not in d.cells
+
+
 def test_details_reads_what_parse_refuses():
     assert roadmap.details(DOC.replace("| Planned |", "| Started |")).cells[(1, 1)]["Status"] == "Started"
     assert roadmap.details("") == roadmap.Details({}, {}, {})

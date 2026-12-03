@@ -372,6 +372,45 @@ def test_progress_waits_for_the_current_milestone_to_have_its_own_note(tmp_path)
     assert data["progress"][-1]["text"] == "It runs."
 
 
+def test_finishing_a_milestone_keeps_the_advance_of_its_note(tmp_path):
+    r = Repo(tmp_path / "repo")
+    r.commit(
+        "docs: plan (#1)",
+        {
+            "docs/roadmap.md": milestones_doc(
+                (None, [("A", "Done")]), ("it starts.", [("B", "In progress")]), (None, [("C", "Planned")])
+            )
+        },
+    )
+    # One commit finishes milestone 1 and changes its note; milestone 2, now current, has no note yet.
+    r.commit(
+        "feat: run (#2)",
+        {
+            "docs/roadmap.md": milestones_doc(
+                (None, [("A", "Done")]), ("it runs.", [("B", "Done")]), (None, [("C", "Planned")])
+            )
+        },
+    )
+    # A later commit that leaves that note as it was doesn't replay it.
+    r.commit(
+        "feat: draw (#3)",
+        {
+            "docs/roadmap.md": milestones_doc(
+                (None, [("A", "Done")]), ("it runs.", [("B", "Done")]), (None, [("C", "In progress")])
+            )
+        },
+    )
+    data = site.build(r.root, tmp_path / "site", REPO, env={})
+    assert [(p["pr"], p["milestone"], p["text"]) for p in data["progress"]] == [
+        (1, 1, "It starts."),
+        (2, 1, "It runs."),
+    ]
+    assert data["current"] == 2
+    assert data["milestones"][2]["progress"] is None
+    # The hero shows the newest entry when the current milestone has no note.
+    assert data["progress"][-1]["text"] == "It runs."
+
+
 def test_the_data_names_the_branch_whose_history_it_walked(repo, tmp_path):
     head = repo.git("rev-parse", "HEAD").strip()
     assert site.walked_ref(repo.root, env={}) == "main"
@@ -434,6 +473,9 @@ def test_describe(title, expected):
         ("https://user:p@ss@forge.example/o/r.git", "https://forge.example/o/r"),
         ("u@ser@forge.example:o/r.git", "https://forge.example/o/r"),
         ("https://github.com/o/r?token=x#readme", "https://github.com/o/r"),
+        ("git@github.com:o/r.git?token=x#frag", "https://github.com/o/r"),
+        ("git@github.com:o/r#readme", "https://github.com/o/r"),
+        ("git@github.com:?token=x", None),
         ("HTTPS://GitHub.com/o/r", "https://github.com/o/r"),
         ("https://[::1]:8443/o/r", "https://[::1]:8443/o/r"),
         ("https://host:port/o/r", None),

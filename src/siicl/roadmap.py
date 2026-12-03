@@ -78,6 +78,7 @@ PROGRESS_LEAD = "Progress on the sample:"
 STATUS_LEAD = "Status:"
 OLD_SAMPLE_LEAD = re.compile(r"\bOn the sample,\s*")
 RULE_CELL = re.compile(r":?-+:?")
+HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 
 
 def sample_text(paragraph: str) -> str | None:
@@ -113,7 +114,8 @@ def details(text: str) -> Details:
 
     for line in [*text.splitlines(), ""]:
         if paragraph is not None:
-            if line.strip():
+            # A heading ends the paragraph without a blank line before it, and is read below as a heading.
+            if line.strip() and not HEADING.match(line):
                 paragraph.append(line.strip())
                 continue
             if isinstance(section, int) and (note := sample_text(" ".join(paragraph))):
