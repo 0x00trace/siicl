@@ -124,6 +124,7 @@ class CommonStateGetter(Service):
     SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled = stub(
         900, "SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled"
     )
+    BeginUsingCameraResource = stub(650, "BeginUsingCameraResource")
     SetRtcModeChangedMessageEnabled = stub(2000, "SetRtcModeChangedMessageEnabled")
 
 

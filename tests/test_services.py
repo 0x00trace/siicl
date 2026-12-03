@@ -641,3 +641,11 @@ def test_chat_state_says_nobody_is_chatting():
     assert text == "chat:u GetChatState(0xf0 bytes, nobody chatting)"
     assert response(msg)[0] == 0
     assert p.cpu.read(buffer, 0xF0) == bytes(0xF0)
+
+
+def test_beginning_to_use_the_camera_resource_is_answered_with_success():
+    p = process()
+    session = services.Session(applet.CommonStateGetter(p))
+    text, msg = send(p, session, cmif(650))
+    assert text.startswith("applet ICommonStateGetter BeginUsingCameraResource")
+    assert response(msg)[0] == 0

@@ -266,10 +266,11 @@ In the sample, NVN's device setup now opens the GPU device and the address space
 
 With these answers, `BootGraphicsSystem` finishes in the sample, and the game goes on to initialize input (`hid`).
 
-Two more applet answers the graphics setup needs:
+Three more applet answers the graphics and camera setup need:
 
 - IApplicationFunctions command 210 (20.0.0+, no name on switchbrew) hands out the event that `nn::oe::GetOperationMode` checks before it uses its cached mode. The check retries on every error except a timeout, so the handle must be a real event, or the game loops for ever.
 - IGraphicsScalingParametersFunctions command 10 returns a u32 that `nn::oe::GetCurrentGraphicsScale` turns into a scale: 10 is 0, 20 is 1, 30 is 2, and anything else aborts. siicl answers 10.
+- ICommonStateGetter command 650 (`nn::applet::BeginUsingCameraResource`, called before the camera library is used) sends nothing and returns only a result, which the SDK aborts on if it is not success. siicl answers success.
 
 ### The time shared memory
 
