@@ -933,6 +933,11 @@ def _hfma2(b: Bits) -> Instruction:
 @_op(0x234, 0x434, 0x634)
 def _hsetp2(b: Bits) -> Instruction:
     f = _form(b)
+    if f not in (1, 2):
+        raise UnknownInstruction(f"form {f}")
+    if b.f(64, 5) or b.b(71):
+        # Bits no sample sets; the H_AND form's bit is likely among them, so refuse rather than guess.
+        raise UnknownInstruction("unknown HSETP2 bits")
     a = _hreg(b, 24, 74, neg=72, abs_=73, reuse=122)
     srcs = [_hreg(b, 32, 60, neg=63, abs_=62, reuse=123)] if f == 1 else _himm(b)
     mods = [_FCMP[b.f(76, 4)], "FTZ" if b.b(80) else "", _BOOL[b.f(69, 2)]]

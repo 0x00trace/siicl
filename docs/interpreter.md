@@ -19,7 +19,7 @@ interp.run(program, launch)  # changes launch.surfaces and launch.memory in plac
 - Global memory as separate regions at 64-bit addresses (`Memory.add`).
 - Surfaces (storage images) as arrays of texels of 1 to 4 words, found by the two numbers of the instruction's handle operand.
 
-An instruction, modifier or operand that has no rule raises `Unsupported` when it runs. `Program.unsupported()` lists them without running. Today that covers texture instructions, packed half-precision arithmetic, `BRX`, `F2FP`, local memory, and a few atomic operations.
+An instruction, modifier or operand that has no rule raises `Unsupported` when it runs. `Program.unsupported()` lists them without running. Today that covers texture instructions, packed half-precision arithmetic other than `HADD2` with an `F32` result and `HSETP2`, `BRX`, `F2FP`, local memory, and a few atomic operations.
 
 ## How a warp runs
 

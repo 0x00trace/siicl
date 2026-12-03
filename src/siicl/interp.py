@@ -14,6 +14,7 @@ raises Unsupported when it runs, instead of computing something.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import struct
 from collections.abc import Callable
@@ -852,6 +853,74 @@ def _fsetp(ins: sass.Instruction, ctx: _Context) -> ThreadFn:
         c, q = cmp(f32(fl(ra(t))), f32(fl(rb(t)))), rin(t)
         w0(t, comb(c, q))
         w1(t, comb(not c, q))
+
+    return fn
+
+
+# Packed half precision: lane 0 in bits 0-15, lane 1 in bits 16-31 (see translate.py).
+
+
+def half_to_f32(h: int) -> int:
+    """f16 bits -> the f32 bits of the same value."""
+    sign, e, m = (h & 0x8000) << 16, (h >> 10) & 0x1F, h & 0x3FF
+    if e == 31:
+        return sign | 0x7F800000 | m << 13
+    (x,) = struct.unpack("<e", struct.pack("<H", h & 0x7FFF))
+    return sign | bits32(x)
+
+
+def _half_lanes(
+    op: sass.Operand, ctx: _Context, imm: sass.Operand | None = None
+) -> Callable[[Thread], tuple[int, int]]:
+    if op.kind == "himm":
+        if imm is None or imm.value != op.value:
+            raise Unsupported("half immediate pair with different halves")
+        h = half_to_f32(op.value & 0xFFFF)
+        return lambda t: (h, h)
+    if op.suffix not in ("", ".H0_H0", ".H1_H1"):
+        raise Unsupported(f"half operand swizzle {op.suffix}")
+    read = _src(dataclasses.replace(op, suffix="", neg=False, abs=False), ctx)
+    pick = {"": (0, 16), ".H0_H0": (0, 0), ".H1_H1": (16, 16)}[op.suffix]
+    mask, flip = (0x7FFF if op.abs else 0xFFFF), (0x8000 if op.neg else 0)
+
+    def lanes(t: Thread) -> tuple[int, int]:
+        w = read(t)
+        return half_to_f32((w >> pick[0] & mask) ^ flip), half_to_f32((w >> pick[1] & mask) ^ flip)
+
+    return lanes
+
+
+def _half_sources(srcs: list[sass.Operand], ctx: _Context) -> tuple[Callable, Callable]:
+    return _half_lanes(srcs[0], ctx), _half_lanes(srcs[1], ctx, srcs[2] if len(srcs) > 2 else None)
+
+
+@_per_thread("HADD2")
+def _hadd2(ins: sass.Instruction, ctx: _Context) -> ThreadFn:
+    mods = _mods(ins, {"F32", "SAT"})
+    if "F32" not in mods:
+        raise Unsupported("HADD2 with a packed half result")
+    d, *srcs = ins.operands
+    (ra, rb), w, sat = _half_sources(srcs, ctx), _dst(d), "SAT" in mods
+    return lambda t: w(t, add32(ra(t)[0], rb(t)[0], sat=sat))
+
+
+@_per_thread("HSETP2")
+def _hsetp2(ins: sass.Instruction, ctx: _Context) -> ThreadFn:
+    cmp_name, _, bop = ins.mods[:3]
+    mods = _mods(ins, {cmp_name, bop, "H_AND"})
+    cmp, comb = _fcmp(cmp_name), _combine(bop)
+    p0, p1, *srcs, pin = ins.operands
+    (ra, rb), w0, w1, rin = _half_sources(srcs, ctx), _pdst(p0), _pdst(p1), _psrc(pin)
+    h_and = "H_AND" in mods
+
+    def fn(t: Thread) -> None:
+        xs, ys, q = ra(t), rb(t), rin(t)
+        c0, c1 = (cmp(f32(x), f32(y)) for x, y in zip(xs, ys, strict=True))
+        if h_and:
+            c0 = c0 and c1
+            c1 = not c0
+        w0(t, comb(c0, q))
+        w1(t, comb(c1, q))
 
     return fn
 

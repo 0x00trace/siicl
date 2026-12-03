@@ -15,7 +15,7 @@ operands without a translation raise Unsupported.
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from siicl import sass, spirv
 from siicl.nvshader import ComputeInfo, GraphicsHeader
@@ -1191,6 +1191,87 @@ def _fset(t: _Translator, ins: sass.Instruction) -> None:
         x, y = t.ftz(x), t.ftz(y)
     r = _combine(t, bop, _fcompare(t, cmp_name, x, y), t.psrc(pin))
     t.dst(d, t.sel(r, t.u(0x3F800000), t.u(0)))
+
+
+# -- packed half precision ------------------------------------------------------------------------
+#
+# A register holds two f16 lanes: lane 0 in bits 0-15, lane 1 in bits 16-31. A source swizzle
+# H0_H0 or H1_H1 feeds one half to both lanes. The lanes are widened to f32 exactly, so comparing
+# and adding them in f32 gives the f16 result.
+
+
+def _half_lanes(t: _Translator, op: sass.Operand, imm: sass.Operand | None = None) -> tuple[int, int]:
+    """The two f16 lanes of a source as 16-bit values in u32, with negation and absolute value applied."""
+    if op.kind == "himm":
+        if imm is None or imm.value != op.value:
+            # The lane order of an immediate pair is unverified: no sample has different halves.
+            raise Unsupported("half immediate pair with different halves")
+        h = t.u(op.value & 0xFFFF)
+        return h, h
+    if op.suffix not in ("", ".H0_H0", ".H1_H1"):
+        raise Unsupported(f"half operand swizzle {op.suffix}")
+    w = t.src(replace(op, suffix="", neg=False, abs=False))
+    lo = t.v("OpBitwiseAnd", t.u32, w, t.u(0xFFFF))
+    hi = t.v("OpShiftRightLogical", t.u32, w, t.u(16))
+    lanes = {"": (lo, hi), ".H0_H0": (lo, lo), ".H1_H1": (hi, hi)}[op.suffix]
+    out = []
+    for h in lanes:
+        if op.abs:
+            h = t.v("OpBitwiseAnd", t.u32, h, t.u(0x7FFF))
+        if op.neg:
+            h = t.v("OpBitwiseXor", t.u32, h, t.u(0x8000))
+        out.append(h)
+    return out[0], out[1]
+
+
+def _half_to_f32(t: _Translator, h: int) -> int:
+    """f16 bits -> the f32 bits of the same value, exactly (subnormals, infinities and NaN included)."""
+    sign = t.v("OpShiftLeftLogical", t.u32, t.v("OpBitwiseAnd", t.u32, h, t.u(0x8000)), t.u(16))
+    e = t.v("OpBitwiseAnd", t.u32, t.v("OpShiftRightLogical", t.u32, h, t.u(10)), t.u(0x1F))
+    m = t.v("OpBitwiseAnd", t.u32, h, t.u(0x3FF))
+    m13 = t.v("OpShiftLeftLogical", t.u32, m, t.u(13))
+    normal = t.v(
+        "OpBitwiseOr", t.u32, t.v("OpShiftLeftLogical", t.u32, t.v("OpIAdd", t.u32, e, t.u(112)), t.u(23)), m13
+    )
+    special = t.v("OpBitwiseOr", t.u32, t.u(0x7F800000), m13)
+    sub = t.as_u(t.fop("OpFMul", t.v("OpConvertUToF", t.f32, m), t.m.f32(0x33800000)))  # m * 2^-24
+    mag = t.sel(t.b("OpIEqual", e, t.u(0)), sub, t.sel(t.b("OpIEqual", e, t.u(31)), special, normal))
+    return t.v("OpBitwiseOr", t.u32, sign, mag)
+
+
+def _half_sources(t: _Translator, ops: list[sass.Operand]) -> tuple[list[int], list[int]]:
+    """Operands a, b (b may be an immediate pair) -> the f32 bits of lanes 0 and 1 of each."""
+    a, b = ops[0], ops[1]
+    la = _half_lanes(t, a)
+    lb = _half_lanes(t, b, ops[2] if len(ops) > 2 else None)
+    return [_half_to_f32(t, h) for h in la], [_half_to_f32(t, h) for h in lb]
+
+
+@_rule("HADD2")
+def _hadd2(t: _Translator, ins: sass.Instruction) -> None:
+    mods = _mods(ins, {"F32", "SAT"})
+    if "F32" not in mods:
+        # A packed f16 result: the destination merge bits are not decoded yet.
+        raise Unsupported("HADD2 with a packed half result")
+    d, *srcs = ins.operands
+    (x, _), (y, _) = _half_sources(t, srcs)
+    r = t.as_u(t.fop("OpFAdd", t.as_f(x), t.as_f(y)))
+    t.dst(d, t.sat(r) if "SAT" in mods else r)
+
+
+@_rule("HSETP2")
+def _hsetp2(t: _Translator, ins: sass.Instruction) -> None:
+    cmp_name, _, bop = ins.mods[:3]
+    mods = _mods(ins, {cmp_name, bop, "H_AND"})
+    p0, p1, *srcs, pin = ins.operands
+    xs, ys = _half_sources(t, srcs)
+    c0, c1 = (_fcompare(t, cmp_name, x, y) for x, y in zip(xs, ys, strict=True))
+    q = t.psrc(pin)
+    if "H_AND" in mods:
+        r = t.b("OpLogicalAnd", c0, c1)
+        c0, c1 = r, t.b("OpLogicalNot", r)
+    t.pdst(p0, _combine(t, bop, c0, q))
+    t.pdst(p1, _combine(t, bop, c1, q))
 
 
 _MUFU = {"RSQ": "InverseSqrt", "SQRT": "Sqrt", "EX2": "Exp2", "LG2": "Log2", "SIN": "Sin", "COS": "Cos"}

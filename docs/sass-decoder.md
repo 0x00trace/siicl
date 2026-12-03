@@ -54,7 +54,7 @@ Two-source operations use B or C depending on the operation: FMUL takes its seco
 | Instruction | Field |
 |---|---|
 | FFMA, FADD, FMUL | FTZ 80, SAT 77, rounding 78-79 (RN, RM, RP, RZ); FMUL scale 84-86 (4 = none, 5-7 = M2-M8, 1-3 = D8-D2) |
-| FSETP, FSET, HSETP2 | comparison 76-79 (F, LT, EQ, LE, GT, NE, GE, NUM, NAN, LTU, EQU, LEU, GTU, NEU, GEU, T); boolean 74-75 (69-70 for HSETP2) |
+| FSETP, FSET, HSETP2 | comparison 76-79 (F, LT, EQ, LE, GT, NE, GE, NUM, NAN, LTU, EQU, LEU, GTU, NEU, GEU, T); boolean 74-75 (69-70 for HSETP2; HSETP2 refuses its other unknown bits 64-68 and 71, where H_AND is likely) |
 | ISETP | comparison 76-78; signed 73 (clear prints .U32); boolean 74-75; EX 72 |
 | MUFU | function 74-77 (COS, SIN, EX2, LG2, RCP, RSQ, RCP64H, RSQ64H, SQRT, TANH) |
 | F2I, I2FP | integer size 75-76 and signed 72 (F2I) or 74 (I2FP source); NTZ 77; source size 84-85 |
