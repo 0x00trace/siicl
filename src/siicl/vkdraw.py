@@ -328,7 +328,9 @@ class Renderer:
         elif features & vk.FEATURE_COLOR_ATTACHMENT:
             usage |= vk.USAGE_COLOR_ATTACHMENT
         extent = (desc.width, desc.height, desc.depth)
-        return self.gpu.create_image(fmt.vk, extent, levels=desc.levels, layers=desc.layers, usage=usage)
+        cube = desc.depth == 1 and desc.width == desc.height and desc.layers >= 6 and desc.layers % 6 == 0
+        flags = vk.IMAGE_CREATE_CUBE_COMPATIBLE if cube else 0
+        return self.gpu.create_image(fmt.vk, extent, levels=desc.levels, layers=desc.layers, usage=usage, flags=flags)
 
     def _staging_buffer(self, size: int) -> vk.HostBuffer:
         if self._staging is None or self._staging.size < size:
@@ -593,14 +595,17 @@ class Renderer:
 
     # -- views and samplers
 
-    def _view(self, desc: SurfaceDesc, aspect: int, level: int, levels: int, layer: int, layers: int, kind: int) -> int:
-        key = (self.key(desc), aspect, level, levels, layer, layers, kind)
+    def _view(
+        self, desc: SurfaceDesc, aspect: int, level: int, levels: int, layer: int, layers: int, kind: int,
+        components: tuple[int, int, int, int] = (0, 0, 0, 0),
+    ) -> int:  # fmt: skip
+        key = (self.key(desc), aspect, level, levels, layer, layers, kind, components)
         view = self._views.get(key)
         if view is None:
             image = self.image(desc)
             rng = vk.SubresourceRange(aspect, level, levels, layer, layers)
             info = vk.ImageViewCreateInfo(
-                vk.ST_IMAGE_VIEW, None, 0, image.handle, kind, image.format, (c_int32 * 4)(), rng
+                vk.ST_IMAGE_VIEW, None, 0, image.handle, kind, image.format, (c_int32 * 4)(*components), rng
             )
             view = self._views[key] = self._handle(self.gpu.vk.CreateImageView, info, "vkCreateImageView")
         return view
@@ -616,16 +621,24 @@ class Renderer:
             handle = self._samplers[sampler] = self._handle(self.gpu.vk.CreateSampler, info, "vkCreateSampler")
         return handle
 
-    def _texture_view(self, desc: SurfaceDesc) -> int:
-        """A view of every level and layer of a surface, for sampling (depth only for depth-stencil)."""
+    def _texture_view(
+        self, desc: SurfaceDesc, components: tuple[int, int, int, int] = (0, 0, 0, 0), kind: int | None = None
+    ) -> int:
+        """A view of every level of a surface for sampling (depth only for depth-stencil): of every layer
+        by default, of layer 0 for a 2D view, and of the first six layers for a cube view. `components`
+        are the view's VkComponentSwizzle values, identity by default."""
         aspect = _aspect(desc.format.vk)
         if aspect & vk.ASPECT_DEPTH:
             aspect = vk.ASPECT_DEPTH
-        if desc.depth > 1:
-            kind = vk.VIEW_TYPE_3D
-        else:
-            kind = vk.VIEW_TYPE_2D_ARRAY if desc.layers > 1 else vk.VIEW_TYPE_2D
-        return self._view(desc, aspect, 0, desc.levels, 0, desc.layers, kind)
+        if kind is None:
+            if desc.depth > 1:
+                kind = vk.VIEW_TYPE_3D
+            else:
+                kind = vk.VIEW_TYPE_2D_ARRAY if desc.layers > 1 else vk.VIEW_TYPE_2D
+        layers = {vk.VIEW_TYPE_2D: 1, vk.VIEW_TYPE_3D: 1, vk.VIEW_TYPE_CUBE: 6}.get(kind, desc.layers)
+        if layers > desc.layers:
+            raise ValueError(f"a view of type {kind} needs {layers} layers, the surface has {desc.layers}")
+        return self._view(desc, aspect, 0, desc.levels, 0, layers, kind, tuple(components))
 
     def _stream_buffer(self, size: int) -> vk.HostBuffer:
         if self._stream is None or self._stream.size < size:
@@ -653,7 +666,7 @@ class Renderer:
         index_size: int = 2,
         base_vertex: int = 0,
         uniforms: Mapping[tuple[int, int], bytes] | None = None,
-        textures: Mapping[tuple[int, int], tuple[SurfaceDesc, Sampler]] | None = None,
+        textures: Mapping[tuple[int, int], tuple] | None = None,
         viewports: Sequence[Viewport] | None = None,
         scissors: Sequence[Rect] | None = None,
         level: int = 0,
@@ -665,7 +678,9 @@ class Renderer:
         colors line up with key.color_formats (None where the format is 0). vertices maps a
         binding of key.bindings to its bytes; indices are index_size-byte (1, 2 or 4) integers.
         uniforms and textures map (set, binding) of key.descriptors to the uniform block's bytes
-        and to a surface and how to sample it. viewports and scissors default to the whole render
+        and to (surface, Sampler) or (surface, Sampler, components, view type): how to sample it,
+        with the view's VkComponentSwizzle values and VkImageViewType (by default identity and the
+        surface's own type). viewports and scissors default to the whole render
         area, the smallest extent of the targets, with depth 0 to 1."""
         gpu = self.gpu
         if not gpu.dynamic_rendering:
@@ -732,11 +747,11 @@ class Renderer:
                 found = textures.get((d.set, d.binding))
                 if found is None:
                     raise ValueError(f"no texture for set {d.set} binding {d.binding}")
-                tex, sampler = found
+                tex, sampler, *view = found
                 if self.key(tex) in target_keys:
                     raise ValueError("a surface can't be sampled and drawn to in one draw")
                 sampled.append(tex)
-                infos.append(vk.DescriptorImageInfo(self._sampler(sampler), self._texture_view(tex),
+                infos.append(vk.DescriptorImageInfo(self._sampler(sampler), self._texture_view(tex, *view),
                                                     vk.LAYOUT_SHADER_READ_ONLY))  # fmt: skip
             writes.append(d)
         stream = self._stream_buffer(max(1, len(blob)))

@@ -58,7 +58,8 @@ QUEUE_COMPUTE = 0x2
 QUEUE_FAMILY_IGNORED = 0xFFFFFFFF
 ASPECT_COLOR, ASPECT_DEPTH, ASPECT_STENCIL = 0x1, 0x2, 0x4
 IMAGE_TYPE_2D, IMAGE_TYPE_3D = 1, 2
-VIEW_TYPE_2D, VIEW_TYPE_3D, VIEW_TYPE_2D_ARRAY = 1, 2, 5
+VIEW_TYPE_1D, VIEW_TYPE_2D, VIEW_TYPE_3D, VIEW_TYPE_CUBE, VIEW_TYPE_2D_ARRAY = 0, 1, 2, 3, 5
+IMAGE_CREATE_CUBE_COMPATIBLE = 0x10
 TILING_OPTIMAL = 0
 USAGE_TRANSFER_SRC, USAGE_TRANSFER_DST, USAGE_SAMPLED, USAGE_STORAGE = 0x1, 0x2, 0x4, 0x8
 USAGE_COLOR_ATTACHMENT, USAGE_DEPTH_STENCIL_ATTACHMENT = 0x10, 0x20
@@ -872,13 +873,20 @@ class Gpu:
         return props.optimalTilingFeatures
 
     def create_image(
-        self, vk_format: int, extent: tuple[int, int, int], *, levels: int = 1, layers: int = 1, usage: int
+        self,
+        vk_format: int,
+        extent: tuple[int, int, int],
+        *,
+        levels: int = 1,
+        layers: int = 1,
+        usage: int,
+        flags: int = 0,
     ) -> Image:
         """A device-local image in LAYOUT_UNDEFINED; 3D when the extent's depth is above 1."""
         vk, dev = self.vk, self.device
         image_type = IMAGE_TYPE_3D if extent[2] > 1 else IMAGE_TYPE_2D
         info = ImageCreateInfo(
-            ST_IMAGE, None, 0, image_type, vk_format, Extent3D(*extent), levels, layers, 1, TILING_OPTIMAL, usage,
+            ST_IMAGE, None, flags, image_type, vk_format, Extent3D(*extent), levels, layers, 1, TILING_OPTIMAL, usage,
             0, 0, None, LAYOUT_UNDEFINED,
         )  # fmt: skip
         image = Image(self, vk_format, extent, levels, layers)
