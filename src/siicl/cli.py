@@ -270,6 +270,8 @@ def _open_window(process, label: str) -> str:
         return "window: off, it needs --gpu vulkan"
     process.window = window.open_window(f"siicl {label}", 1280, 720)
     if process.window is None:
+        if paths.WINDOWS:
+            return "window: off, Windows could not create it"
         return "window: off, no X display (DISPLAY unset, or libX11 or the display could not be opened)"
     return "window: open, 1280x720"
 
