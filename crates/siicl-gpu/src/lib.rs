@@ -3,3 +3,4 @@
 pub mod gpfifo;
 pub mod memory;
 pub mod mme;
+pub mod surfaces;
