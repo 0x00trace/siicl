@@ -10,10 +10,11 @@
 //! (such as `not ported yet: translate`), and writes each mismatch's first difference to
 //! `mismatches.tsv` in the folder.
 //!
-//! The manifest doesn't hold the launch shape of a compute program, so the example takes the
-//! workgroup size and the shared memory size from Python's SPIR-V (its `LocalSize` execution mode
-//! and its `Workgroup` array), or (1, 1, 1) and no shared memory where Python has no SPIR-V. The
-//! translation doesn't read the register count.
+//! The options of a `compute` case are the program's own launch shape, `X,Y,Z SHARED REGISTERS`
+//! (its workgroup size, its bytes of shared memory and its register count), which become the
+//! `Launch` of `translate_compute`. A `compute-info` case adds the program's constants in hex, or
+//! `-` for none, and the five fields become its `ComputeInfo`. A compute case without such options
+//! stops the check: the manifest is from an older script.
 //!
 //! ```text
 //! cargo run --release --example shader_check -- [DIR] [--call NAME] [--only N] [--validate] [--write]
@@ -49,15 +50,6 @@ const CALLS: [&str; 4] = ["graphics", "compute", "compute-info", "scaled"];
 
 /// How many groups of mismatches the summary lists.
 const GROUPS_SHOWN: usize = 40;
-
-/// SPIR-V opcodes and enumerants the launch shape is read from.
-const OP_EXECUTION_MODE: u32 = 16;
-const OP_TYPE_ARRAY: u32 = 28;
-const OP_TYPE_POINTER: u32 = 32;
-const OP_CONSTANT: u32 = 43;
-const OP_VARIABLE: u32 = 59;
-const MODE_LOCAL_SIZE: u32 = 17;
-const STORAGE_WORKGROUP: u32 = 4;
 
 /// SPIR-V words before the first instruction.
 const HEADER_WORDS: usize = 5;
@@ -280,60 +272,62 @@ fn instructions(module: &[u32]) -> impl Iterator<Item = (u32, usize, &[u32])> + 
     })
 }
 
-/// The workgroup size and the shared memory size in bytes of a compute program, as Python's
-/// SPIR-V for it declares them; (1, 1, 1) and 0 without SPIR-V.
-fn launch_shape(spirv: Option<&[u8]>) -> ([u32; 3], u32) {
-    let Some(spirv) = spirv else {
-        return ([1, 1, 1], 0);
-    };
-    let module: Vec<u32> = words(spirv).collect();
-    let mut local_size = [1, 1, 1];
-    let mut pointers = HashMap::new();
-    let mut arrays = HashMap::new();
-    let mut constants = HashMap::new();
-    let mut shared = None;
-    for (op, _, operands) in instructions(&module) {
-        match (op, operands) {
-            (OP_EXECUTION_MODE, [_, MODE_LOCAL_SIZE, x, y, z, ..]) => local_size = [*x, *y, *z],
-            (OP_TYPE_POINTER, [id, _, pointee, ..]) => {
-                pointers.insert(*id, *pointee);
-            }
-            (OP_TYPE_ARRAY, [id, _, length, ..]) => {
-                arrays.insert(*id, *length);
-            }
-            (OP_CONSTANT, [_, id, value, ..]) => {
-                constants.insert(*id, *value);
-            }
-            (OP_VARIABLE, [ty, _, STORAGE_WORKGROUP, ..]) => shared = Some(*ty),
-            _ => {}
-        }
-    }
-    let shared_words = shared
-        .and_then(|ty| pointers.get(&ty))
-        .and_then(|array| arrays.get(array))
-        .and_then(|length| constants.get(length))
-        .copied()
-        .unwrap_or(0);
-    (local_size, shared_words * 4)
+/// A compute program's launch shape as the options of its case give it: `X,Y,Z SHARED REGISTERS`,
+/// its workgroup size, its bytes of shared memory and its register count.
+struct Shape {
+    local_size: [u32; 3],
+    shared_size: u32,
+    registers: u32,
 }
 
-/// The bytes a hex string gives, as `bytes.fromhex`; "-" is none.
-fn hex_bytes(text: &str) -> Vec<u8> {
-    if text == "-" {
-        return Vec::new();
+impl Shape {
+    /// The shape at the start of `options`, and the rest of them; None unless they start with one.
+    fn parse(options: &str) -> Option<(Self, std::str::Split<'_, char>)> {
+        let mut fields = options.split(' ');
+        let mut size = fields.next()?.split(',').map(|n| n.parse::<u32>().ok());
+        let local_size = [size.next()??, size.next()??, size.next()??];
+        if size.next().is_some() {
+            return None;
+        }
+        let shared_size = fields.next()?.parse().ok()?;
+        let registers = fields.next()?.parse().ok()?;
+        let shape = Self {
+            local_size,
+            shared_size,
+            registers,
+        };
+        Some((shape, fields))
     }
-    text.as_bytes()
-        .as_chunks::<2>()
-        .0
+}
+
+/// The bytes a hex string gives, as `bytes.fromhex` of Python's `bytes.hex()`; "-" is none.
+fn hex_bytes(text: &str) -> Option<Vec<u8>> {
+    if text == "-" {
+        return Some(Vec::new());
+    }
+    let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
+    pairs
         .iter()
-        .filter_map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
         .collect()
 }
 
-/// Make a case's call through this crate.
-fn run(case: &Case, code: &[u8], expected_spirv: Option<&[u8]>) -> Outcome {
+/// The message for a case whose options aren't what its call needs.
+fn bad_options(case: &Case, needs: &str) -> String {
+    format!(
+        "case {}: the options of a {} case are {needs}, not {:?}; write the cases again with \
+         scripts/shader_check.py",
+        case.n, case.call, case.options
+    )
+}
+
+/// Make a case's call through this crate; an error when its options don't fit the call.
+fn run(case: &Case, code: &[u8]) -> Result<Outcome, String> {
     let mut args = case.call.split(' ').skip(1);
-    match case.name() {
+    Ok(match case.name() {
         "graphics" => {
             let kind = args.next().unwrap_or_default();
             let clip = args
@@ -350,11 +344,14 @@ fn run(case: &Case, code: &[u8], expected_spirv: Option<&[u8]>) -> Outcome {
             }
         }
         "compute" => {
-            let (block, shared_size) = launch_shape(expected_spirv);
+            let shape = Shape::parse(case.options)
+                .filter(|(_, rest)| rest.clone().next().is_none())
+                .map(|(shape, _)| shape)
+                .ok_or_else(|| bad_options(case, "`X,Y,Z SHARED REGISTERS`"))?;
             let launch = Launch {
-                block,
-                shared_size,
-                registers: 0,
+                block: shape.local_size,
+                shared_size: shape.shared_size,
+                registers: shape.registers,
             };
             match program::translate_compute(code, &launch) {
                 Ok(tr) => translation(tr),
@@ -362,12 +359,16 @@ fn run(case: &Case, code: &[u8], expected_spirv: Option<&[u8]>) -> Outcome {
             }
         }
         "compute-info" => {
-            let (local_size, shared_size) = launch_shape(expected_spirv);
-            let constants = hex_bytes(case.options);
+            let parsed = Shape::parse(case.options).and_then(|(shape, mut rest)| {
+                let constants = hex_bytes(rest.next()?)?;
+                rest.next().is_none().then_some((shape, constants))
+            });
+            let (shape, constants) =
+                parsed.ok_or_else(|| bad_options(case, "`X,Y,Z SHARED REGISTERS HEX`"))?;
             let info = ComputeInfo {
-                local_size,
-                shared_size,
-                registers: 0,
+                local_size: shape.local_size,
+                shared_size: shape.shared_size,
+                registers: shape.registers,
                 constants: &constants,
             };
             let result = program::decode_all(code).and_then(|instructions| {
@@ -393,7 +394,7 @@ fn run(case: &Case, code: &[u8], expected_spirv: Option<&[u8]>) -> Outcome {
             text: format!("no such call: {}", case.call),
             spirv: None,
         },
-    }
+    })
 }
 
 /// An error message for grouping: its first and last parts, with each number written as #.
@@ -577,7 +578,7 @@ fn check(options: &Options) -> Result<(), String> {
         }
         let code = &programs[case.program];
         let expected_spirv = fs::read(dir.join("expected").join(format!("{}.spv", case.n))).ok();
-        let rust = run(&case, code, expected_spirv.as_deref());
+        let rust = run(&case, code)?;
         let difference = first_difference(&rust, case.expected, expected_spirv.as_deref());
 
         let tally = tallies.entry(case.name()).or_default();
