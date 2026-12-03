@@ -27,7 +27,14 @@ VALIDATION_LAYER = b"VK_LAYER_KHRONOS_validation"
 FEATURE_SHADER_INT64 = 40  # index in VkPhysicalDeviceFeatures
 FEATURE_COUNT = 55
 # optional VkPhysicalDeviceFeatures that draws use when the device has them
-OPTIONAL_FEATURES = {"independentBlend": 3, "depthClamp": 11, "fillModeNonSolid": 13, "multiViewport": 18}
+OPTIONAL_FEATURES = {
+    "independentBlend": 3,
+    "depthClamp": 11,
+    "fillModeNonSolid": 13,
+    "multiViewport": 18,
+    "vertexPipelineStoresAndAtomics": 25,  # the translated shaders write their status buffer
+    "fragmentStoresAndAtomics": 26,
+}
 DEVICE_TYPE_DISCRETE = 2
 
 # Structure types

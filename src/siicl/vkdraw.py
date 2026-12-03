@@ -22,6 +22,7 @@ from __future__ import annotations
 import ctypes as C
 import struct
 from array import array
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from ctypes import addressof, byref, c_float, c_int32, c_uint32, c_uint64
 from dataclasses import dataclass, field
@@ -177,13 +178,20 @@ class Stencil:
 
 @dataclass(frozen=True)
 class Descriptor:
-    """A resource the shaders read: kind "uniform" (a uniform buffer) or "texture" (a combined image
-    sampler), at a descriptor set and binding."""
+    """A resource the shaders read: kind "uniform" (a uniform buffer), "storage" (a storage buffer,
+    whose writes are dropped) or "texture" (a combined image sampler), at a descriptor set and binding."""
 
     set: int
     binding: int
     kind: str
     stages: int = vk.STAGE_VERTEX_BIT | vk.STAGE_FRAGMENT_BIT
+
+
+DESCRIPTOR_TYPES = {
+    "uniform": vk.DESCRIPTOR_UNIFORM_BUFFER,
+    "storage": vk.DESCRIPTOR_STORAGE_BUFFER,
+    "texture": vk.DESCRIPTOR_COMBINED_IMAGE_SAMPLER,
+}
 
 
 @dataclass(frozen=True)
@@ -488,8 +496,7 @@ class Renderer:
         if set_layout is None:
             arr = (vk.SetLayoutBinding * max(1, len(bindings)))()
             for i, d in enumerate(bindings):
-                kind = vk.DESCRIPTOR_UNIFORM_BUFFER if d.kind == "uniform" else vk.DESCRIPTOR_COMBINED_IMAGE_SAMPLER
-                arr[i] = vk.SetLayoutBinding(d.binding, kind, 1, d.stages, None)
+                arr[i] = vk.SetLayoutBinding(d.binding, DESCRIPTOR_TYPES[d.kind], 1, d.stages, None)
             info = vk.SetLayoutCreateInfo(vk.ST_SET_LAYOUT, None, 0, len(bindings), arr)
             set_layout = self._handle(self.gpu.vk.CreateDescriptorSetLayout, info, "vkCreateDescriptorSetLayout")
             self._set_layouts[bindings] = set_layout
@@ -501,8 +508,8 @@ class Renderer:
         found = self._layouts.get(descriptors)
         if found is None:
             for d in descriptors:
-                if d.kind not in ("uniform", "texture"):
-                    raise ValueError(f"descriptor kind {d.kind!r} is not 'uniform' or 'texture'")
+                if d.kind not in DESCRIPTOR_TYPES:
+                    raise ValueError(f"descriptor kind {d.kind!r} is not 'uniform', 'storage' or 'texture'")
             count = max((d.set + 1 for d in descriptors), default=0)
             sets = [
                 tuple(sorted((d for d in descriptors if d.set == s), key=lambda d: d.binding)) for s in range(count)
@@ -716,10 +723,10 @@ class Renderer:
         writes, infos, sampled = [], [], []
         target_keys = {self.key(d) for d in targets}
         for d in key.descriptors:
-            if d.kind == "uniform":
+            if d.kind != "texture":
                 data = uniforms.get((d.set, d.binding))
                 if data is None:
-                    raise ValueError(f"no uniform data for set {d.set} binding {d.binding}")
+                    raise ValueError(f"no {d.kind} data for set {d.set} binding {d.binding}")
                 infos.append(vk.DescriptorBufferInfo(0, put(data), max(1, len(data))))
             else:
                 found = textures.get((d.set, d.binding))
@@ -744,12 +751,11 @@ class Renderer:
         try:
             descriptor_sets = (vk.Handle * max(1, len(set_layouts)))()
             if set_layouts:
-                n_uniform = sum(d.kind == "uniform" for d in key.descriptors)
-                sizes = (vk.PoolSize * 2)(
-                    vk.PoolSize(vk.DESCRIPTOR_UNIFORM_BUFFER, max(1, n_uniform)),
-                    vk.PoolSize(vk.DESCRIPTOR_COMBINED_IMAGE_SAMPLER, max(1, len(key.descriptors) - n_uniform)),
+                counts = Counter(d.kind for d in key.descriptors)
+                sizes = (vk.PoolSize * len(DESCRIPTOR_TYPES))(
+                    *(vk.PoolSize(t, max(1, counts[kind])) for kind, t in DESCRIPTOR_TYPES.items())
                 )
-                pool_info = vk.PoolCreateInfo(vk.ST_POOL, None, 0, len(set_layouts), 2, sizes)
+                pool_info = vk.PoolCreateInfo(vk.ST_POOL, None, 0, len(set_layouts), len(sizes), sizes)
                 vk._check(v.CreateDescriptorPool(dev, byref(pool_info), None, byref(pool)), "vkCreateDescriptorPool")
                 arr = (vk.Handle * len(set_layouts))(*set_layouts)
                 alloc = vk.SetAllocateInfo(vk.ST_SET_ALLOCATE, None, pool, len(set_layouts), arr)
@@ -757,11 +763,10 @@ class Renderer:
             if writes:
                 warr = (vk.WriteDescriptorSet * len(writes))()
                 for i, (d, info) in enumerate(zip(writes, infos, strict=True)):
-                    uniform = d.kind == "uniform"
+                    image = d.kind == "texture"
                     warr[i] = vk.WriteDescriptorSet(
-                        vk.ST_WRITE_SET, None, descriptor_sets[d.set], d.binding, 0, 1,
-                        vk.DESCRIPTOR_UNIFORM_BUFFER if uniform else vk.DESCRIPTOR_COMBINED_IMAGE_SAMPLER,
-                        None if uniform else C.pointer(info), C.pointer(info) if uniform else None, None,
+                        vk.ST_WRITE_SET, None, descriptor_sets[d.set], d.binding, 0, 1, DESCRIPTOR_TYPES[d.kind],
+                        C.pointer(info) if image else None, None if image else C.pointer(info), None,
                     )  # fmt: skip
                 v.UpdateDescriptorSets(dev, len(writes), warr, 0, None)
             pipeline = self.pipeline(key)

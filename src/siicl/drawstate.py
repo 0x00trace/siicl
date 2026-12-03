@@ -411,8 +411,8 @@ def _float(word: int) -> float:
 
 def _viewports(r, width: int, height: int, notes: list[str]):
     """Vulkan viewports (x, y, w, h, min depth, max depth) and scissors (x, y, w, h). A lower-left
-    window origin flips each viewport in itself; a depth range of -1..1 is mapped as 0..1 (the
-    shaders are not changed), which is noted."""
+    window origin flips viewports and scissors in the target's height; a depth range of -1..1 is
+    mapped as 0..1 (the shaders are not changed), which is noted."""
     viewports, scissors = [], []
     lower_left = bool(r(WINDOW_ORIGIN) & 1)
     zero_to_one = bool(r(VIEWPORT_Z_CLIP) & 1)
@@ -424,8 +424,8 @@ def _viewports(r, width: int, height: int, notes: list[str]):
         base = VIEWPORT + 32 * j
         sx, sy, sz, ox, oy, oz = (_float(r(base + 4 * k)) for k in range(6))
         x, w, y, h = ox - sx, 2 * sx, oy - sy, 2 * sy
-        if lower_left:
-            y, h = y + h, -h
+        if lower_left and height:
+            y, h = height - y, -h
         near, far = (oz, oz + sz) if zero_to_one else (oz - sz, oz + sz)
         viewports.append((x, y, w, h, min(max(near, 0.0), 1.0), min(max(far, 0.0), 1.0)))
 
@@ -439,6 +439,8 @@ def _viewports(r, width: int, height: int, notes: list[str]):
             sh, sv = r(SCISSOR + 16 * j + 4), r(SCISSOR + 16 * j + 8)
             x0, x1 = max(x0, sh & 0xFFFF), min(x1, sh >> 16)
             y0, y1 = max(y0, sv & 0xFFFF), min(y1, sv >> 16)
+        if lower_left and height:
+            y0, y1 = max(0, height - y1), height - y0
         scissors.append((x0, y0, max(0, x1 - x0), max(0, y1 - y0)))
     return viewports, scissors
 

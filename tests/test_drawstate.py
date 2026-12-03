@@ -96,7 +96,7 @@ def test_targets_viewports_and_scissors():
     assert state.scissors[0] == (0, 0, 16, 8)  # the first target's size
 
     regs[ds.CT_SELECT] = 1
-    regs[ds.WINDOW_ORIGIN] = 1  # lower left: the viewport is flipped in itself
+    regs[ds.WINDOW_ORIGIN] = 1  # lower left: viewport and scissor are flipped in the target's height
     regs[ds.SCISSOR] = 1
     regs[ds.SCISSOR + 4] = 4 | 20 << 16
     regs[ds.SCISSOR + 8] = 2 | 40 << 16
@@ -105,6 +105,10 @@ def test_targets_viewports_and_scissors():
     state = ds.decode(regs, 4)
     assert state.viewports[0] == (0.0, 32.0, 64.0, -32.0, 0.0, 1.0)
     assert state.scissors[0] == (4, 2, 16, 28)
+    regs[ds.VIEWPORT + 16] = f(24.0)  # offset y: 8..40 from the bottom, so -8..24 from the top
+    state = ds.decode(regs, 4)
+    assert state.viewports[0] == (0.0, 24.0, 64.0, -32.0, 0.0, 1.0)
+    regs[ds.VIEWPORT + 16] = f(16.0)
 
     regs[ds.VIEWPORT_Z_CLIP] = 0  # -1..1: near = offset - scale
     regs[ds.VIEWPORT + 8], regs[ds.VIEWPORT + 20] = f(0.5), f(0.5)

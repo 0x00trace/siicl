@@ -5,8 +5,12 @@ import struct
 
 import pytest
 
+from siicl import drawstate as ds
 from siicl import gpu, gpuvk, png, surfaces, vk, vkdraw
+from tests.sassasm import program
+from tests.test_drawstate import attribute, f
 from tests.test_gpu import THREE_D, bind, write
+from tests.test_translate_graphics import PASS_THROUGH, VARYING, pixel_header, spirv_ops, vertex_header
 
 ADDRESS = 0x12_3400_0000
 A8B8G8R8 = 0xD5
@@ -135,3 +139,120 @@ def test_the_window_shows_presents_throttled_by_wall_time(renderer, tmp_path):
     now[0] += 5
     backend.present(8, 32, 8, [desc])
     assert backend.window is None and len(window.shown) == 3
+
+
+# -- draws: programs, a vertex stream and indices in guest memory
+
+MEMORY = 0x1_0000_0000
+VERTEX_PROGRAM, PIXEL_PROGRAM, VERTICES, INDICES = MEMORY + 0x2000, MEMORY + 0x3000, MEMORY + 0x4000, MEMORY + 0x5000
+
+
+def guest(size=0x6000):
+    """Guest memory at MEMORY, with GPU addresses that are the CPU addresses, and its reader."""
+    memory = bytearray(size)
+
+    def read(address, n):
+        start = address - MEMORY
+        return bytes(memory[start : start + n]) if 0 <= start and start + n <= size else None
+
+    return memory, read
+
+
+def quad_state():
+    """A vertex program passing attribute 0 to the position and attribute 1 to a varying, a pixel
+    program writing the varying to target 0, one stream of 32-byte vertices, a 64x32 colour target
+    and its viewport, as 3D engine writes."""
+    regs = {
+        ds.PIPELINE + 64 * 1: 1 | 1 << 4,
+        ds.PIPELINE + 64 * 1 + 0x14: VERTEX_PROGRAM >> 32,
+        ds.PIPELINE + 64 * 1 + 0x18: VERTEX_PROGRAM & 0xFFFFFFFF,
+        ds.PIPELINE + 64 * 5: 1 | 5 << 4,
+        ds.PIPELINE + 64 * 5 + 0x10: 4,
+        ds.PIPELINE + 64 * 5 + 0x14: PIXEL_PROGRAM >> 32,
+        ds.PIPELINE + 64 * 5 + 0x18: PIXEL_PROGRAM & 0xFFFFFFFF,
+        ds.VERTEX_STREAM: 32 | 1 << 12,
+        ds.VERTEX_STREAM + 4: VERTICES >> 32,
+        ds.VERTEX_STREAM + 8: VERTICES & 0xFFFFFFFF,
+        ds.VERTEX_STREAM_SIZE + 4: 4 * 32,
+        ds.VERTEX_ATTRIBUTE: attribute(0, 0, 0x01, 7),  # R32G32B32A32 float
+        ds.VERTEX_ATTRIBUTE + 4: attribute(0, 16, 0x01, 7),
+        ds.CT_SELECT: 1,
+        ds.CT_WRITE: 0xFFFF,
+        ds.VIEWPORT_SCALE_OFFSET: 1,
+        ds.VIEWPORT_Z_CLIP: 1,
+        **{ds.VIEWPORT + 4 * i: f(v) for i, v in enumerate((32, 16, 1, 32, 16, 0))},
+    }
+    return [write(THREE_D, method, value) for method, value in regs.items()]
+
+
+def quad_memory():
+    memory, read = guest()
+
+    def put(address, data):
+        memory[address - MEMORY : address - MEMORY + len(data)] = data
+
+    vertex = vertex_header([0xF, 0xF], [0xF]) + program(*PASS_THROUGH)
+    pixel = pixel_header({0: 0xAA}, 0xF, 0) + program(*VARYING)
+    put(VERTEX_PROGRAM, vertex)
+    put(PIXEL_PROGRAM, pixel)
+    green = (0.0, 1.0, 0.0, 1.0)
+    corners = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
+    data = b"".join(struct.pack("<8f", x, y, 0.0, 1.0, *green) for x, y in corners)
+    put(VERTICES, data)
+    indices = struct.pack("<7H", 0xFFFF, 0, 1, 2, 0, 2, 3)  # the draw starts at index 1
+    put(INDICES, indices)
+    return memory, read
+
+
+def indexed_quad():
+    return [
+        write(THREE_D, gpu.SET_INDEX_BUFFER_A, INDICES >> 32, INDICES & 0xFFFFFFFF),
+        write(THREE_D, gpu.SET_INDEX_BUFFER_E, 1, 1),  # 16-bit indices from index 1
+        write(THREE_D, gpu.BEGIN, 4),  # triangles
+        write(THREE_D, gpu.DRAW_INDEX_BUFFER, 6),
+        write(THREE_D, gpu.END, 0),
+    ]
+
+
+def red_clear():
+    return [
+        target(64, 32),
+        write(THREE_D, gpu.SET_COLOR_CLEAR_VALUE, *_floats(1.0, 0.0, 0.0, 1.0)),
+        write(THREE_D, gpu.CLEAR_SURFACE, 0x3C),
+    ]
+
+
+def test_an_indexed_quad_is_drawn_from_guest_memory(renderer, tmp_path):
+    memory, read = quad_memory()
+    backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=1, frame_step=1, read=read)
+    executor = run(backend, *red_clear(), *quad_state(), *indexed_quad())
+    assert backend.counts == {"clears": 1, "draws": 1}, backend.summary()
+    assert backend.shader_counts == {"vertex programs translated": 1, "pixel programs translated": 1}
+    executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
+    red, green = bytes((255, 0, 0, 255)), bytes((0, 255, 0, 255))
+    rows = [red * 64] * 8 + [red * 16 + green * 32 + red * 16] * 16 + [red * 64] * 8
+    assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
+
+    # The same programs again come from the cache; a draw whose index buffer is not mapped is skipped.
+    run(backend, *red_clear(), *quad_state(), *indexed_quad())
+    run(backend, *red_clear(), *quad_state(), write(THREE_D, gpu.SET_INDEX_BUFFER_A, 0x7, 0), *indexed_quad()[1:])
+    assert len(backend.shaders) == 2 and backend.counts["draws"] == 2
+    assert backend.counts["draws skipped: index buffer not mapped"] == 1
+
+
+def test_a_program_that_cannot_be_translated_skips_its_draws_and_is_noted_once(renderer):
+    memory, read = quad_memory()
+    memory[PIXEL_PROGRAM - MEMORY : PIXEL_PROGRAM - MEMORY + 4] = bytes(4)  # not a pixel program header
+    backend = gpuvk.VulkanBackend(renderer, read=read)
+    run(backend, *red_clear(), *quad_state(), *indexed_quad(), *indexed_quad())
+    assert backend.counts["draws skipped: untranslated program"] == 2
+    assert backend.shader_counts == {"vertex programs translated": 1, "pixel programs not translated": 1}
+    assert sum("pixel program at" in text for text in backend.notes) == 1
+    assert "pixel program at" in backend.summary()
+
+
+def test_descriptor_sets_are_moved_to_the_stage_set():
+    shader = gpuvk.translate_program(pixel_header({0: 0xAA}, 0xF, 0) + program(*VARYING), "pixel")
+    assert not shader.error and shader.targets[0] == 0xF
+    sets = [operands[2] for op, operands in spirv_ops(shader.spirv) if op == 71 and operands[1] == 34]
+    assert sets and set(sets) == {1}
