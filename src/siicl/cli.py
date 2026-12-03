@@ -18,6 +18,7 @@ from siicl import (
     addrspace,
     boot,
     cpu,
+    gputrace,
     kernel,
     loader,
     npdm,
@@ -180,6 +181,7 @@ def cmd_boot(args: argparse.Namespace) -> int:
         return 2
     label = f"{title_id:016X}" if title_id is not None else source.stem
     out_dir = paths.ensure_outside_repo(Path(args.out) if args.out else paths.cache_dir() / label)
+    gputrace.Trace.folder_from_environment()  # refused here, before the boot, when it is in the repository
     # The save data the game works on, a folder that each boot empties. Without --save the boot starts
     # as a console that has never run the game; with it, each save starts as a copy of its folder in
     # the --save folder, and the game's commits replace that folder. The two must not overlap, or

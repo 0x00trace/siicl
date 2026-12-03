@@ -4,7 +4,7 @@ import io
 
 import pytest
 
-from siicl import addrspace, boot, cli, dynarmic, kernel
+from siicl import addrspace, boot, cli, dynarmic, kernel, paths
 from siicl import npdm as npdm_mod
 from siicl.addrspace import MemoryState
 from tests.builders import AS, assemble, build_npdm, build_nso, build_nup
@@ -200,6 +200,14 @@ def test_boot_command_keeps_save_data_in_the_save_folder(tmp_path, monkeypatch):
     assert (kept / "a-save" / "a.bin").read_bytes() == b"seeded"
     assert cli.main(["boot", str(src), "--out", str(out), "--save", str(tmp_path / "new")]) == 0
     assert (tmp_path / "new").is_dir()
+
+
+def test_boot_command_refuses_a_gpu_trace_folder_inside_the_repository(tmp_path, capsys, monkeypatch):
+    inside = paths.project_root() / "trace-in-repo"
+    monkeypatch.setenv("SIICL_GPU_TRACE", str(inside))
+    assert cli.main(["boot", str(_game(tmp_path)), "--out", str(tmp_path / "out")]) == 1
+    assert "inside the SIICL repository" in capsys.readouterr().err
+    assert not inside.exists() and not (tmp_path / "out").exists()
 
 
 @pytest.mark.parametrize(
