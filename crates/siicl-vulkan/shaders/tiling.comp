@@ -31,10 +31,10 @@ void main() {
     }
     uint per_row = p.gobs_x * 4u;
     uint rows_per_slice = (p.blocks_y * 8u) << p.bh;
-    uint x = (i % per_row) * 16u;      // byte column
+    uint col = i % per_row;            // 16-byte piece across the row (a byte column would wrap)
     uint row = (i / per_row) % rows_per_slice;
     uint z = i / (per_row * rows_per_slice);
-    uint gx = x / 64u, xin = x % 64u;   // GOB column, byte column inside it
+    uint gx = col / 4u, xin = (col % 4u) * 16u; // GOB column, byte column inside it
     uint gy = row / 8u, yin = row % 8u; // GOB row, row inside it
     uint by = gy >> p.bh, g = gy & ((1u << p.bh) - 1u);
     uint bz = z >> p.bd, zz = z & ((1u << p.bd) - 1u);

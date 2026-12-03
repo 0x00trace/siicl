@@ -45,24 +45,43 @@ impl Span {
         u64::from(self.gobs_x) * u64::from(GOB_WIDTH)
     }
 
-    /// Rows of the padded linear image in one depth slice.
+    /// Rows of the padded linear image in one depth slice. These sizes saturate at u64::MAX; the
+    /// block exponents must be at most 5, as `siicl.surfaces` allows.
     pub fn rows_per_slice(&self) -> u64 {
-        (u64::from(self.blocks_y) * u64::from(GOB_HEIGHT)) << self.block_height_log2
+        saturate(self.wide_rows())
     }
 
     /// Bytes of the padded linear image.
     pub fn linear_size(&self) -> u64 {
-        self.pitch() * self.rows_per_slice() * u64::from(self.depth)
+        saturate(self.wide_linear())
     }
 
     /// Bytes of the block-linear level.
     pub fn tiled_size(&self) -> u64 {
-        let blocks_z = self.depth.div_ceil(1 << self.block_depth_log2);
-        u64::from(self.gobs_x)
-            * u64::from(self.blocks_y)
-            * u64::from(blocks_z)
-            * (u64::from(GOB_SIZE) << (self.block_height_log2 + self.block_depth_log2))
+        saturate(self.wide_tiled())
     }
+
+    // The sizes in a type wide enough for any span with exponents up to 5.
+
+    fn wide_rows(&self) -> u128 {
+        (u128::from(self.blocks_y) * u128::from(GOB_HEIGHT)) << self.block_height_log2
+    }
+
+    fn wide_linear(&self) -> u128 {
+        u128::from(self.pitch()) * self.wide_rows() * u128::from(self.depth)
+    }
+
+    fn wide_tiled(&self) -> u128 {
+        let blocks_z = self.depth.div_ceil(1 << self.block_depth_log2);
+        u128::from(self.gobs_x)
+            * u128::from(self.blocks_y)
+            * u128::from(blocks_z)
+            * (u128::from(GOB_SIZE) << (self.block_height_log2 + self.block_depth_log2))
+    }
+}
+
+fn saturate(n: u128) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 /// The largest block height and depth, in log2 of GOBs, as `siicl.surfaces` allows.
@@ -79,11 +98,10 @@ fn dispatch_size(span: &Span) -> Result<Option<(u32, u32, u32)>> {
             "blocks of a span too high or deep: {span:?}"
         )));
     }
-    let fits = |n: u64| u32::try_from(n).is_ok();
-    let per_row = u64::from(span.gobs_x) * 4;
-    let per_slice = per_row * span.rows_per_slice();
-    let pieces = span.linear_size() / 16;
-    if !fits(per_slice) || !fits(span.tiled_size() / 16) || !fits(pieces) {
+    let fits = |n: u128| u32::try_from(n).is_ok();
+    let per_slice = u128::from(span.gobs_x) * 4 * span.wide_rows();
+    let pieces = span.wide_linear() / 16;
+    if !fits(per_slice) || !fits(span.wide_tiled() / 16) || !fits(pieces) {
         return Err(too_large());
     }
     let total = pieces as u32;
@@ -353,6 +371,13 @@ mod tests {
             .is_err()
         );
         assert_eq!(dispatch_size(&span(0, 1, 1)).unwrap(), None);
+        // 2^64 bytes, which a u64 size wraps to 0
+        let wraps = Span {
+            block_height_log2: 0,
+            ..span(1, 1 << 24, 1 << 31)
+        };
+        assert_eq!(wraps.linear_size(), u64::MAX);
+        assert!(dispatch_size(&wraps).is_err());
     }
 
     #[test]
