@@ -1,5 +1,7 @@
 """Tests for the save data file system of fsp-srv, with requests the tests build and a temporary folder."""
 
+import errno
+import os
 import shutil
 import struct
 import threading
@@ -243,15 +245,14 @@ def test_boots_that_share_a_store_wait_for_each_other_s_commit(tmp_path, monkeyp
     # Stop the first boot's commits once they have copied the save beside the store's folder, and let
     # them go on a moment later, from another thread.
     copies, copied, go = [], threading.Event(), threading.Event()
-    real = shutil.copytree
+    real = fs._copy_folder
 
-    def copytree(source, target, **kw):
-        done = real(source, target, **kw)
+    def copy_folder(source, target):
+        real(source, target)
         copies.append((Path(source).parent.name, Path(target).name))
         if Path(source).parent == a.save_root:
             copied.set()
             assert go.wait(10)
-        return done
 
     errors = []
 
@@ -271,7 +272,7 @@ def test_boots_that_share_a_store_wait_for_each_other_s_commit(tmp_path, monkeyp
         threading.Timer(0.2, go.set).start()
         return thread
 
-    monkeypatch.setattr(fs.shutil, "copytree", copytree)
+    monkeypatch.setattr(fs, "_copy_folder", copy_folder)
     thread = commit_first()
     second = Requests(b, opened(b, open_save(b)[1]))  # waits for the commit, then copies it
     thread.join(10)
@@ -287,6 +288,88 @@ def test_boots_that_share_a_store_wait_for_each_other_s_commit(tmp_path, monkeyp
     assert not errors and copies == [("work-a", save_key() + ".commit"), ("work-b", save_key() + ".commit")]
     assert (store / "a.bin").read_bytes() == b"from b"
     assert sorted(f.name for f in a.save_store.iterdir()) == [save_key(), save_key() + ".lock"]
+
+
+@pytest.mark.parametrize("step", ["copy", "replace"])
+def test_a_commit_the_host_fails_keeps_the_last_commit(tmp_path, monkeypatch, step):
+    p = process()
+    p.save_root, p.save_store = tmp_path / "work", tmp_path / "store"
+    commit(p, {"a.bin": b"first", "b.bin": b"first"})
+    store = p.save_store / save_key()
+    save = Requests(p, opened(p, open_save(p)[1]))
+    (save.session.obj.root / "a.bin").write_bytes(b"second")
+    with monkeypatch.context() as patch:
+        if step == "copy":  # the disk fills up after the first file of the new copy
+            real, copied = shutil.copy2, []
+
+            def copy2(source, target):
+                if copied:
+                    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(target))
+                copied.append(real(source, target))
+
+            patch.setattr(fs.shutil, "copy2", copy2)
+        else:  # the new copy can't take the store folder's name, as when a file in it is open on Windows
+            rename = Path.rename
+
+            def denied(path, target):
+                if path.name.endswith(".commit"):
+                    raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+                return rename(path, target)
+
+            patch.setattr(fs.Path, "rename", denied)
+        text, msg = save(10)
+    expected = fs.RESULT_USABLE_SPACE_NOT_ENOUGH if step == "copy" else fs.RESULT_PERMISSION_DENIED
+    assert response(msg)[0] == expected and "not committed" in text
+    assert {f.name: f.read_bytes() for f in store.iterdir()} == {"a.bin": b"first", "b.bin": b"first"}
+    assert sorted(f.name for f in p.save_store.iterdir()) == [save_key(), save_key() + ".lock"]
+    assert response(save(10)[1])[0] == 0 and (store / "a.bin").read_bytes() == b"second"  # and the next one does
+
+
+def failing(path, number, *methods):
+    """path as a Path whose methods fail with the host error `number`, as on a full or read-only disk."""
+
+    def fail(self, *args, **kw):
+        raise OSError(number, os.strerror(number), str(self))
+
+    return type("FailingPath", (type(path),), dict.fromkeys(methods, fail))(path)
+
+
+def test_host_space_and_permission_errors_are_answered_with_fs_results(tmp_path, monkeypatch):
+    space, denied = fs.RESULT_USABLE_SPACE_NOT_ENOUGH, fs.RESULT_PERMISSION_DENIED
+    for number, result in [(errno.ENOSPC, space), (errno.EACCES, denied), (errno.EPERM, denied), (errno.EROFS, denied)]:
+        assert fs.host_result(OSError(number, os.strerror(number))) == result
+    if hasattr(errno, "EDQUOT"):
+        assert fs.host_result(OSError(errno.EDQUOT, os.strerror(errno.EDQUOT))) == space
+
+    p = process()
+    p.save_root = tmp_path
+    save = Requests(p, opened(p, open_save(p)[1]))
+    root = save.session.obj.root
+    (root / "a.bin").write_bytes(b"1234")
+    file = Requests(p, opened(p, save(8, struct.pack("<I", fs.MODE_WRITE | fs.MODE_APPEND), "/a.bin")[1]))
+    file.session.obj.path = failing(root / "a.bin", errno.ENOSPC, "open")
+    data = save.base + 0x1000
+    _, msg = file(1, struct.pack("<I4xqq", 0, 0, 4), sends=[ipc.Buffer(data, 4)])
+    assert response(msg)[0] == space
+    save.session.obj.root = failing(root, errno.EROFS, "open", "unlink", "mkdir")
+    assert response(save(0, struct.pack("<I4xq", 0, 4), "/b.bin")[1])[0] == denied
+    assert response(save(1, b"", "/a.bin")[1])[0] == denied
+    assert response(save(2, b"", "/dir")[1])[0] == denied
+    assert sorted(f.name for f in root.iterdir()) == ["a.bin"]
+
+    # A save the host fails to copy from the store is answered too, and leaves no part of a copy.
+    p.save_root, p.save_store = tmp_path / "work", tmp_path / "store"
+    (p.save_store / save_key()).mkdir(parents=True)
+    (p.save_store / save_key() / "a.bin").write_bytes(b"saved")
+
+    def copy2(source, target):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(target))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fs.shutil, "copy2", copy2)
+        text, msg = open_save(p)
+    assert response(msg)[0] == denied and "not opened" in text
+    assert not (p.save_root / save_key()).exists()
 
 
 def test_a_file_is_used_only_as_its_open_mode_allows(tmp_path):

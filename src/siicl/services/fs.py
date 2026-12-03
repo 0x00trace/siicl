@@ -22,6 +22,7 @@ def fs_result(description: int) -> int:
 RESULT_PATH_NOT_FOUND = fs_result(1)
 RESULT_PATH_ALREADY_EXISTS = fs_result(2)
 RESULT_DIRECTORY_NOT_EMPTY = fs_result(8)
+RESULT_USABLE_SPACE_NOT_ENOUGH = fs_result(30)
 RESULT_DIRECTORY_NOT_DELETABLE = fs_result(6031)  # the root folder, which can be emptied but not deleted
 RESULT_TARGET_NOT_FOUND = fs_result(1002)
 RESULT_OUT_OF_RANGE = fs_result(3005)
@@ -32,21 +33,41 @@ RESULT_INVALID_SIZE = fs_result(6062)  # a negative size, or a buffer shorter th
 RESULT_APPEND_NOT_PERMITTED = fs_result(6201)
 RESULT_READ_NOT_PERMITTED = fs_result(6202)
 RESULT_WRITE_NOT_PERMITTED = fs_result(6203)
+RESULT_PERMISSION_DENIED = fs_result(6400)
 
 MODE_READ, MODE_WRITE, MODE_APPEND = 1, 2, 4
+
+# The host's errors of a full disk or quota (EDQUOT, where the system has it), and of a permission it
+# refuses or a read-only file system.
+NO_SPACE_ERRORS = frozenset({errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)})
+DENIED_ERRORS = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
 
 
 def host_result(error: OSError) -> int | None:
     """The FS result a console gives where the host file system raised `error`, or None for an error
     siicl does not expect. A file where a folder is expected, or the other way round, is not found, as
-    the console looks a path up as the kind of entry the command works on."""
+    the console looks a path up as the kind of entry the command works on. A full host disk is the
+    console's lack of space, and a permission the host refuses is permission denied."""
     if isinstance(error, (FileNotFoundError, NotADirectoryError, IsADirectoryError)):
         return RESULT_PATH_NOT_FOUND
     if isinstance(error, FileExistsError):
         return RESULT_PATH_ALREADY_EXISTS
     if error.errno == errno.ENOTEMPTY:
         return RESULT_DIRECTORY_NOT_EMPTY
+    if error.errno in NO_SPACE_ERRORS:
+        return RESULT_USABLE_SPACE_NOT_ENOUGH
+    if error.errno in DENIED_ERRORS:
+        return RESULT_PERMISSION_DENIED
     return None
+
+
+def answer_host_error(call: Call, error: OSError, what: str) -> int:
+    """The FS result for a host error that stopped `what`, noted in the log; an error siicl does not
+    expect is raised again."""
+    if (result := host_result(error)) is None:
+        raise error
+    call.note(f"{what}: {error}")
+    return result
 
 
 class Storage(Service):
@@ -343,10 +364,14 @@ class FileSystem(Service):
     def Commit(self, call: Call) -> int:
         """Keep the files as they are now. The file system works on a copy of the save data (root);
         with a store, a commit replaces the store's folder with a copy of root, so that what the game
-        commits stays for the next boot and what it writes without committing does not."""
+        commits stays for the next boot and what it writes without committing does not. A commit the
+        host fails, on a full disk say, leaves the store's folder as the last commit that finished."""
         call.note(self.label)
         if self.store is not None:
-            commit_folder(self.root, self.store)
+            try:
+                commit_folder(self.root, self.store)
+            except OSError as error:  # the store keeps the last commit that finished
+                return answer_host_error(call, error, "not committed")
         return 0
 
     @command(11)
@@ -436,13 +461,34 @@ def recover_folder(target: Path) -> None:
     shutil.rmtree(old, ignore_errors=True)
 
 
+def _copy_folder(source: Path, target: Path) -> None:
+    """Copy the folder source to target, a new folder, as shutil.copytree does, but stop at the first
+    host error and raise it as it is: copytree gathers them in a shutil.Error without their errno,
+    which host_result needs."""
+
+    def copy(source: Path, target: Path) -> None:
+        target.mkdir(parents=True)
+        for entry in source.iterdir():
+            if entry.is_dir():
+                copy(entry, target / entry.name)
+            else:
+                shutil.copy2(entry, target / entry.name)
+
+    copy(source, target)
+
+
 def copy_saved(target: Path, folder: Path) -> None:
     """Make folder a copy of the last commit in the store folder target, or an empty folder when
-    target has none, holding target's lock while it recovers and copies target."""
+    target has none, holding target's lock while it recovers and copies target. A copy the host
+    fails is removed, so that a later open does not take a part of the save for all of it."""
     with save_lock(target):
         recover_folder(target)  # a commit a run stopped in the middle of
         if target.is_dir():
-            shutil.copytree(target, folder)
+            try:
+                _copy_folder(target, folder)
+            except OSError:
+                shutil.rmtree(folder, ignore_errors=True)
+                raise
             return
     folder.mkdir(parents=True)
 
@@ -451,14 +497,19 @@ def commit_folder(source: Path, target: Path) -> None:
     """Replace the folder target with a copy of the folder source. The copy is written beside target
     first, and target is moved aside only until the copy takes its place, so that wherever a run stops
     on the way, recover_folder brings back either the last commit or this one, never a part of one.
-    It holds target's lock throughout, so the commits of two boots happen one after the other."""
+    When the host fails a step, the last commit is put back at once and the error raised. It holds
+    target's lock throughout, so the commits of two boots happen one after the other."""
     staged, old = _commit_paths(target)
     with save_lock(target):
         recover_folder(target)
-        shutil.copytree(source, staged)
-        if target.exists():
-            target.rename(old)
-        staged.rename(target)
+        try:
+            _copy_folder(source, staged)
+            if target.exists():
+                target.rename(old)
+            staged.rename(target)
+        except OSError:
+            recover_folder(target)
+            raise
         shutil.rmtree(old, ignore_errors=True)
 
 
@@ -501,11 +552,14 @@ class FileSystemProxy(Service):
             # main.npdm, would share this folder of the store: the save lasts for this boot only.
             call.note("the calling title's program ID is unknown, so the save is not kept in the --save folder")
             store = None
-        if not folder.is_dir():
-            if store is not None:
-                copy_saved(store, folder)
-            else:
-                folder.mkdir(parents=True)
+        try:
+            if not folder.is_dir():
+                if store is not None:
+                    copy_saved(store, folder)
+                else:
+                    folder.mkdir(parents=True)
+        except OSError as error:
+            return answer_host_error(call, error, "not opened")
         call.push_object(FileSystem(self.process, folder, name, store))
         return 0
 
