@@ -112,6 +112,34 @@ def test_check_leaves_out_order_dependent_words(gpu):
     assert result.status == "match" and result.order_dependent == 2
 
 
+def test_votes_match_the_interpreter(gpu):
+    """Votes over odd and even thread ids, so any subgroup of two or more threads gives the warp's result."""
+    from tests.test_translate_graphics import raw
+
+    def vote(mode: int, p: int, src: int, not_: int = 0, guard: int = 7):
+        return raw(0x806, {16: 255, 72: mode, 81: p, 87: src, 90: not_}, guard)
+
+    lines = [
+        s2r(0, "SR_TID.X"),
+        raw(0x812, {16: 1, 24: 0, 32: 1, 64: 255, 72: 0xC0, 81: 0, **PT_NOT}),  # P0: the thread id is odd
+        vote(0, 1, 0),  # ALL: false
+        vote(1, 2, 0),  # ANY: true
+        vote(2, 3, 0),  # EQ: false
+        vote(0, 4, 7),  # ALL of PT: true
+        vote(0, 5, 7, 1),  # ALL of !PT: false
+        vote(0, 5, 0, guard=0),  # in the odd threads only: true there
+        ("P2R R2, PR, RZ, 0x3e", 0x803, {16: 2, 24: 255, 32: 0x3E}),
+        store(0, 2),
+        exit_(),
+        bra_self(11),
+    ]
+    prog = interp.Program(program(*lines), INFO)
+    tr = translate.translate(prog.instructions, INFO, mufu_log=True)
+    result = gpucheck.check(prog, tr, gpu, seed=0)
+    assert result.status == "match", result
+    assert result.words > 0 and result.mismatch_count == 0
+
+
 def test_cli_checks_compute_programs(gpu, tmp_path, capsys):
     shader = build_shader(program(*INT_PROGRAM), end=False, control=compute_control(local=(32, 1, 1), registers=32))
     path = tmp_path / "a.zip"

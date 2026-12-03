@@ -138,13 +138,16 @@ OPS = {
     "OpKill": 252,
     "OpReturn": 253,
     "OpUnreachable": 255,
+    "OpGroupNonUniformAll": 334,
+    "OpGroupNonUniformAny": 335,
+    "OpGroupNonUniformAllEqual": 336,
     "OpGroupNonUniformQuadSwap": 366,
 }
 
 # Enumerants, by operand kind.
 CAPABILITY = {"Shader": 1, "Int64": 11, "ImageQuery": 50, "Image1D": 44, "ImageBuffer": 47, "Sampled1D": 43}
 CAPABILITY |= {"GroupNonUniform": 61, "GroupNonUniformBallot": 64, "SignedZeroInfNanPreserve": 4466}
-CAPABILITY |= {"ClipDistance": 32, "GroupNonUniformQuad": 68}
+CAPABILITY |= {"ClipDistance": 32, "GroupNonUniformQuad": 68, "GroupNonUniformVote": 62}
 STORAGE = {"UniformConstant": 0, "Input": 1, "Output": 3, "Workgroup": 4, "Function": 7, "Private": 6}
 STORAGE |= {"Image": 11, "StorageBuffer": 12}
 DECORATION = {"Block": 2, "ArrayStride": 6, "BuiltIn": 11, "NonWritable": 24, "Binding": 33, "DescriptorSet": 34}

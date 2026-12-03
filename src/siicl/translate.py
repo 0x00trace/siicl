@@ -2066,6 +2066,18 @@ def _quad_lane(t: _Translator) -> int:
     return t.v("OpBitwiseAnd", t.u32, lane, t.u(3))
 
 
+@_rule("VOTE", "VOTEU")
+def _vote(t: _Translator, ins: sass.Instruction) -> None:
+    """A vote of the active threads in the subgroup; the ballot mask of the warp is not translated."""
+    d, p, a = ins.operands
+    ops = {"ALL": "OpGroupNonUniformAll", "ANY": "OpGroupNonUniformAny", "EQ": "OpGroupNonUniformAllEqual"}
+    if ins.mods[0] not in ops or not sass._is_zero_reg(d):
+        raise Unsupported(f"{ins.name}.{ins.mods[0]} writing {d.kind} {d.value}")
+    t.m.capability("GroupNonUniform")
+    t.m.capability("GroupNonUniformVote")
+    t.pdst(p, t.b(ops[ins.mods[0]], t.u(spirv.SCOPE["Subgroup"]), t.psrc(a)))
+
+
 @_rule("SHFL")
 def _shfl(t: _Translator, ins: sass.Instruction) -> None:
     p, d, a, lane, clamp = ins.operands
