@@ -28,6 +28,7 @@ Never commit game files or anything taken from them. This covers dumps, extracte
 - Read the game data archive: `uv run siicl vzip stats|list|paths|extract|verify|grep|shaders|disasm|buffers|check-decoder <file.nup>`
 - Check the SPIR-V translation of compute programs on the GPU: `uv run siicl vzip check-gpu <file.nup>`
 - Redraw the roadmap chart from the stage tables: `uv run siicl roadmap`. `--check` only reports whether `docs/roadmap.svg` matches them
+- Build the progress site: `uv run siicl site`, which writes `build/site`. GitHub Actions deploys it to GitHub Pages on each push to main (`.github/workflows/pages.yml`)
 - Build the dynarmic backend's C library: `git submodule update --init native/dynarmic`, then `cmake -S native -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release` and `cmake --build build/native`
 
 ## Environment
