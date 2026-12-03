@@ -146,6 +146,55 @@ def translate_compute(code: bytes, qmd: gpu.Qmd) -> translate.Translation | str:
     return tr
 
 
+# A STOPGAP until siicl translates every compute program: one it can't translate whose only
+# resources are one 2D colour texture it samples and one 2D image it stores, larger than the texture
+# by the same whole factor on both axes, is taken for an image upscale (such as one written with
+# tensor instructions) and carried out as a filtered scaled copy of the texture into the image.
+_GLOBAL_WRITES = {"ST", "STG", "ATOM", "ATOMG", "RED", "SURED", "SUATOM"}
+
+
+@dataclass(frozen=True)
+class ScaledCopy:
+    """A compute program carried out as a scaled copy: where its texture and image handles are."""
+
+    texture: tuple[int, int, int]  # constant buffer bank, byte offset and offset2 of the texture handle
+    surface: tuple[int, int]  # the image's handle: constant buffer bank and word
+
+
+def scaled_copy_shape(code: bytes) -> ScaledCopy | None:
+    """The handles of a compute program, its code without a header, that has the bindings of an
+    image upscale: one 2D texture without a compare, one 2D image with plain stores, and no other
+    writes to memory. Instructions siicl can't decode are passed over."""
+    size = nvshader.INSTRUCTION_SIZE
+    instructions = []
+    for i in range(0, len(code) - size + 1, size):
+        try:
+            instructions.append(sass.decode(*struct.unpack_from("<QQ", code, i), i))
+        except Exception:  # noqa: S112 - an instruction siicl cannot read is passed over
+            continue
+    if any(ins.name in _GLOBAL_WRITES for ins in instructions):
+        return None
+    try:
+        textures, stores = translate.textures(instructions), translate.surfaces(instructions)
+    except Exception:
+        return None
+    if len(textures) != 1 or len(stores) != 1:
+        return None
+    (bank, offset, offset2, dim, shadow), ((handle, (surface_dim, _)),) = textures[0], stores.items()
+    if dim != "2D" or shadow or surface_dim != "2D":
+        return None
+    return ScaledCopy((bank, offset, offset2), handle)
+
+
+def scale_factor(source: tuple[int, int], target: tuple[int, int]) -> int | None:
+    """The whole factor, 2 or more, a target (width, height) is larger than a source by on both
+    axes, or None."""
+    (sw, sh), (tw, th) = source, target
+    if not sw or not sh or tw % sw or th % sh or tw // sw != th // sh or tw // sw < 2:
+        return None
+    return tw // sw
+
+
 def surface_bytes(words, vk_format: int, channels: int) -> bytes:
     """The texels a program stored, `channels` 32-bit words each, in a format of _STORE_FORMATS."""
     n, code = _STORE_FORMATS[vk_format]
@@ -736,7 +785,7 @@ class VulkanBackend:
             outcome = "dispatches that failed"
         self.counts[outcome] += 1
 
-    def compute(self, qmd: gpu.Qmd) -> translate.Translation | str:
+    def compute(self, qmd: gpu.Qmd) -> translate.Translation | ScaledCopy | str:
         """The translation of a compute program, made once for each GPU address, code and QMD
         shape, or why it is not run."""
         length = self._compute_lengths.get(qmd.program)
@@ -750,9 +799,17 @@ class VulkanBackend:
         if (found := self.computes.get(key)) is None:
             found = self.computes[key] = translate_compute(code, qmd)
             if isinstance(found, str):
+                if (copy := scaled_copy_shape(code)) is not None:
+                    self.computes[key] = copy
+                    found = f"{found}; substituted: scaled copy (a stopgap)"
                 self.note(f"compute program at {qmd.program:#x}: {found}")
+            found = self.computes[key]
             self.shader_counts[
-                "compute programs not run" if isinstance(found, str) else "compute programs translated"
+                "compute programs not run"
+                if isinstance(found, str)
+                else "compute programs substituted by a scaled copy"
+                if isinstance(found, ScaledCopy)
+                else "compute programs translated"
             ] += 1
         return found
 
@@ -765,6 +822,8 @@ class VulkanBackend:
         tr = self.compute(qmd)
         if isinstance(tr, str):
             return f"dispatches not carried out: {tr.partition(': ')[0]}"
+        if isinstance(tr, ScaledCopy):
+            return self._scaled_copy(event, qmd, tr)
         cbufs: dict[int, bytes] = {}
         for bank in {b.bank for b in tr.bindings if b.kind == "cbuf"} | {
             b.handle[0] for b in tr.bindings if b.kind == "surface"
@@ -801,6 +860,62 @@ class VulkanBackend:
             for key in [key for key in self.textures if key[0] == desc.address]:
                 del self.textures[key]  # read again at the next draw that samples it
         return "dispatches carried out"
+
+    def _scaled_copy(self, event: gpu.Dispatch, qmd: gpu.Qmd, copy: ScaledCopy) -> str:
+        """Carry out a dispatch of a program taken for an image upscale as a filtered scaled copy
+        (a stopgap, see ScaledCopy), or say why it is not carried out."""
+        cbufs = {}
+        for bank in {copy.texture[0], copy.surface[0]}:
+            data = self._read_gpu(*qmd.cbufs[bank]) if bank in qmd.cbufs else None
+            if data is None:
+                return f"dispatches not carried out: constant buffer {bank} not bound"
+            cbufs[bank] = data
+
+        def word(bank: int, offset: int) -> int:
+            return int.from_bytes(cbufs[bank][offset : offset + 4], "little") if offset >= 0 else 0
+
+        regs = event.regs or {}
+        tic_address = (regs.get(TIC_POOL, 0) & 0xFF) << 32 | regs.get(TIC_POOL + 4, 0)
+        bank, offset, offset2 = copy.texture
+        tics = (
+            (word(bank, offset) | word(bank, offset2)) & 0xFFFFF,
+            word(copy.surface[0], 4 * copy.surface[1]) & 0xFFFFF,
+        )
+        if not tic_address or max(tics) > regs.get(TIC_POOL + 8, 0):
+            return "dispatches not carried out: surface outside its pool"
+        raws = [self._read_gpu(tic_address + 32 * tic, 32) for tic in tics]
+        if None in raws:
+            return "dispatches not carried out: surface pool not mapped"
+        found = self._texture(raws[0], translate.Binding(0, "texture", dim="2D"))
+        if isinstance(found, str):
+            return found.replace("draws skipped", "dispatches not carried out")
+        source, components = found
+        header = surfaces.TextureHeader.parse(raws[1])
+        if header.format is None or not header.plausible:
+            return "dispatches not carried out: surface header not valid"
+        target = header.desc()
+        cpu = self.resolve(target.address)
+        if target.is_3d or target.layers != 1 or cpu is None:
+            return "dispatches not carried out: surface not a mapped 2D image"
+        rendered = self.cache.find(cpu)
+        if rendered is not None and (rendered[1].width, rendered[1].height) == (target.width, target.height):
+            target = rendered[1]
+        else:
+            target = target.with_address(cpu)
+        if scale_factor((source.width, source.height), (target.width, target.height)) is None:
+            self.note("a program taken for an upscale whose sizes are not a whole factor apart")
+            return "dispatches not carried out: sizes not a whole factor apart"
+        if components != (3, 4, 5, 6):
+            self.note("a scaled copy of a texture with a swizzle: it is copied without it")
+        try:
+            self.renderer.scaled_copy(source, target)
+        except (ValueError, vk.VulkanError) as err:
+            self.note(f"a scaled copy failed: {err}")
+            return "dispatches that failed"
+        self.cache.wrote(target)
+        for key in [key for key in self.textures if key[0] == target.address]:
+            del self.textures[key]
+        return "dispatches substituted: scaled copy"
 
     def _storage(self, tic_address: int, binding: translate.Binding) -> tuple | str:
         """A storage surface's description, guest bytes, linear bytes of level 0 and the interp.Surface

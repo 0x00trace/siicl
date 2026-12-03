@@ -8,7 +8,7 @@ import pytest
 from siicl import drawstate as ds
 from siicl import gpu, gpuvk, png, surfaces, vk, vkdraw
 from siicl import surfaces as s
-from tests.sassasm import bra_self, exit_, mov_imm, program, s2r
+from tests.sassasm import bra_self, exit_, mov_imm, program, s2r, word
 from tests.test_drawstate import attribute, f
 from tests.test_gpu import COMPUTE, THREE_D, bind, qmd_words, write
 from tests.test_surfaces import bits
@@ -561,3 +561,104 @@ def test_an_inline_qmd_launch_writes_a_3d_surface_into_guest_memory(renderer):
     texels = struct.unpack(f"<{4 * 64}e", linear[: 8 * 64])
     expected = [v for z in range(4) for y in range(4) for x in range(4) for v in (x, y, z, 0.25)]
     assert list(texels) == expected
+
+
+TENSOR = struct.pack("<QQ", *word(0x83B, {}))  # an instruction siicl does not decode
+SAMPLE = tex("TEX", 4, 0, 1, 255, 0x20)
+STORE_2D = ("SUST.P.2D.IGN [R0], R4, 0x0, 0x8", 0xB9B, {24: 0, 32: 4, 40: 8, 61: 3, 72: 15})
+STORE_3D = ("SUST.P.3D.IGN [R0], R4, 0x0, 0x8", 0xB9B, {24: 0, 32: 4, 40: 8, 61: 5, 72: 15})
+GLOBAL_STORE = ("STG.E.STRONG.SM [R2], R3", 0x386, {24: 2, 32: 3, 72: 1, 73: 4, 76: 0xA, 84: 1})
+
+
+def upscale_program(*lines):
+    """A compute program with an instruction siicl can't decode, then the lines, EXIT and a loop."""
+    return TENSOR + program(s2r(0, "SR_TID.X"), s2r(1, "SR_TID.Y"), *lines, exit_(), bra_self(len(lines) + 3))
+
+
+def test_the_scaled_copy_shape_is_one_2d_texture_into_one_2d_image_and_no_other_writes():
+    assert gpuvk.scaled_copy_shape(upscale_program(SAMPLE, STORE_2D)) == gpuvk.ScaledCopy((2, 0x20, -1), (0, 8))
+    other_texture = tex("TEX", 8, 0, 1, 255, 0x24)
+    for lines in [
+        (STORE_2D,),
+        (SAMPLE,),
+        (SAMPLE, other_texture, STORE_2D),
+        (SAMPLE, STORE_3D),
+        (SAMPLE, STORE_2D, GLOBAL_STORE),
+        (tex("TEX", 4, 0, 1, 255, 0x20, "3D"), STORE_2D),
+    ]:
+        assert gpuvk.scaled_copy_shape(upscale_program(*lines)) is None, lines
+
+
+def test_a_scale_factor_is_one_whole_factor_of_2_or_more_on_both_axes():
+    assert gpuvk.scale_factor((1920, 1080), (3840, 2160)) == 2
+    assert gpuvk.scale_factor((4, 2), (12, 6)) == 3
+    for source, target in [((4, 2), (4, 2)), ((4, 2), (8, 6)), ((4, 2), (6, 3)), ((0, 2), (0, 4)), ((8, 4), (4, 2))]:
+        assert gpuvk.scale_factor(source, target) is None
+
+
+def _half_header(address, width, height):
+    fields = {
+        (6, 0): 0x03, (9, 7): s.FLOAT, (12, 10): s.FLOAT, (15, 13): s.FLOAT, (18, 16): s.FLOAT,
+        (21, 19): s.SOURCE_R, (24, 22): s.SOURCE_G, (27, 25): s.SOURCE_B, (30, 28): s.SOURCE_A,
+        (63, 41): address >> 9 & 0x7FFFFF, (79, 64): address >> 32, (87, 85): s.HEADER_BLOCKLINEAR,
+        (143, 128): width - 1, (154, 151): s.TEX_2D, (175, 160): height - 1, (191, 191): 1,
+    }  # fmt: skip
+    return bits(fields)
+
+
+@pytest.mark.parametrize("srgb", [False, True])
+def test_a_program_taken_for_an_upscale_is_carried_out_as_a_filtered_scaled_copy(renderer, srgb):
+    """A 4x2 RGBA16F texture (TIC entry 1) is copied into an 8x4 A8B8G8R8 image (TIC entry 2) with
+    bilinear filtering at each texel centre, and an sRGB image gets the values without encoding."""
+    memory, read = guest(0x4000)
+    source_at, target_at = LUT, LUT + 0x1000
+
+    def put(address, data):
+        memory[address - MEMORY : address - MEMORY + len(data)] = data
+
+    put(COMPUTE_PROGRAM, upscale_program(SAMPLE, STORE_2D))
+    put(PARAMS + 0x20, struct.pack("<I", 2))
+    put(CONSTANTS + 0x20, struct.pack("<I", 1))
+    texels = [(x / 3, y * 0.75, 0.5, 1.0) for y in range(2) for x in range(4)]
+    source_header = _half_header(source_at, 4, 2)
+    put(LUT_TIC + 32, source_header)
+    put(
+        source_at,
+        s.swizzle(struct.pack("<32e", *[v for t in texels for v in t]), s.TextureHeader.parse(source_header).desc()),
+    )
+    target_header = texture_header(target_at, 8, 4, 0, (s.SOURCE_R, s.SOURCE_G, s.SOURCE_B, s.SOURCE_A))
+    if srgb:
+        target_header = (int.from_bytes(target_header, "little") | 1 << 150).to_bytes(32, "little")
+    put(LUT_TIC + 64, target_header)
+    words = qmd_words(COMPUTE_PROGRAM, (1, 1, 1), (8, 4, 1), 0, 16, {0: (PARAMS, 0x100), 2: (CONSTANTS, 0x100)})
+    backend = gpuvk.VulkanBackend(renderer, read=read, write=lambda address, data: put(address, data))
+    for _ in range(2):
+        run(
+            backend,
+            write(COMPUTE, gpuvk.TIC_POOL, LUT_TIC >> 32, LUT_TIC & 0xFFFF_FFFF, 7),
+            write(COMPUTE, gpu.SET_INLINE_QMD_ADDRESS_A, PARAMS >> 40),
+            write(COMPUTE, gpu.SET_INLINE_QMD_ADDRESS_B, PARAMS >> 8 & 0xFFFF_FFFF),
+            write(COMPUTE, gpu.LOAD_INLINE_QMD_DATA, *words),
+        )
+    assert backend.counts["dispatches substituted: scaled copy"] == 2, backend.counts
+    assert backend.shader_counts["compute programs substituted by a scaled copy"] == 1
+    assert sum("substituted: scaled copy" in text for text in backend.notes) == 1
+    target = s.TextureHeader.parse(target_header).desc()
+    assert target.format.vk == (s.VK_R8G8B8A8_SRGB if srgb else 37)
+    assert backend.cache.find(target_at)[1] == target
+    got = renderer.read_back(target)
+
+    def bilinear(x, y, c):
+        def axis(i, n):
+            p = min(max((i + 0.5) / 2 - 0.5, 0), n - 1)
+            lo = min(int(p), n - 2)
+            return lo, p - lo
+
+        (x0, fx), (y0, fy) = axis(x, 4), axis(y, 2)
+        at = lambda i, j: texels[j * 4 + i][c]  # noqa: E731
+        top = at(x0, y0) * (1 - fx) + at(x0 + 1, y0) * fx
+        bottom = at(x0, y0 + 1) * (1 - fx) + at(x0 + 1, y0 + 1) * fx
+        return round((top * (1 - fy) + bottom * fy) * 255)
+
+    expected = [bilinear(x, y, c) for y in range(4) for x in range(8) for c in range(4)]
+    assert max(abs(a - b) for a, b in zip(got, expected, strict=True)) <= 1, (list(got), expected)
