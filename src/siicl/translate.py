@@ -18,7 +18,7 @@ import struct
 from dataclasses import dataclass
 
 from siicl import sass, spirv
-from siicl.nvshader import ComputeInfo
+from siicl.nvshader import ComputeInfo, GraphicsHeader
 
 EXIT_BLOCK = 0xFFFFFFFF
 DEFAULT_STEP_LIMIT = 1_000_000  # basic blocks per thread
@@ -54,6 +54,7 @@ class Translation:
     local_size: tuple[int, int, int]
     step_limit: int
     mufu_log: bool
+    stage: str = "compute"  # compute or vertex
 
 
 def surfaces(instructions: list[sass.Instruction]) -> dict[tuple[int, int], tuple[str, int]]:
@@ -96,10 +97,58 @@ def translate(
     return _Translator(instructions, info, step_limit, mufu_log).run()
 
 
+# Attribute byte addresses of the graphics stages: ALD, AST and IPA name an attribute by its address.
+ATTR_POINT_SIZE = 0x6C
+ATTR_POSITION = 0x70  # x, y, z and w
+ATTR_GENERIC = 0x80  # generic attribute i at 0x80 + 16 * i, four 32-bit components
+ATTR_GENERIC_COUNT = 32
+ATTR_INSTANCE_ID = 0x2F8
+ATTR_VERTEX_ID = 0x2FC
+_ATTR_COUNT = {"": 1, "64": 2, "96": 3, "128": 4}
+
+
+def translate_graphics(
+    instructions: list[sass.Instruction],
+    header: GraphicsHeader,
+    stage: str,
+    *,
+    step_limit: int = DEFAULT_STEP_LIMIT,
+) -> Translation:
+    """Translate a graphics program to a SPIR-V module of its stage. Only vertex programs so far.
+
+    A vertex program reads generic attribute i as an Input vec4 of floats at Location i, and the vertex
+    and instance id as the VertexIndex and InstanceIndex built-ins. It writes the position to the Position
+    built-in, the point size to PointSize, and generic varying i to an Output vec4 of floats at Location i.
+    Every varying the header's output map names is declared, written or not. Constant buffers and the
+    status buffer are storage buffers as in compute programs, so the device needs
+    vertexPipelineStoresAndAtomics.
+    """
+    if stage == "fragment":
+        # TODO(G8): pixel programs: IPA with the header's interpolation modes, colour targets and depth.
+        raise Unsupported("pixel programs are not translated yet")
+    if stage != "vertex":
+        raise Unsupported(f"{stage} programs are not translated")
+    if header.stage != stage:
+        raise Unsupported(f"the header is of a {header.stage} program, not a {stage} program")
+    return _Translator(instructions, None, step_limit, False, header=header, stage=stage).run()
+
+
 class _Translator:
-    def __init__(self, instructions: list[sass.Instruction], info: ComputeInfo, step_limit: int, log: bool) -> None:
+    def __init__(
+        self,
+        instructions: list[sass.Instruction],
+        info: ComputeInfo | None,
+        step_limit: int,
+        log: bool,
+        *,
+        header: GraphicsHeader | None = None,
+        stage: str = "compute",
+    ) -> None:
         self.ins = instructions
         self.info = info
+        self.header = header
+        self.stage = stage
+        self.attrs: dict[tuple[str, object], int] = {}  # (storage, attribute) -> Input or Output variable
         self.step_limit = step_limit
         self.log = log
         self.m = m = spirv.Module()
@@ -107,6 +156,7 @@ class _Translator:
             m.capability(cap)
         self.u32, self.u64, self.i32, self.f32, self.bool = m.uint(), m.int(64), m.int(32, True), m.float(), m.bool()
         self.uvec3, self.uvec4 = m.vector(self.u32, 3), m.vector(self.u32, 4)
+        self.vec4f = m.vector(self.f32, 4)
         self.vars: list[int] = []  # OpVariable words for the entry block
         self.regs: dict[tuple[str, int], int] = {}
         self.interface: list[int] = []
@@ -152,7 +202,13 @@ class _Translator:
             self.interface.append(var)
             self.bindings.append(b)
             self.images[handle] = (var, ty, dim)
-        self.shared_words = self.info.shared_size // 4
+        self.shared_words = self.info.shared_size // 4 if self.info else 0
+        if self.header is not None:
+            if self.header.output_position:
+                self.attr_var("Output", "position")
+            for i, mask in enumerate(self.header.outputs):
+                if mask:
+                    self.attr_var("Output", i)
         if self.shared_words:
             arr = m.array(self.u32, self.shared_words)
             self.shared = m.variable(m.pointer("Workgroup", arr), "Workgroup")
@@ -160,6 +216,8 @@ class _Translator:
             self.interface.append(self.shared)
 
     def builtin(self, name: str) -> int:
+        if self.stage != "compute":
+            raise Unsupported(f"{name} in a {self.stage} program")
         if name not in self.builtins:
             m = self.m
             var = m.variable(m.pointer("Input", self.uvec3), "Input")
@@ -167,6 +225,46 @@ class _Translator:
             self.interface.append(var)
             self.builtins[name] = var
         return self.builtins[name]
+
+    def attr_var(self, storage: str, attr: object) -> int:
+        """The Input or Output variable of an attribute: a generic index, or a built-in's name."""
+        key = (storage, attr)
+        if key not in self.attrs:
+            m = self.m
+            builtin = {"position": "Position", "point_size": "PointSize"}
+            builtin |= {"vertex_id": "VertexIndex", "instance_id": "InstanceIndex"}
+            if attr in ("vertex_id", "instance_id"):
+                ty = self.i32
+            elif attr == "point_size":
+                ty = self.f32
+            else:
+                ty = self.vec4f
+            var = m.variable(m.pointer(storage, ty), storage)
+            if isinstance(attr, int):
+                m.decorate(var, "Location", attr)
+                m.name(var, f"{'in' if storage == 'Input' else 'out'}{attr}")
+            else:
+                m.decorate(var, "BuiltIn", spirv.BUILTIN[builtin[attr]])
+            self.interface.append(var)
+            self.attrs[key] = var
+        return self.attrs[key]
+
+    def attr_pointer(self, storage: str, address: int) -> tuple[int, int]:
+        """A pointer to the 32-bit attribute at a byte address, and the type it points to."""
+        m = self.m
+        if address % 4:
+            raise Unsupported(f"attribute address {address:#x} is not word-aligned")
+        if ATTR_GENERIC <= address < ATTR_GENERIC + 16 * ATTR_GENERIC_COUNT:
+            var, k = self.attr_var(storage, (address - ATTR_GENERIC) // 16), address % 16 // 4
+        elif storage == "Output" and ATTR_POSITION <= address < ATTR_GENERIC:
+            var, k = self.attr_var(storage, "position"), (address - ATTR_POSITION) // 4
+        elif storage == "Output" and address == ATTR_POINT_SIZE:
+            return self.attr_var(storage, "point_size"), self.f32
+        elif storage == "Input" and address in (ATTR_VERTEX_ID, ATTR_INSTANCE_ID):
+            return self.attr_var(storage, "vertex_id" if address == ATTR_VERTEX_ID else "instance_id"), self.i32
+        else:
+            raise Unsupported(f"{storage.lower()} attribute {address:#x}")
+        return self.v("OpAccessChain", m.pointer(storage, self.f32), var, self.u(k)), self.f32
 
     # -- variables ------------------------------------------------------------------------
 
@@ -407,10 +505,15 @@ class _Translator:
         head += spirv._encode(spirv.OPS["OpLabel"], [entry])
         m.code = head + self.vars + body
         m.name(fn, "main")
-        m.entry_point(fn, "main", self.interface)
-        m.execution_mode(fn, "LocalSize", *self.info.local_size)
+        if self.stage == "compute":
+            m.entry_point(fn, "main", self.interface)
+            m.execution_mode(fn, "LocalSize", *self.info.local_size)
+            local_size = self.info.local_size
+        else:
+            m.entry_point(fn, "main", self.interface, model={"vertex": "Vertex"}[self.stage])
+            local_size = (1, 1, 1)
         m.execution_mode(fn, "SignedZeroInfNanPreserve", 32)
-        return Translation(m.binary(), self.bindings, self.info.local_size, self.step_limit, self.log)
+        return Translation(m.binary(), self.bindings, local_size, self.step_limit, self.log, self.stage)
 
     def status_word(self, index: int) -> int:
         m = self.m
@@ -885,6 +988,36 @@ def _mov(t: _Translator, ins: sass.Instruction) -> None:
     _mods(ins)
     d, a = ins.operands
     t.dst(d, t.src(a))
+
+
+# -- attributes --------------------------------------------------------------------------------------
+
+
+@_rule("ALD")
+def _ald(t: _Translator, ins: sass.Instruction) -> None:
+    mods = _mods(ins, {"64", "96", "128"})
+    d, a = ins.operands[:2]
+    if t.stage != "vertex":
+        raise Unsupported(f"ALD in a {t.stage} program")
+    if a.index is not None or any(not sass._is_zero_reg(op) for op in ins.operands[2:]):
+        raise Unsupported("ALD with an index or vertex register")
+    for k in range(_ATTR_COUNT["".join(mods)]):
+        ptr, ty = t.attr_pointer("Input", a.value + 4 * k)
+        t.dst(d, t.v("OpBitcast", t.u32, t.v("OpLoad", ty, ptr)), k)
+
+
+@_rule("AST")
+def _ast(t: _Translator, ins: sass.Instruction) -> None:
+    mods = _mods(ins, {"64", "96", "128"})
+    a, data, vtx = ins.operands
+    if t.stage != "vertex":
+        raise Unsupported(f"AST in a {t.stage} program")
+    if a.index is not None or not sass._is_zero_reg(vtx):
+        raise Unsupported("AST with an index or vertex register")
+    for k in range(_ATTR_COUNT["".join(mods)]):
+        ptr, ty = t.attr_pointer("Output", a.value + 4 * k)
+        value = t.u(0) if sass._is_zero_reg(data) else t.load("R", data.value + k)
+        t.m.op("OpStore", ptr, t.v("OpBitcast", ty, value))
 
 
 _LDC_SIZE = {"U8": (1, False), "S8": (1, True), "U16": (2, False), "S16": (2, True), "": (4, False), "64": (8, False)}
