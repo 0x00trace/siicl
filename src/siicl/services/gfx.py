@@ -233,6 +233,25 @@ class GpuMemory:
             out += cpu.read(address, min(available, size - len(out)))
         return bytes(out)
 
+    def write(self, cpu, gpu_address: int, data: bytes, space: int | None = None) -> bool:
+        """Writes bytes at a GPU address through the CPU's memory, as read() reads them. Returns False,
+        and writes nothing, if any of them is not mapped."""
+        if space is None:
+            space = next((s for s in sorted(self.mappings) if self._extent(s, gpu_address)), None)
+            if space is None:
+                return False
+        pieces, done = [], 0
+        while done < len(data):
+            extent = self._extent(space, gpu_address + done)
+            if extent is None:
+                return False
+            address, available = extent
+            pieces.append((address, data[done : done + available]))
+            done += len(pieces[-1][1])
+        for address, piece in pieces:
+            cpu.write(address, piece)
+        return True
+
 
 def gpu_memory(process) -> GpuMemory:
     return process.services.setdefault("gpu memory", GpuMemory())

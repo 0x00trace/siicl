@@ -10,6 +10,8 @@ from siicl.gpfifo import (
     NON_INCREASING,
     Decoder,
     Entry,
+    Release,
+    Semaphores,
     Write,
     header,
 )
@@ -83,3 +85,47 @@ def test_segments_are_read_through_a_gpu_address_space():
     entries = [Entry(0x1000, 3, False, False), Entry(0x9000, 2, False, False)]
     segments = list(gpfifo.read_segments(entries, lambda address, size: memory.get(address, None)))
     assert segments == [(entries[0], [header(IMMEDIATE, 0, 0x0, 0xA140), 7, 8]), (entries[1], None)]
+
+
+def test_semaphore_releases_of_the_host_3d_and_copy_classes():
+    semaphores = Semaphores(Decoder(), timestamp=lambda: 0x1234_5678_9ABC)
+    words = [
+        header(INCREASING, 0, 0x0, 1), 0xC797,  # subchannel 0 is 3D, 4 is DMA
+        header(INCREASING, 4, 0x0, 1), 0xC7B5,
+        header(INCREASING, 0, 0x10, 4), 0x10, 0x2000_0004, 7, 2 | 1 << 24,  # host: release 4 bytes
+        header(INCREASING, 0, 0x10, 4), 0x10, 0x2000_0010, 8, 2,  # host: release 16 bytes
+        header(INCREASING, 0, 0x10, 4), 0x10, 0x2000_0010, 9, 1,  # host: acquire, which does nothing
+        header(INCREASING, 0, 0x1B00, 4), 0x10, 0x2000_0020, 2, 1 << 28,  # 3D: release one word
+        header(INCREASING, 0, 0x1B00, 4), 0x10, 0x2000_0030, 3, 0,  # 3D: release four words
+        header(IMMEDIATE, 0, 0x1B0C, 2 | 1 << 12),  # 3D: report only, payload, four words
+        header(INCREASING, 4, 0x240, 3), 0x10, 0x2000_0040, 5,
+        header(IMMEDIATE, 4, 0x300, 1 << 3 | 1 << 8),  # DMA: release one word after a copy
+        header(INCREASING, 0, 0x5C, 5), 0x2000_0050, 0x10, 0xAABB, 0x1, 1 | 1 << 24 | 1 << 25,  # host: 64-bit
+    ]  # fmt: skip
+    stamp = 0x1234_5678_9ABC
+    assert list(semaphores.run(words)) == [
+        Release(0x10_2000_0004, struct.pack("<I", 7), "host"),
+        Release(0x10_2000_0010, struct.pack("<IIQ", 8, 0, stamp), "host"),
+        Release(0x10_2000_0020, struct.pack("<I", 2), "3D"),
+        Release(0x10_2000_0030, struct.pack("<IIQ", 3, 0, stamp), "3D"),
+        Release(0x10_2000_0030, struct.pack("<IIQ", 3, 0, stamp), "3D"),
+        Release(0x10_2000_0040, struct.pack("<I", 5), "DMA"),
+        Release(0x10_2000_0050, struct.pack("<QQ", 0x1_0000_AABB, stamp), "host"),
+    ]
+    assert not semaphores.skipped
+    assert str(Release(0x10_2000_0004, struct.pack("<I", 7), "host")) == "host 0x1020000004 <- 0x7"
+
+
+def test_counters_siicl_does_not_keep_report_zero():
+    semaphores = Semaphores(Decoder())
+    words = [
+        header(INCREASING, 1, 0x0, 1),
+        0xC797,
+        header(INCREASING, 1, 0x1B00, 4),
+        0,
+        0x100,
+        9,
+        2 | 5 << 23 | 1 << 28,
+    ]
+    assert list(semaphores.run(words)) == [Release(0x100, bytes(4), "3D")]
+    assert semaphores.skipped == {"3D report 5": 1}

@@ -481,6 +481,8 @@ class NvHostGpu(Device):
         self.error_notifier: tuple[int, int, int] | None = None  # (nvmap handle, offset, size)
         self.objects: list[tuple[int, int]] = []  # the (class, flags) of each engine object, by ID - 1
         self.decoder = gpfifo.Decoder()  # the channel's pushbuffer state: subchannel bindings
+        # The releases the work makes, at the guest's time (its counter runs at 19.2 MHz).
+        self.semaphores = gpfifo.Semaphores(self.decoder, lambda: self.process.ticks * 625 // 12)
         self.submits = 0
 
     # The runlist the channel runs on, a runlist ID of GetEngineInfo's list. NVN sends it only when the
@@ -619,15 +621,22 @@ class NvHostGpu(Device):
 
         memory = gpu_memory(self.process)
         self.decoder.counts.clear()
-        words, unmapped = 0, []
+        words, unmapped, releases = 0, [], []
         for entry, segment in gpfifo.read_segments(entries, lambda a, n: memory.read(self.process.cpu, a, n)):
             if segment is None:
                 unmapped.append(f"{entry.address:#x}")
                 continue
             words += len(segment)
-            for _ in self.decoder.decode(segment):
-                pass
+            for release in self.semaphores.run(segment):
+                if not memory.write(self.process.cpu, release.address, release.data):
+                    release = f"{release} (not mapped)"
+                releases.append(str(release))
         text = f"{len(entries)} entries, {words} words"
+        if releases:
+            text += ", releases " + ", ".join(releases)
+        if self.semaphores.skipped:
+            text += ", skipped " + ", ".join(f"{k} x{n}" for k, n in self.semaphores.skipped.items())
+            self.semaphores.skipped.clear()
         if unmapped:
             text += ", not mapped: " + " ".join(unmapped)
         if self.decoder.errors:

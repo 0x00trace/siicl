@@ -52,6 +52,8 @@ class AddOnContent(Service):
     ListAddOnContent = stub(3, "ListAddOnContent", None, "I", 0)
     GetAddOnContentBaseId = stub(5, "GetAddOnContentBaseId", None, "Q", 0x0400_0000_0000_1000)
     PrepareAddOnContent = stub(7, "PrepareAddOnContent")
+    # Whether the content the game mounted is still there, for its process ID: siicl has none to lose.
+    CheckAddOnContentMountStatus = stub(50, "CheckAddOnContentMountStatus")
 
     @command(8)
     def GetAddOnContentListChangedEvent(self, call: Call) -> int:

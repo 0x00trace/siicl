@@ -290,3 +290,46 @@ def test_a_submit_advances_the_channel_syncpoint_and_logs_the_methods_it_writes(
     assert error == 0 and fence == (channel.syncpoint, 5)
     _, error, _ = submit(0x101, (1, 1))  # waiting and incrementing by the fence's value can't be combined
     assert error == nv.NV_BAD_PARAMETER
+
+
+def test_a_submit_writes_the_semaphores_its_work_releases(driver):
+    from siicl.gpfifo import INCREASING, Entry, header
+
+    p, session = driver
+    _, (fd, _) = open_device(p, session, "/dev/nvhost-gpu")
+    call_ioctl(p, session, fd, request(3, "H", 26, 0x20), struct.pack("<III", 64, 2, 0) + bytes(20))
+    # The pushbuffer releases a one-word 3D semaphore at GPU 0x10_0000_0800 (the CPU's 0x4800_2800)
+    # and a host one at 0x10_0000_2000, which is not mapped.
+    words = [
+        header(INCREASING, 0, 0x0, 1), 0xC797,
+        header(INCREASING, 0, 0x1B00, 4), 0x10, 0x800, 2, 1 << 28,
+        header(INCREASING, 0, 0x10, 4), 0x10, 0x2000, 1, 2 | 1 << 24,
+    ]  # fmt: skip
+    p.cpu.write(0x4800_2000, struct.pack(f"<{len(words)}I", *words))
+    memory = gfx.gpu_memory(p)
+    memory.map(1, 0x10_0000_0000, 0x1000, memory.create(0x4800_2000, 0x1000), 0)
+    entries = Entry(0x10_0000_0000, len(words), False, False).pack().to_bytes(8, "little")
+    arg = struct.pack("<QIIII", 0, 1, 0x6, 0, 0)
+    p.cpu.write(0x4800_0000, arg)
+    p.cpu.write(0x4800_0100, entries)
+    msg = ipc.build(
+        type=4,
+        data=struct.pack("<IIII", ipc.CMIF_IN, 0, 11, 0) + struct.pack("<II", fd, request(3, "H", 27, 0x18)),
+        statics=[ipc.Buffer(0x4800_0000, len(arg), 0), ipc.Buffer(0x4800_0100, len(entries), 1)],
+        receive_list=[ipc.Buffer(0x4800_1000, 0x18)],
+    )
+    text, _ = send(p, session, msg)
+    assert struct.unpack("<I", p.cpu.read(0x4800_2800, 4))[0] == 2
+    assert "releases 3D 0x1000000800 <- 0x2, host 0x1000002000 <- 0x1 (not mapped)" in text
+
+
+def test_gpu_memory_writes_across_mappings_or_not_at_all(driver):
+    p, _ = driver
+    memory = gfx.gpu_memory(p)
+    memory.map(1, 0x10_0000_0000, 0x1000, memory.create(0x4800_2000, 0x1000), 0)
+    memory.map(1, 0x10_0000_1000, 0x1000, memory.create(0x4800_3000, 0x1000), 0)
+    assert memory.write(p.cpu, 0x10_0000_0FFC, b"abcdefgh")
+    assert p.cpu.read(0x4800_2FFC, 4) == b"abcd" and p.cpu.read(0x4800_3000, 4) == b"efgh"
+    assert not memory.write(p.cpu, 0x10_0000_1FFC, b"12345678")  # runs past the second mapping
+    assert p.cpu.read(0x4800_3FFC, 4) == bytes(4)
+    assert memory.read(p.cpu, 0x10_0000_0FFC, 8) == b"abcdefgh"

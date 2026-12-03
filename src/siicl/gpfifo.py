@@ -167,3 +167,97 @@ def read_segments(entries: list[Entry], read: Callable[[int, int], bytes | None]
     for entry in entries:
         data = read(entry.address, entry.words * 4)
         yield entry, None if data is None else list(struct.unpack(f"<{entry.words}I", data))
+
+
+@dataclass(frozen=True)
+class Release:
+    """Bytes the GPU writes to memory when a semaphore is released: the payload, alone or with a timestamp."""
+
+    address: int  # GPU address
+    data: bytes
+    source: str  # the class that released it
+
+    def __str__(self) -> str:
+        size = "" if len(self.data) == 4 else f" ({len(self.data)} bytes)"
+        return f"{self.source} {self.address:#x} <- {int.from_bytes(self.data[:4], 'little'):#x}{size}"
+
+
+# Semaphore methods, from NVIDIA's open class headers. The host class: SEMAPHOREA-D (the address's
+# upper 8 bits, its lower 32 bits, the payload, the operation) and the newer SEM_ADDR_LO..SEM_EXECUTE.
+HOST_SEMAPHORE_A, HOST_SEMAPHORE_B, HOST_SEMAPHORE_C, HOST_SEMAPHORE_D = 0x10, 0x14, 0x18, 0x1C
+HOST_SEM_ADDR_LO, HOST_SEM_ADDR_HI, HOST_SEM_PAYLOAD_LO, HOST_SEM_PAYLOAD_HI, HOST_SEM_EXECUTE = (
+    0x5C, 0x60, 0x64, 0x68, 0x6C,
+)  # fmt: skip
+# The 3D class's report semaphore and the copy engine's semaphore, released by LAUNCH_DMA.
+REPORT_SEMAPHORE_A, REPORT_SEMAPHORE_B, REPORT_SEMAPHORE_C, REPORT_SEMAPHORE_D = 0x1B00, 0x1B04, 0x1B08, 0x1B0C
+DMA_SEMAPHORE_A, DMA_SEMAPHORE_B, DMA_SEMAPHORE_PAYLOAD, DMA_LAUNCH = 0x240, 0x244, 0x248, 0x300
+THREE_D, DMA = 0xC797, 0xC7B5
+
+
+@dataclass
+class Semaphores:
+    """Follows a channel's method writes and returns the semaphore releases among them, so that siicl,
+    which draws nothing yet, can still write the values the game waits for. Acquires return nothing:
+    siicl's earlier work has always finished. timestamp() gives the GPU time in nanoseconds."""
+
+    decoder: Decoder
+    timestamp: Callable[[], int] = lambda: 0
+    registers: dict[tuple[int | None, int], int] = field(default_factory=dict)  # (class, method) -> value
+    skipped: Counter = field(default_factory=Counter)  # operations siicl does not perform -> times
+
+    def run(self, words: list[int] | tuple[int, ...]) -> Iterator[Release]:
+        for write in self.decoder.decode(words):
+            klass = self.decoder.target(write.subchannel, write.method)
+            self.registers[(klass, write.method)] = write.value
+            release = self._execute(klass, write.method, write.value)
+            if release is not None:
+                yield release
+
+    def _get(self, klass: int | None, method: int) -> int:
+        return self.registers.get((klass, method), 0)
+
+    def _address(self, klass: int | None, upper: int, lower: int) -> int:
+        return (self._get(klass, upper) & 0xFF) << 32 | self._get(klass, lower) & 0xFFFF_FFFC
+
+    def _four_words(self, payload: int) -> bytes:
+        return struct.pack("<IIQ", payload & 0xFFFF_FFFF, 0, self.timestamp() & 0xFFFF_FFFF_FFFF_FFFF)
+
+    def _execute(self, klass: int | None, method: int, value: int) -> Release | None:
+        if klass is None and method == HOST_SEMAPHORE_D:
+            operation = value & 0x1F
+            if operation != 2:  # not RELEASE
+                if operation not in (1, 4, 8):  # acquires
+                    self.skipped[f"host semaphore operation {operation:#x}"] += 1
+                return None
+            payload = self._get(None, HOST_SEMAPHORE_C)
+            data = struct.pack("<I", payload) if value >> 24 & 1 else self._four_words(payload)
+            return Release(self._address(None, HOST_SEMAPHORE_A, HOST_SEMAPHORE_B), data, "host")
+        if klass is None and method == HOST_SEM_EXECUTE:
+            operation = value & 7
+            if operation != 1:  # not RELEASE
+                if operation == 6:
+                    self.skipped["host semaphore reduction"] += 1
+                return None
+            payload = self._get(None, HOST_SEM_PAYLOAD_LO) | self._get(None, HOST_SEM_PAYLOAD_HI) << 32
+            data = struct.pack("<Q", payload) if value >> 24 & 1 else struct.pack("<I", payload & 0xFFFF_FFFF)
+            if value >> 25 & 1:  # with a timestamp, in a 16-byte structure
+                data = data.ljust(8, b"\0") + struct.pack("<Q", self.timestamp())
+            return Release(self._address(None, HOST_SEM_ADDR_HI, HOST_SEM_ADDR_LO), data, "host")
+        if klass == THREE_D and method == REPORT_SEMAPHORE_D:
+            operation = value & 3  # 0 RELEASE, 1 ACQUIRE, 2 REPORT_ONLY, 3 TRAP
+            if operation in (1, 3):
+                return None
+            payload = self._get(klass, REPORT_SEMAPHORE_C)
+            if operation == 2 and value >> 23 & 0x1F:  # a counter siicl does not keep: it reads zero
+                self.skipped[f"3D report {value >> 23 & 0x1F}"] += 1
+                payload = 0
+            data = struct.pack("<I", payload) if value >> 28 & 1 else self._four_words(payload)
+            return Release(self._address(klass, REPORT_SEMAPHORE_A, REPORT_SEMAPHORE_B), data, "3D")
+        if klass == DMA and method == DMA_LAUNCH:
+            kind = value >> 3 & 3  # 0 none, 1 release one word, 2 release four words
+            if kind == 0:
+                return None
+            payload = self._get(klass, DMA_SEMAPHORE_PAYLOAD)
+            data = struct.pack("<I", payload) if kind == 1 else self._four_words(payload)
+            return Release(self._address(klass, DMA_SEMAPHORE_A, DMA_SEMAPHORE_B), data, "DMA")
+        return None
