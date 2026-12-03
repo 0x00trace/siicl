@@ -605,6 +605,7 @@ fn check(options: &Options) -> Result<bool, String> {
                 rust_dir.display()
             ));
         }
+        outside_repo(&rust_dir)?;
     }
     for line in manifest.lines() {
         let Some(case) = Case::parse(line) else {
@@ -624,7 +625,12 @@ fn check(options: &Options) -> Result<bool, String> {
             programs.insert(case.program, bytes);
         }
         let code = &programs[case.program];
-        let expected_spirv = fs::read(dir.join("expected").join(format!("{}.spv", case.n))).ok();
+        let expected_path = dir.join("expected").join(format!("{}.spv", case.n));
+        let expected_spirv = match fs::read(&expected_path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(format!("{}: {err}", expected_path.display())),
+        };
         let rust = run(&case, code)?;
         let difference = first_difference(&rust, case.expected, expected_spirv.as_deref());
 

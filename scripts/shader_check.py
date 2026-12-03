@@ -152,7 +152,10 @@ def main(argv: list[str] | None = None) -> int:
         if paths.is_link(folder):
             print(f"shader_check: {folder} is a link; it writes only to a folder of its own", file=sys.stderr)
             return 2
+        paths.ensure_outside_repo(folder)
         folder.mkdir(parents=True, exist_ok=True)
+    # The manifest goes last: until it does, no old one pairs its cases with the new modules.
+    (out / "manifest.tsv").unlink(missing_ok=True)
 
     reader = vzip.VzipReader.open(args.nup)
     binaries = []
