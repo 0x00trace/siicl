@@ -75,10 +75,11 @@ fn instruction_words(bytes: &[u8; INSTRUCTION_SIZE]) -> (u64, u64) {
     )
 }
 
-/// Decodes every instruction of `code`, as Python's list of `sass.decode(*struct.unpack_from("<QQ",
-/// code, i), i)` over `range(0, len(code), 16)` does: a partial last instruction is
+/// Decodes every instruction of `code`, a program without its header, as Python's list of
+/// `sass.decode(*struct.unpack_from("<QQ", code, i), i)` over `range(0, len(code), 16)` does (in
+/// `translate_compute`, and `decode` of `scripts/shader_check.py`): a partial last instruction is
 /// `struct.error`, whose class name is `error`.
-fn decode_all(code: &[u8]) -> Result<Vec<Instruction>> {
+pub fn decode_all(code: &[u8]) -> Result<Vec<Instruction>> {
     let (whole, rest) = code.as_chunks::<INSTRUCTION_SIZE>();
     let mut instructions = Vec::with_capacity(whole.len());
     for (n, bytes) in whole.iter().enumerate() {
