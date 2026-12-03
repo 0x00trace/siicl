@@ -584,11 +584,18 @@ def stencil_program(lane=0):
 STENCIL_PROGRAM = stencil_program()
 
 
-@pytest.mark.parametrize(("lane", "compare"), [(0, False), (0, True), (1, False)], ids=["x", "x-compare", "y"])
-def test_the_stencil_of_a_depth_stencil_surface_is_sampled_as_an_unsigned_integer(drawer, tmp_path, lane, compare):
+@pytest.mark.parametrize(
+    ("lane", "compare", "border"),
+    [(0, False, False), (0, True, False), (0, False, True), (1, False, False)],
+    ids=["x", "x-compare", "x-border", "y"],
+)
+def test_the_stencil_of_a_depth_stencil_surface_is_sampled_as_an_unsigned_integer(
+    drawer, tmp_path, monkeypatch, lane, compare, border
+):
     """A header of the D32 float and S8 layout whose swizzle names its UINT component, in any lane,
     samples the stencil a clear wrote, as an integer the program converts to a colour. A sampler
-    that compares changes nothing: the program's sample doesn't compare."""
+    that compares changes nothing: the program's sample doesn't compare. The border colour of a
+    stencil view is integers, as the sampler's border words are then."""
     renderer = drawer
     if not renderer.gpu.format_features(s.VK_D32_SFLOAT_S8_UINT):
         pytest.skip(f"{renderer.gpu.name} has no D32_SFLOAT_S8_UINT")
@@ -601,6 +608,9 @@ def test_the_stencil_of_a_depth_stencil_surface_is_sampled_as_an_unsigned_intege
     types = (s.FLOAT, s.UINT, s.UNORM, s.UNORM)
     if compare:  # a depth comparison that never passes
         memory[TSC + 32 * 5 - MEMORY : TSC + 32 * 5 + 4 - MEMORY] = struct.pack("<I", 2 | 2 << 3 | 2 << 6 | 1 << 9)
+    if border:  # clamped to a border of integer opaque white
+        memory[TSC + 32 * 5 - MEMORY : TSC + 32 * 5 + 4 - MEMORY] = struct.pack("<I", 3 | 3 << 3 | 3 << 6)
+        memory[TSC + 32 * 5 + 16 - MEMORY : TSC + 32 * 5 + 32 - MEMORY] = struct.pack("<4I", 1, 1, 1, 1)
     header = texture_header(source, 64, 32, 0, swizzle, fmt=0x05, types=types)
     memory[TIC + 32 * 3 - MEMORY : TIC + 32 * 4 - MEMORY] = header
     stencil_clear = [
@@ -610,8 +620,15 @@ def test_the_stencil_of_a_depth_stencil_surface_is_sampled_as_an_unsigned_intege
         write(THREE_D, gpu.CLEAR_SURFACE, 0x2),
     ]
     backend = gpuvk.VulkanBackend(renderer, frames_dir=tmp_path, max_frames=1, read=read)
+    bound, texture_bindings = [], backend.texture_bindings
+    monkeypatch.setattr(
+        backend, "texture_bindings", lambda *args: bound.append(found := texture_bindings(*args)) or found
+    )
     executor = run(backend, *stencil_clear, *black_clear(), *quad_state(), *texture_state(), *indexed_quad())
     assert backend.counts == {"clears": 2, "draws": 1}, backend.summary()
+    [(_, how, _, _, stencil)] = bound[0].values()
+    assert stencil and how.compare is None
+    assert how.border == (vkdraw.BORDER_INT_OPAQUE_WHITE if border else vkdraw.BORDER_INT_TRANSPARENT_BLACK)
     assert backend.texture_counts == {"rendered surfaces sampled": 1}
     assert backend.shader_counts["pixel programs translated, sampling textures, integer texture variant"] == 1
     executor.present(1, 64, 32, [gpuvk.window_image(ADDRESS, 64, 32)])
@@ -624,34 +641,24 @@ def test_the_stencil_of_a_depth_stencil_surface_is_sampled_as_an_unsigned_intege
 Z24S8_WORD, S8Z24_WORD = 0x3F1234 << 8 | 0x80, 0x80 << 24 | 0x3F1234  # depth 0x3F1234, stencil 0x80
 
 
-@pytest.mark.parametrize(
-    ("fmt", "word", "types", "swizzle", "colour"),
-    [
-        (
-            0x29,
-            Z24S8_WORD,
-            (s.UINT, s.UNORM),
-            (s.SOURCE_R, s.SOURCE_ZERO, s.SOURCE_ZERO, s.SOURCE_ONE_INT),
-            (0x80, 0, 0),
-        ),
-        (0x29, Z24S8_WORD, (s.UINT, s.UNORM), (s.SOURCE_G, s.SOURCE_G, s.SOURCE_G, s.SOURCE_ONE_FLOAT), (0x3F,) * 3),
-        (
-            0x2B,
-            S8Z24_WORD,
-            (s.UNORM, s.UINT),
-            (s.SOURCE_R, s.SOURCE_G, s.SOURCE_ZERO, s.SOURCE_ONE_FLOAT),
-            (0x3F, 0, 0),
-        ),
-    ],
-    ids=["z24s8-stencil", "z24s8-depth", "s8z24-depth-then-stencil"],
-)
-def test_a_depth_stencil_texture_in_guest_memory_samples_the_aspect_its_swizzle_names_first(
+D24_CASES = {  # format, word, types of R and G, swizzle, colour
+    "z24s8-stencil": (0x29, Z24S8_WORD, (s.UINT, s.UNORM), (s.SOURCE_R, 0, 0, s.SOURCE_ONE_INT), (0x80, 0, 0)),
+    "z24s8-depth": (0x29, Z24S8_WORD, (s.UINT, s.UNORM), (s.SOURCE_G,) * 3 + (s.SOURCE_ONE_FLOAT,), (0x3F,) * 3),
+    "s8z24-depth-then-stencil": (0x2B, S8Z24_WORD, (s.UNORM, s.UINT), (s.SOURCE_R, s.SOURCE_G, 0, s.SOURCE_ONE_FLOAT),
+                                 (0x3F, 0, 0)),
+    "s8z24-stencil-then-depth": (0x2B, S8Z24_WORD, (s.UNORM, s.UINT), (s.SOURCE_G, s.SOURCE_R, 0, s.SOURCE_ONE_FLOAT),
+                                 (0, 0x3F, 0)),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize(("fmt", "word", "types", "swizzle", "colour"), D24_CASES.values(), ids=D24_CASES.keys())
+def test_a_depth_stencil_texture_in_guest_memory_samples_the_aspect_its_swizzle_names(
     drawer, tmp_path, fmt, word, types, swizzle, colour
 ):
     """Z24S8 keeps the stencil in the low byte of each word and the depth in the 24 bits above it,
-    the other way round from S8Z24 and D24_UNORM_S8_UINT. A header samples the aspect its swizzle
-    names first: the stencil (the UINT component) as an integer, or the depth, which reads zero in
-    the lanes that name the stencil."""
+    the other way round from S8Z24 and D24_UNORM_S8_UINT. A header whose swizzle names the stencil
+    (the UINT component) and not the depth samples the stencil, as an integer; one that names the
+    depth samples it, and reads zero in the lanes that name the stencil."""
     renderer = drawer
     if not renderer.gpu.format_features(s.VK_D24_UNORM_S8_UINT):
         pytest.skip(f"{renderer.gpu.name} has no D24_UNORM_S8_UINT")
@@ -670,6 +677,23 @@ def test_a_depth_stencil_texture_in_guest_memory_samples_the_aspect_its_swizzle_
     black, inside = bytes((0, 0, 0, 255)), bytes((*colour, 255))
     rows = [black * 64] * 8 + [black * 16 + inside * 32 + black * 16] * 16 + [black * 64] * 8
     assert (tmp_path / "frame-0001.png").read_bytes() == png.encode(64, 32, b"".join(rows))
+
+
+def test_a_texture_read_in_the_other_d24_byte_order_is_uploaded_again(renderer):
+    """Z24S8 and S8Z24 headers of the same memory give the same image, which holds the bytes of the
+    header uploaded last, in its byte order: a bind of the other uploads them again."""
+    if not renderer.gpu.format_features(s.VK_D24_UNORM_S8_UINT):
+        pytest.skip(f"{renderer.gpu.name} has no D24_UNORM_S8_UINT")
+    _, read = texture_memory()
+    backend = gpuvk.VulkanBackend(renderer, read=read)
+    binding = translate.Binding(1, "texture", bank=2, offset=0x20, dim="2D")
+    z24s8 = texture_header(TEXEL, 16, 16, 1, (s.SOURCE_G,) * 3 + (s.SOURCE_ONE_FLOAT,), fmt=0x29,
+                           types=(s.UINT, s.UNORM, s.UNORM, s.UNORM))  # fmt: skip
+    s8z24 = texture_header(TEXEL, 16, 16, 1, (s.SOURCE_R,) * 3 + (s.SOURCE_ONE_FLOAT,), fmt=0x2B,
+                           types=(s.UNORM, s.UINT, s.UNORM, s.UNORM))  # fmt: skip
+    for raw in (z24s8, s8z24, z24s8, z24s8):
+        assert not isinstance(backend._texture(raw, binding), str)
+    assert sum(n for text, n in backend.texture_counts.items() if text.startswith("uploads of ")) == 3
 
 
 def test_a_texture_over_the_size_limit_skips_its_draws_and_is_named_in_the_summary(drawer, monkeypatch):

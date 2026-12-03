@@ -115,6 +115,7 @@ class Texture:
     desc: SurfaceDesc
     crc: int
     epoch: int  # the present count when the bytes were last compared
+    repacked: bool = False  # Z24S8 bytes, uploaded in the other byte order (_stencil_above)
 
 
 _INDEX_TYPES = {1: "B", 2: "H", 4: "I"}
@@ -368,6 +369,16 @@ def sampler(desc: surfaces.SamplerDesc, note: Callable[[str], None] = lambda tex
         compare=desc.compare_func if desc.depth_compare else None,
         border=border,
     )
+
+
+def _integer_border(raw_tsc: bytes) -> int:
+    """The Vulkan border colour of a sampler pool entry for a view of integers, such as a stencil:
+    the entry's border words are integers then, and the nearest of transparent black, opaque black
+    and opaque white is taken."""
+    r, g, b, a = struct.unpack_from("<4I", raw_tsc, 16)
+    if r or g or b:
+        return vkdraw.BORDER_INT_OPAQUE_WHITE
+    return vkdraw.BORDER_INT_OPAQUE_BLACK if a else vkdraw.BORDER_INT_TRANSPARENT_BLACK
 
 
 def _stencil_above(data: bytes) -> bytes:
@@ -763,11 +774,10 @@ class VulkanBackend:
                     return found
                 desc, components, stencil = found
                 how = sampler(surfaces.SamplerDesc.parse(raw_tsc), self.note)
-                if stencil:  # integers are not filtered, and their border colours are integers
-                    border = how.border | 1 if how.border <= vkdraw.BORDER_INT_OPAQUE_WHITE else how.border
+                if stencil:  # integers are not filtered or compared, and their border colours are integers
                     nearest = vkdraw.FILTER_NEAREST
                     how = replace(how, mag_filter=nearest, min_filter=nearest, mipmap=vkdraw.MIPMAP_NEAREST,
-                                  border=border, compare=None)  # fmt: skip
+                                  border=_integer_border(raw_tsc), compare=None)  # fmt: skip
                 textures[number, b.binding] = (desc, how, components, _VIEW[b.dim], stencil)
 
         return textures
@@ -777,9 +787,10 @@ class VulkanBackend:
         uploaded when guest memory has changed, or why a draw that samples it is skipped.
 
         A depth-stencil format's depth and stencil are its components R and G, the stencil the one of
-        type UINT. A header samples the aspect whose component its swizzle names first, in lane order
-        (siicl doesn't know which lanes a program reads). The view of either aspect holds it in R: the
-        sources naming that aspect's component read R, and the ones naming the other's read zero."""
+        type UINT. A header whose swizzle names the stencil and not the depth samples the stencil; one
+        that names the depth samples the depth (siicl doesn't know which lanes a program reads). The
+        view of either aspect holds it in R: the sources naming that aspect's component read R, and
+        the ones naming the other's read zero."""
         header = surfaces.TextureHeader.parse(raw)
         if header.format is None:
             self.texture_counts[f"unknown format {header.components:#x}/{header.data_types[0]}"] += 1
@@ -794,8 +805,7 @@ class VulkanBackend:
         stencil = False
         if header.format.vk in _STENCIL_FORMATS:
             unsigned = {source: header.data_types[source - 2] == surfaces.UINT for source in (2, 3)}  # R, G
-            named = [source for source in header.swizzle if source in unsigned]
-            stencil = bool(named) and unsigned[named[0]]
+            stencil = {unsigned[source] for source in header.swizzle if source in unsigned} == {True}
             if stencil and binding.shadow:
                 self.note("a depth comparison with a stencil texture")
                 return "draws skipped: depth comparison of a stencil texture"
@@ -857,7 +867,8 @@ class VulkanBackend:
         if texture is not None and texture.crc == crc:
             texture.epoch = self.epoch
             return texture.desc, components, stencil
-        if header.components == _Z24S8:
+        repacked = header.components == _Z24S8
+        if repacked:
             data = _stencil_above(data)
         cpu_desc = desc.with_address(cpu)
         try:
@@ -870,7 +881,12 @@ class VulkanBackend:
             self.texture_counts[f"uploads failed: {desc.format.name}: {err}"] += 1
             return "draws skipped: texture upload failed"
         self.texture_counts[f"uploads of {desc.format.name}"] += 1
-        self.textures[key] = Texture(cpu_desc, crc, self.epoch)
+        image = self.renderer.key(cpu_desc)  # a header of the other byte order no longer has its bytes there
+        for other in [
+            k for k, t in self.textures.items() if t.repacked != repacked and self.renderer.key(t.desc) == image
+        ]:
+            del self.textures[other]
+        self.textures[key] = Texture(cpu_desc, crc, self.epoch, repacked)
         if self.trace is not None:
             self.trace.dump(cpu_desc, "texture")
         return cpu_desc, components, stencil
