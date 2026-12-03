@@ -4,8 +4,9 @@ the Rust port's example `shader_check` (crates/siicl-shader/examples/shader_chec
 
     uv run python scripts/shader_check.py <file.nup> [--out DIR] [--limit N] [--jobs N]
 
-The output is taken from a game dump, so it goes to ~/.cache/siicl/shader-check by default and never
-inside the repository (see CLAUDE.md):
+The output is taken from a game dump, so it goes to shader-check in siicl's cache folder by default
+(paths.cache_dir(): %LOCALAPPDATA%\\siicl on Windows, $XDG_CACHE_HOME/siicl or ~/.cache/siicl elsewhere)
+and never inside the repository (see CLAUDE.md):
 
     programs/<sha1>.bin   the bytes a case passes to the translator
     expected/<n>.spv      the SPIR-V of case n, when it has one
@@ -13,14 +14,16 @@ inside the repository (see CLAUDE.md):
 
 The calls are the runtime's (siicl.gpuvk):
 
-    graphics KIND CLIP    translate_program(program, KIND, CLIP), the program a header and its code
+    graphics KIND CLIP    translate_program(program, KIND, CLIP, constants), the program a header and its code
     compute               translate_compute(code, a launch of the program's own shape)
     compute-info          translate.translate(code, the program's ComputeInfo with its constants)
     scaled                scaled_copy_shape(code)
 
 The options of a compute case are the program's launch shape, `X,Y,Z SHARED REGISTERS`: its workgroup
 size, its bytes of shared memory and its registers; a compute-info case adds its constants in hex, or
-`-` for none. The other calls have none: `-`.
+`-` for none. The options of a graphics case are the constant data it passes in hex, or `-` for none:
+as the runtime does, a program with BRX gets its constant data, where the compiler puts the jump tables
+(see graphics_constants), and the others none. The scaled call has none: `-`.
 
 The result is the metadata as text: `error=...` with the error's text, or the bindings and what else the
 call returns (see `describe`).
@@ -80,6 +83,17 @@ def decode(code: bytes) -> list[sass.Instruction]:
     return [sass.decode(*struct.unpack_from("<QQ", code, i), i) for i in range(0, len(code), size)]
 
 
+def graphics_constants(binary: bytes, sh: nvshader.ShaderBinary) -> bytes:
+    """A vertex or pixel program's constant data (docs/shader-format.md), or b"" when it is not inside the
+    code: its size is the word at 0x3C of the control section, and its offset the word at 0x40, counted
+    from the start of the code section, program header included."""
+    if len(sh.control) < 0x44:
+        return b""
+    size, offset = struct.unpack_from("<II", sh.control, 0x3C)
+    section = binary[nvshader.HEADER_SIZE : nvshader.HEADER_SIZE + nvshader.SPH_SIZE] + sh.code
+    return section[offset : offset + size] if offset + size <= len(section) else b""
+
+
 def cases(binary: bytes) -> tuple[str, list[tuple[str, bytes, str, bytes | None, str]]]:
     """The cases of one shader binary: (call, program, options, SPIR-V, result) for each, after the
     program's stage, or a reason it has none in place of the stage."""
@@ -115,9 +129,13 @@ def cases(binary: bytes) -> tuple[str, list[tuple[str, bytes, str, bytes | None,
                 clips.append(CLIP_SUBSET)
         except Exception:  # noqa: BLE001, S110 - translate_program reports the header
             pass
+    # The runtime passes a program with BRX its constant buffer 1, which holds its jump tables.
+    constants = graphics_constants(binary, sh) if gpuvk._has_brx(data) else b""
     for clip in clips:
-        shader = gpuvk.translate_program(data, kind, clip)
-        out.append((f"graphics {kind} {clip:#04x}", data, "-", shader.spirv or None, describe(shader)))
+        shader = gpuvk.translate_program(data, kind, clip, constants)
+        out.append(
+            (f"graphics {kind} {clip:#04x}", data, constants.hex() or "-", shader.spirv or None, describe(shader))
+        )
     return sh.stage, out
 
 
@@ -133,9 +151,12 @@ def main(argv: list[str] | None = None) -> int:
     (out / "expected").mkdir(exist_ok=True)
 
     reader = vzip.VzipReader.open(args.nup)
-    binaries = [reader.read(e) for e in reader.unique_data() if reader.head(e, 4) == nvshader.MAGIC_BYTES]
-    if args.limit:
-        binaries = binaries[: args.limit]
+    binaries = []
+    for entry in reader.unique_data():
+        if args.limit and len(binaries) == args.limit:
+            break
+        if reader.head(entry, 4) == nvshader.MAGIC_BYTES:
+            binaries.append(reader.read(entry))
     stages: Counter[str] = Counter()
     calls: Counter[str] = Counter()
     lines = []
@@ -149,6 +170,9 @@ def main(argv: list[str] | None = None) -> int:
                     (out / "programs" / name).write_bytes(program)
                 if spv is not None:
                     (out / "expected" / f"{n}.spv").write_bytes(spv)
+                else:
+                    # A module left by an earlier run would be read as this case's.
+                    (out / "expected" / f"{n}.spv").unlink(missing_ok=True)
                 lines.append(f"{n}\t{call}\t{name}\t{options}\t{result}\n")
                 calls[f"{call.split()[0]} {'ok' if not result.startswith('error=') else 'error'}"] += 1
     (out / "manifest.tsv").write_text("".join(lines), encoding="utf-8")

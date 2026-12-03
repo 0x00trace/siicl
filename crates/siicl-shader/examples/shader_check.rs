@@ -1,7 +1,8 @@
 //! Checks the Rust translator against the Python reference on the cases that
 //! `scripts/shader_check.py` writes from the shader programs of a dump.
 //!
-//! The folder, by default `~/.cache/siicl/shader-check` (found through `HOME` or `USERPROFILE`),
+//! The folder, by default `shader-check` in siicl's cache folder as the script finds it
+//! (`%LOCALAPPDATA%\siicl` on Windows, `$XDG_CACHE_HOME/siicl` or `~/.cache/siicl` elsewhere),
 //! holds `manifest.tsv` with one case per line (`n`, call, program, options and Python's result),
 //! the programs as `programs/<sha1>.bin` and Python's SPIR-V as `expected/<n>.spv`. For each case
 //! the example makes the same call through this crate, writes the result as the same text, and
@@ -14,7 +15,9 @@
 //! (its workgroup size, its bytes of shared memory and its register count), which become the
 //! `Launch` of `translate_compute`. A `compute-info` case adds the program's constants in hex, or
 //! `-` for none, and the five fields become its `ComputeInfo`. A compute case without such options
-//! stops the check: the manifest is from an older script.
+//! stops the check: the manifest is from an older script. The options of a `graphics` case are the
+//! program's constant data in hex, the jump tables the runtime passes to a program with `BRX`, or `-`
+//! for none.
 //!
 //! ```text
 //! cargo run --release --example shader_check -- [DIR] [--call NAME] [--only N] [--validate] [--write]
@@ -87,15 +90,7 @@ fn options() -> Result<Options, String> {
     }
     let dir = match dir {
         Some(dir) => dir,
-        None => {
-            let home = env::var_os("HOME")
-                .or_else(|| env::var_os("USERPROFILE"))
-                .ok_or("neither HOME nor USERPROFILE is set: name the folder")?;
-            Path::new(&home)
-                .join(".cache")
-                .join("siicl")
-                .join("shader-check")
-        }
+        None => cache_dir()?.join("shader-check"),
     };
     Ok(Options {
         dir: outside_repo(&dir)?,
@@ -106,11 +101,49 @@ fn options() -> Result<Options, String> {
     })
 }
 
-/// The folder, resolved, unless it is inside the repository this example is built from.
+/// siicl's cache folder, as `paths.cache_dir()` finds it: `%LOCALAPPDATA%\siicl` on Windows,
+/// `$XDG_CACHE_HOME/siicl` or `~/.cache/siicl` elsewhere.
+fn cache_dir() -> Result<PathBuf, String> {
+    let (var, home, under) = if cfg!(windows) {
+        (
+            "LOCALAPPDATA",
+            "USERPROFILE",
+            ["AppData", "Local"].as_slice(),
+        )
+    } else {
+        ("XDG_CACHE_HOME", "HOME", [".cache"].as_slice())
+    };
+    let base = match env::var_os(var).filter(|v| !v.is_empty()) {
+        Some(base) => PathBuf::from(base),
+        None => {
+            let home = env::var_os(home)
+                .ok_or(format!("neither {var} nor {home} is set: name the folder"))?;
+            under
+                .iter()
+                .fold(PathBuf::from(home), |path, part| path.join(part))
+        }
+    };
+    Ok(base.join("siicl"))
+}
+
+/// The siicl source tree this example is built from, as `paths.project_root()` finds it: the
+/// first folder above it whose `pyproject.toml` names the project siicl. It needs no `.git`, so it
+/// finds the copy that `scripts/windows.sh` makes too.
+fn project_root() -> Option<PathBuf> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .find_map(|dir| {
+            let pyproject = fs::read(dir.join("pyproject.toml")).ok()?;
+            String::from_utf8_lossy(&pyproject)
+                .contains("name = \"siicl\"")
+                .then(|| dir.to_path_buf())
+        })
+}
+
+/// The folder, resolved, unless it is inside the source tree this example is built from.
 fn outside_repo(dir: &Path) -> Result<PathBuf, String> {
     let resolved = fs::canonicalize(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
-    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    if let Some(root) = crate_dir.ancestors().find(|p| p.join(".git").exists())
+    if let Some(root) = project_root()
         && let Ok(root) = fs::canonicalize(root)
         && resolved.starts_with(&root)
     {
@@ -334,7 +367,9 @@ fn run(case: &Case, code: &[u8]) -> Result<Outcome, String> {
                 .next()
                 .and_then(|c| u32::from_str_radix(c.trim_start_matches("0x"), 16).ok())
                 .unwrap_or(0xFF);
-            match program::translate_program(code, kind, clip, &[]) {
+            let constants = hex_bytes(case.options)
+                .ok_or_else(|| bad_options(case, "the program's constant data in hex, or `-`"))?;
+            match program::translate_program(code, kind, clip, &constants) {
                 Ok(result) => shader(result),
                 // Python raises here, and the script would stop: no manifest has such a line.
                 Err(err) => Outcome {
@@ -502,9 +537,20 @@ fn first_difference(
         (Some(_), None) => return Some(("spirv: only python has one".to_owned(), String::new())),
         (None, _) => return Some(("spirv: only rust has one".to_owned(), String::new())),
     };
-    let python: Vec<u32> = words(python).collect();
-    let ours: Vec<u32> = words(ours).collect();
-    let (i, p, r) = first_word_difference(&python, &ours)?;
+    let (python_bytes, ours_bytes) = (python, ours);
+    let python: Vec<u32> = words(python_bytes).collect();
+    let ours: Vec<u32> = words(ours_bytes).collect();
+    let Some((i, p, r)) = first_word_difference(&python, &ours) else {
+        // The words agree, so the bytes differ after the last whole word.
+        return Some((
+            "spirv: length".to_owned(),
+            format!(
+                "python {} bytes, rust {} bytes",
+                python_bytes.len(),
+                ours_bytes.len()
+            ),
+        ));
+    };
     let detail = format!("word {i}: python {p:#010x?} rust {r:#010x?}");
     let group = if i < HEADER_WORDS {
         format!("spirv: header word {i}")
