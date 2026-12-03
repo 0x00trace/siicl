@@ -216,6 +216,15 @@ class AudioDeviceManagerSession(Service):
         call.note(f"{name}, stream {stream}, functionality {functionality}")
         return 0
 
+    @command(800)
+    def DetachStream(self, call: Call) -> int:
+        """Undoes AttachStream for a stream number (and a value, the functionality). The reply is the
+        result alone; siicl forgets the attachment."""
+        stream, value = call.args("II")
+        name = self.attached.pop(stream, None)
+        call.note(f"stream {stream}, value {value}" + ("" if name is None else f", was on {name}"))
+        return 0
+
     PROFILE_LATENCY = 0x218  # u64 nanoseconds of audio the device buffers at least
     PROFILE_ENDPOINT = 0x220  # u32 the SDK passes to the system mixer when it creates a stream; never zero
 
@@ -282,6 +291,22 @@ class SystemMixerStream(Service):
         gain, ramp = call.args("f4xQ")
         self.gain = gain
         call.note(f"{gain}, over {ramp} ns")
+        return 0
+
+    @command(8)
+    def ReleaseStreamDataEvent(self, call: Call) -> int:
+        """Tells the system mixer the SDK is done with the data event (sysmix::ReleaseStreamDataEvent,
+        reached from OutputStreamImpl::Close). The request is empty and the answer the result alone."""
+        return 0
+
+    @command(11)
+    def PurgeStream(self, call: Call) -> int:
+        """Drops up to a frame count of the samples the stream holds but has not played (the SDK's
+        sysmix::PurgeStream, which OutputStreamImpl::Stop calls with 0) and answers how many it dropped.
+        siicl discards what the game writes, so it holds none: the answer is 0."""
+        (frames,) = call.args("i")
+        call.note(f"{frames} frames")
+        call.push("i", 0)
         return 0
 
     @command(7)

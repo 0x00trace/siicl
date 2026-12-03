@@ -122,6 +122,10 @@ def test_auddmg_u_accepts_every_stream_format_and_reports_a_profile_without_late
     assert response(msg)[0] == 0
     assert text.endswith("AttachStream(AudioBuiltInSpeakerOutput, stream 3, functionality 1)")
     assert manager.obj.attached == {3: audio.AudioDevice.OUTPUT.decode()}
+    text, msg = send(p, manager, cmif(800, struct.pack("<II", 3, 1)))
+    assert response(msg)[0] == 0
+    assert text.endswith("DetachStream(stream 3, value 1, was on AudioBuiltInSpeakerOutput)")
+    assert manager.obj.attached == {}
 
 
 def test_audsmx_u_opens_an_output_stream_whose_data_event_is_signaled():
@@ -144,3 +148,9 @@ def test_audsmx_u_opens_an_output_stream_whose_data_event_is_signaled():
     _, msg = send(p, stream, cmif(7, struct.pack("<Ii", 2, 0x600)))
     event = p.handles.get(msg.copy_handles[0])
     assert isinstance(event, ReadableEvent) and event.signaled
+    text, msg = send(p, stream, cmif(11, struct.pack("<i", 0)))
+    result, payload, _ = response(msg, payload_size=4)
+    assert result == 0 and payload[:4] == bytes(4)
+    assert text.endswith("PurgeStream(0 frames)")
+    _, msg = send(p, stream, cmif(8))
+    assert response(msg)[0] == 0
