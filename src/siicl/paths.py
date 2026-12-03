@@ -16,13 +16,21 @@ class OutputPathError(ValueError):
     pass
 
 
+def is_checkout(folder: Path) -> bool:
+    """Whether folder is a SIICL source tree, a clone, worktree or copy: its pyproject.toml names siicl.
+    One it has but can't read counts, so that output stays out of a folder it can't tell."""
+    pyproject = folder / "pyproject.toml"
+    try:
+        return 'name = "siicl"' in pyproject.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError, NotADirectoryError:
+        return False
+    except OSError:
+        return True
+
+
 def project_root() -> Path | None:
     """The SIICL source checkout this module runs from, if any."""
-    for parent in Path(__file__).resolve().parents:
-        pyproject = parent / "pyproject.toml"
-        if pyproject.is_file() and 'name = "siicl"' in pyproject.read_text(encoding="utf-8", errors="replace"):
-            return parent
-    return None
+    return next((parent for parent in Path(__file__).resolve().parents if is_checkout(parent)), None)
 
 
 def cache_dir() -> Path:
@@ -45,10 +53,13 @@ def native_library(stem: str, env: str) -> Path:
 
 
 def ensure_outside_repo(path: Path, root: Path | None = None) -> Path:
-    """Refuse an output folder inside the SIICL repository (see CLAUDE.md)."""
+    """Refuse an output folder inside the SIICL repository (see CLAUDE.md): the checkout siicl runs
+    from, or any other, such as the main checkout around a worktree."""
     resolved = path.expanduser().resolve()
     root = root or project_root()
-    if root is not None and resolved.is_relative_to(root):
+    if root is None or not resolved.is_relative_to(root):
+        root = next((folder for folder in (resolved, *resolved.parents) if is_checkout(folder)), None)
+    if root is not None:
         raise OutputPathError(
             f"{resolved} is inside the SIICL repository ({root}). Output from a game dump must stay "
             "outside the repository; choose another folder."
