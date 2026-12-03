@@ -170,6 +170,9 @@ class ChatSession(Service):
         return 0
 
 
+RESULT_NO_CAMERA_DEVICE = 0x7C4  # camera module (452), description 3: no camera is connected
+
+
 class CameraUserInterface(Service):
     """The session supervisor command 602 hands out, the camera library's context. Its client is a CMIF
     proxy of `nn::camera::UserInterface`. siicl learns its commands as the sample sends them."""
@@ -201,6 +204,16 @@ class CameraUserInterface(Service):
             self.connection_event = Event("camera connection event")
         call.copy(self.connection_event.readable)
         return 0
+
+    @command(29, "command 29 (query device connection)")
+    def QueryDeviceConnection(self, call: Call) -> int:
+        """`nn::camera::QueryDeviceConnection` sends a 40-byte device request and the client's number, and
+        reads only the result. The library passes three error codes back to its caller instead of aborting;
+        siicl answers the one a console gives when no camera is connected (camera module 452, description 3),
+        which makes the game go on without a camera."""
+        request, client = call.args("40sQ")
+        call.note(f"client {client}, request {request.hex()}")
+        return RESULT_NO_CAMERA_DEVICE
 
 
 class GpuMemory:

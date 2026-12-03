@@ -346,6 +346,8 @@ def test_the_supervisor_hands_the_camera_library_a_session_with_no_camera_connec
     assert response(msg)[0] == 0
     event = p.handles.get(msg.copy_handles[0])
     assert isinstance(event, ReadableEvent) and not event.signaled
+    _, msg = send(p, services.Session(camera), cmif(29, bytes(40) + struct.pack("<Q", 1)))
+    assert response(msg)[0] == gfx.RESULT_NO_CAMERA_DEVICE
     send(p, supervisor, tipc(603))
     assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 16), 8) == (0,)
 

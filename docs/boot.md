@@ -176,6 +176,7 @@ The session from 602 (its client is a CMIF proxy of `nn::camera::UserInterface`,
 
 - Command 3 (from `nn::camera::Initialize`) sends a 16-byte name, "Default" padded with zeros, and returns a u64 the library keeps as its client number. The client also accepts one error code here and goes on uninitialized. siicl answers success and the number 1, as a console whose camera service is there with no camera in use.
 - Command 21 (from `nn::camera::GetDeviceConnectionChangedEvent`) sends the client number and returns an event, which the client attaches as a system event. siicl never signals it: no camera is connected.
+- Command 29 (from `nn::camera::QueryDeviceConnection`) sends a 40-byte device request and the client number, and returns only a result. The library passes three error codes back to the game instead of aborting; one of them (camera module 452, description 3) means that no camera is connected, and the game then gives up on the camera. siicl answers that.
 
 The session from 497 (its clients are in `nn::gpu::sdk`):
 
