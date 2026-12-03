@@ -77,8 +77,14 @@ impl GpuMemory {
     }
 
     /// Maps size bytes at a GPU address to the memory of a handle from offset. It replaces what was
-    /// mapped there, as a new entry in the GPU's page tables does.
+    /// mapped there, as a new entry in the GPU's page tables does. An empty range maps nothing, and
+    /// so does one whose end does not fit in 64 bits: neither changes what is mapped. As in the Python
+    /// reference, the handle and its size are not checked; an address whose CPU address would not fit
+    /// in 64 bits reads as not mapped.
     pub fn map(&mut self, space: u32, gpu_address: u64, size: u64, handle: u32, offset: u64) {
+        if size == 0 || gpu_address.checked_add(size).is_none() {
+            return;
+        }
         self.unmap(space, gpu_address, size);
         let mapping = Mapping {
             size,
@@ -91,8 +97,13 @@ impl GpuMemory {
             .insert(gpu_address, mapping);
     }
 
-    /// Unmaps a range of GPU addresses, keeping the parts of mappings outside it.
+    /// Unmaps a range of GPU addresses, keeping the parts of mappings outside it. An empty range
+    /// unmaps nothing; one that runs past the end of the 64-bit address space unmaps all of it from
+    /// gpu_address, as no mapping reaches past that end.
     pub fn unmap(&mut self, space: u32, gpu_address: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
         let Some(mappings) = self.mappings.get_mut(&space) else {
             return;
         };
@@ -117,10 +128,14 @@ impl GpuMemory {
                 };
                 mappings.insert(start, left);
             }
-            if mapping_end > end {
+            // A right part whose offset does not fit in 64 bits translates to no CPU address, as
+            // extent() would have found for those addresses before: it is dropped.
+            if let Some(offset) = m.offset.checked_add(end - start)
+                && mapping_end > end
+            {
                 let right = Mapping {
                     size: mapping_end - end,
-                    offset: m.offset.wrapping_add(end - start),
+                    offset,
                     ..m
                 };
                 mappings.insert(end, right);
@@ -133,21 +148,23 @@ impl GpuMemory {
         self.extent(space, gpu_address).map(|(address, _)| address)
     }
 
-    /// The CPU address of a GPU address and the bytes its mapping covers from there.
+    /// The CPU address of a GPU address and the bytes its mapping covers from there. None when it is
+    /// not mapped, or when its CPU address does not fit in 64 bits.
     pub fn extent(&self, space: u32, gpu_address: u64) -> Option<(u64, u64)> {
         let (&start, m) = self
             .mappings
             .get(&space)?
             .range(..=gpu_address)
             .next_back()?;
-        if gpu_address >= start.saturating_add(m.size) {
+        let end = start.saturating_add(m.size);
+        if gpu_address >= end {
             return None;
         }
         let &(base, _) = self.handles.get(&m.handle)?;
         let address = base
-            .wrapping_add(m.offset)
-            .wrapping_add(gpu_address - start);
-        Some((address, start + m.size - gpu_address))
+            .checked_add(m.offset)?
+            .checked_add(gpu_address - start)?;
+        Some((address, end - gpu_address))
     }
 
     /// The space a GPU address is read in when none is given: the first that maps it. siicl does not
@@ -187,7 +204,8 @@ impl GpuMemory {
     }
 
     /// Writes bytes at a GPU address through the CPU's memory, as read() reads them. Returns false,
-    /// and writes nothing, if any of them is not mapped.
+    /// and leaves the memory as it was, if any of them is not mapped or the CPU's memory refuses a
+    /// piece of them (as memory the game has unmapped does).
     pub fn write(
         &self,
         cpu: &mut (impl Memory + ?Sized),
@@ -207,16 +225,44 @@ impl GpuMemory {
             };
             done += available.min((data.len() - done) as u64) as usize;
         }
+        // A piece the CPU's memory refuses undoes the pieces before it. Memory::write writes all of a
+        // piece or none of it, so a write of one piece (a semaphore release, nearly always) needs no
+        // undo; one of several keeps the old bytes of each piece but the last to put them back.
+        let mut written: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut done = 0;
         while done < data.len() {
             let (address, available) = self
                 .extent(space, gpu_address.wrapping_add(done as u64))
                 .unwrap();
             let n = available.min((data.len() - done) as u64) as usize;
-            cpu.write(address, &data[done..done + n]);
+            let old = if done + n < data.len() {
+                let mut old = vec![0; n];
+                if !cpu.read(address, &mut old) {
+                    Self::undo(cpu, &written);
+                    return false;
+                }
+                Some(old)
+            } else {
+                None
+            };
+            if !cpu.write(address, &data[done..done + n]) {
+                Self::undo(cpu, &written);
+                return false;
+            }
+            if let Some(old) = old {
+                written.push((address, old));
+            }
             done += n;
         }
         true
+    }
+
+    /// Puts back the old bytes of the pieces a write has written, the last first: two GPU pages may
+    /// map the same CPU memory.
+    fn undo(cpu: &mut (impl Memory + ?Sized), written: &[(u64, Vec<u8>)]) {
+        for (address, old) in written.iter().rev() {
+            cpu.write(*address, old);
+        }
     }
 
     /// A GPU address space (or the first that maps each access, without one) as a Memory.
@@ -380,5 +426,62 @@ mod tests {
         let mut eight = [0; 8];
         assert!(memory.read(&mut cpu, 0x10_0000_0FFC, &mut eight, None) && &eight == b"abcdefgh");
         assert!(!memory.read(&mut cpu, 0x20_0000_0000, &mut eight, None));
+    }
+
+    #[test]
+    fn a_write_the_cpu_memory_refuses_fails_and_leaves_the_memory_as_it_was() {
+        // The CPU memory covers 0x4800_0000-0x4800_2000; handle b names memory past it, as memory the
+        // game has unmapped since.
+        let mut cpu = Flat::new(0x4800_0000, 0x2000);
+        cpu.bytes.fill(0xAA);
+        let mut memory = GpuMemory::new();
+        let a = memory.create(0x4800_1000, 0x1000);
+        let b = memory.create(0x4900_0000, 0x1000);
+        memory.map(1, 0x10_0000_0000, 0x1000, a, 0);
+        memory.map(1, 0x10_0000_1000, 0x1000, b, 0);
+        // One piece: a semaphore release to a word the GPU maps but the CPU does not.
+        assert!(memory.cpu_address(1, 0x10_0000_1010).is_some());
+        assert!(!memory.write(&mut cpu, 0x10_0000_1010, &7u32.to_le_bytes(), None));
+        // Two pieces: the first is written, the second refused, so the first gets its old bytes back.
+        assert!(!memory.write(&mut cpu, 0x10_0000_0FFC, b"abcdefgh", None));
+        assert!(cpu.bytes.iter().all(|&byte| byte == 0xAA));
+        assert!(memory.write(&mut cpu, 0x10_0000_0FFC, b"abcd", None));
+        assert_eq!(&cpu.bytes[0x1FFC..], b"abcd");
+    }
+
+    #[test]
+    fn empty_and_overflowing_ranges_change_nothing_and_never_panic() {
+        let mut memory = GpuMemory::new();
+        let handle = memory.create(0x1000_0000, 0x1_0000);
+        memory.map(1, 0x10_0000, 0x2000, handle, 0);
+        let before = memory.mappings.clone();
+        memory.map(1, 0x10_0000, 0, handle, 0x1000); // empty
+        memory.unmap(1, 0x10_1000, 0);
+        memory.map(1, 0x10_1000, u64::MAX, handle, 0); // its end does not fit in 64 bits
+        memory.map(1, u64::MAX - 0xFFF, 0x2000, handle, 0);
+        assert_eq!(memory.mappings, before);
+        assert_eq!(memory.extent(1, u64::MAX - 0x10), None);
+        // The highest pages of the address space, then an unmap that runs past its end.
+        memory.map(1, u64::MAX - 0x1FFF, 0x1000, handle, 0);
+        assert_eq!(
+            memory.extent(1, u64::MAX - 0x1FEF),
+            Some((0x1000_0010, 0xFF0))
+        );
+        memory.unmap(1, 0x10_1000, u64::MAX);
+        assert_eq!(memory.extent(1, u64::MAX - 0x1FEF), None);
+        assert_eq!(memory.extent(1, 0x10_0FF0), Some((0x1000_0FF0, 0x10)));
+        assert_eq!(memory.extent(1, 0x10_1000), None);
+        // A CPU address past 64 bits does not wrap around to a low one.
+        let high = memory.create(u64::MAX - 0xFFF, 0x2000);
+        memory.map(2, 0x20_0000, 0x2000, high, 0);
+        assert_eq!(memory.extent(2, 0x20_0FFF), Some((u64::MAX, 0x1001)));
+        assert_eq!(memory.extent(2, 0x20_1000), None);
+        let mut cpu = Flat::new(0, 0x10);
+        assert!(!memory.write(&mut cpu, 0x20_1000, &[1; 4], Some(2)));
+        assert_eq!(cpu.bytes, [0; 0x10]);
+        // Splitting a mapping whose offset runs past 64 bits drops the part that maps nowhere.
+        memory.map(3, 0x30_0000, 0x3000, handle, u64::MAX - 0xFFF);
+        memory.unmap(3, 0x30_0000, 0x1000);
+        assert!(memory.mappings[&3].is_empty());
     }
 }

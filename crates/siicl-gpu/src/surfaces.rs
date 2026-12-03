@@ -1421,7 +1421,7 @@ pub fn level_info(desc: &SurfaceDesc, level: u32) -> Level {
     let format = desc.format;
     let (width, height, depth) = (shr(desc.width), shr(desc.height), shr(desc.depth));
     let rows = height.div_ceil(format.block_h);
-    let row_bytes = width.div_ceil(format.block_w) * format.bytes;
+    let row_bytes = width.div_ceil(format.block_w).saturating_mul(format.bytes);
     let mut lv = Level {
         width,
         height,
@@ -1483,6 +1483,55 @@ pub fn surface_size(desc: &SurfaceDesc) -> usize {
     layer_stride(desc)
         .saturating_mul(desc.layers.saturating_sub(1))
         .saturating_add(levels)
+}
+
+/// The most bytes a buffer can hold.
+const MAX_BUFFER: usize = isize::MAX as usize;
+
+/// A byte count for an error message: the count, or that it does not fit in usize.
+fn bytes_text(n: Option<usize>) -> String {
+    n.map_or_else(|| format!("more than {}", usize::MAX), |n| n.to_string())
+}
+
+/// Makes room in `buffer` for `len` bytes in all, or Err where Python raises MemoryError.
+fn reserve(buffer: &mut Vec<u8>, len: usize) -> Result<(), String> {
+    buffer
+        .try_reserve_exact(len.saturating_sub(buffer.len()))
+        .map_err(|_| format!("cannot allocate {len} bytes"))
+}
+
+/// A buffer of `n` zero bytes, or Err where Python raises MemoryError.
+fn zeroed(n: usize) -> Result<Vec<u8>, String> {
+    let mut buffer = Vec::new();
+    reserve(&mut buffer, n)?;
+    buffer.resize(n, 0);
+    Ok(buffer)
+}
+
+/// Mip level `level` of one layer, and the bytes of its packed linear rows for one layer and for
+/// every layer: None when they do not fit in usize. The converters check these before they
+/// allocate anything.
+fn packed_level(desc: &SurfaceDesc, level: u32) -> (Level, Option<(usize, usize)>) {
+    let lv = level_info(desc, level);
+    let packed = lv
+        .row_bytes
+        .checked_mul(lv.rows)
+        .and_then(|n| n.checked_mul(lv.depth));
+    let sizes = packed.and_then(|packed| Some((packed, packed.checked_mul(desc.layers)?)));
+    (lv, sizes)
+}
+
+fn too_large(level: u32) -> String {
+    format!("level {level} of the surface is larger than a buffer can hold")
+}
+
+/// Err unless the level's bytes in the surface, `lv.size` of each layer, fit in a buffer.
+/// [`level_info`] saturates, so a size that overflowed does not.
+fn check_level_size(lv: &Level, level: u32) -> Result<(), String> {
+    if lv.size > MAX_BUFFER {
+        return Err(too_large(level));
+    }
+    Ok(())
 }
 
 /// The part of `start..start + n` inside a buffer of `len` bytes, as a Python slice clamps it.
@@ -1559,21 +1608,29 @@ fn walk(
     }
 }
 
-fn span(gobs_x: usize, blocks_y: usize, bh: u32, bd: u32) -> Level {
-    let rows = (blocks_y * GOB_HEIGHT) << bh;
-    Level {
-        width: gobs_x * GOB_WIDTH,
+/// `value << n`, None when bits would be lost.
+fn shl(value: usize, n: u32) -> Option<usize> {
+    value.checked_mul(1usize.checked_shl(n)?)
+}
+
+/// The level [`untile`] and [`tile`] work on; None when its sizes do not fit in usize.
+fn span(gobs_x: usize, blocks_y: usize, bh: u32, bd: u32) -> Option<Level> {
+    let rows = shl(blocks_y.checked_mul(GOB_HEIGHT)?, bh)?;
+    let width = gobs_x.checked_mul(GOB_WIDTH)?;
+    let block = shl(GOB_SIZE, bh.checked_add(bd)?)?;
+    Some(Level {
+        width,
         height: rows,
-        depth: 1 << bd,
+        depth: shl(1, bd)?,
         rows,
-        row_bytes: gobs_x * GOB_WIDTH,
+        row_bytes: width,
         block_height_log2: bh,
         block_depth_log2: bd,
         gobs_x,
         blocks_y,
         blocks_z: 1,
-        size: gobs_x * blocks_y * (GOB_SIZE << (bh + bd)),
-    }
+        size: gobs_x.checked_mul(blocks_y)?.checked_mul(block)?,
+    })
 }
 
 /// `blocks_y` rows of whole blocks (`gobs_x` blocks wide, `1 << bh` GOBs high and `1 << bd`
@@ -1588,14 +1645,16 @@ pub fn untile(
     bd: u32,
     legacy: bool,
 ) -> Result<Vec<u8>, String> {
-    let lv = span(gobs_x, blocks_y, bh, bd);
-    if tiled.len() != lv.size {
-        return Err(format!(
-            "{} block-linear bytes, {blocks_y} rows of blocks need {}",
-            tiled.len(),
-            lv.size
-        ));
-    }
+    let lv = match span(gobs_x, blocks_y, bh, bd) {
+        Some(lv) if lv.size == tiled.len() => lv,
+        lv => {
+            return Err(format!(
+                "{} block-linear bytes, {blocks_y} rows of blocks need {}",
+                tiled.len(),
+                bytes_text(lv.map(|lv| lv.size))
+            ));
+        }
+    };
     let mut padded = vec![0; lv.size];
     walk(&lv, lv.row_bytes, lv.rows, legacy, |t, l, n| {
         padded[l..l + n].copy_from_slice(&tiled[t..t + n]);
@@ -1612,14 +1671,16 @@ pub fn tile(
     bd: u32,
     legacy: bool,
 ) -> Result<Vec<u8>, String> {
-    let lv = span(gobs_x, blocks_y, bh, bd);
-    if padded.len() != lv.size {
-        return Err(format!(
-            "{} linear bytes, {blocks_y} rows of blocks need {}",
-            padded.len(),
-            lv.size
-        ));
-    }
+    let lv = match span(gobs_x, blocks_y, bh, bd) {
+        Some(lv) if lv.size == padded.len() => lv,
+        lv => {
+            return Err(format!(
+                "{} linear bytes, {blocks_y} rows of blocks need {}",
+                padded.len(),
+                bytes_text(lv.map(|lv| lv.size))
+            ));
+        }
+    };
     let mut tiled = vec![0; lv.size];
     walk(&lv, lv.row_bytes, lv.rows, legacy, |t, l, n| {
         tiled[t..t + n].copy_from_slice(&padded[l..l + n]);
@@ -1628,12 +1689,16 @@ pub fn tile(
 }
 
 /// Mip level `level` of every layer as packed linear rows (layer, then depth slice, then row).
-/// `data` holds the surface from its address; missing bytes at the end read as zero.
+/// `data` holds the surface from its address; missing bytes at the end read as zero. Err, before
+/// anything is allocated, when the level is larger than a buffer can hold.
 pub fn deswizzle(data: &[u8], desc: &SurfaceDesc, level: u32) -> Result<Vec<u8>, String> {
-    let lv = level_info(desc, level);
+    let (lv, sizes) = packed_level(desc, level);
+    let Some((packed, all)) = sizes.filter(|&(_, all)| all <= MAX_BUFFER) else {
+        return Err(too_large(level));
+    };
+    check_level_size(&lv, level)?;
     let (stride, offset) = (layer_stride(desc), level_offset(desc, level));
-    let packed = lv.row_bytes * lv.rows * lv.depth;
-    let mut out = vec![0; packed * desc.layers];
+    let mut out = zeroed(all)?;
     let legacy = legacy_gob(desc);
     let mut scratch = Vec::new();
     for (layer, dst) in out.chunks_exact_mut(packed.max(1)).enumerate() {
@@ -1645,6 +1710,7 @@ pub fn deswizzle(data: &[u8], desc: &SurfaceDesc, level: u32) -> Result<Vec<u8>,
             Some(chunk) => chunk,
             None => {
                 scratch.clear();
+                reserve(&mut scratch, lv.size)?;
                 scratch.extend_from_slice(data.get(start..).unwrap_or_default());
                 scratch.resize(lv.size, 0);
                 &scratch[..]
@@ -1670,32 +1736,60 @@ pub fn deswizzle(data: &[u8], desc: &SurfaceDesc, level: u32) -> Result<Vec<u8>,
 
 /// Store packed linear rows of mip level `level` of every layer (the layout [`deswizzle`]
 /// returns) into a new zeroed buffer of [`surface_size`] bytes, the surface's bytes from its
-/// address.
+/// address. It checks `linear` before it allocates the buffer, as Python does.
 pub fn swizzle(linear: &[u8], desc: &SurfaceDesc, level: u32) -> Result<Vec<u8>, String> {
-    let mut out = vec![0; surface_size(desc)];
-    swizzle_into(linear, desc, level, &mut out)?;
+    let (lv, packed) = swizzle_sizes(linear, desc, level)?;
+    let mut out = zeroed(surface_size(desc))?;
+    swizzle_level(linear, desc, level, &lv, packed, &mut out)?;
     Ok(out)
+}
+
+/// The level a swizzle stores and the bytes of one layer of its packed rows, after checking that
+/// `linear` holds every layer of them (the error Python gives) and that a block-linear level fits
+/// in a buffer.
+fn swizzle_sizes(linear: &[u8], desc: &SurfaceDesc, level: u32) -> Result<(Level, usize), String> {
+    let (lv, sizes) = packed_level(desc, level);
+    let packed = match sizes {
+        Some((packed, all)) if linear.len() >= all => packed,
+        _ => {
+            return Err(format!(
+                "{} linear bytes, level needs {}",
+                linear.len(),
+                bytes_text(sizes.map(|(_, all)| all))
+            ));
+        }
+    };
+    if desc.block_linear() {
+        check_level_size(&lv, level)?;
+    }
+    Ok((lv, packed))
 }
 
 /// [`swizzle`] into `out`, the surface's bytes from its address. A block-linear level that runs
 /// past the end of `out` replaces its tail and grows it, as Python's `bytearray` slice
-/// assignment does; a pitch-linear one is cut at the end.
+/// assignment does; a pitch-linear one is cut at the end. Err, with `out` untouched, when
+/// `linear` is too short or a block-linear level larger than a buffer can hold; a layer that
+/// cannot grow `out` stops it with Err after the layers before it.
 pub fn swizzle_into(
     linear: &[u8],
     desc: &SurfaceDesc,
     level: u32,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
-    let lv = level_info(desc, level);
+    let (lv, packed) = swizzle_sizes(linear, desc, level)?;
+    swizzle_level(linear, desc, level, &lv, packed, out)
+}
+
+/// [`swizzle_into`] once [`swizzle_sizes`] has checked the sizes.
+fn swizzle_level(
+    linear: &[u8],
+    desc: &SurfaceDesc,
+    level: u32,
+    lv: &Level,
+    packed: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     let (stride, offset) = (layer_stride(desc), level_offset(desc, level));
-    let packed = lv.row_bytes * lv.rows * lv.depth;
-    if linear.len() < packed * desc.layers {
-        return Err(format!(
-            "{} linear bytes, level needs {}",
-            linear.len(),
-            packed * desc.layers
-        ));
-    }
     let legacy = legacy_gob(desc);
     for layer in 0..desc.layers {
         let start = layer.saturating_mul(stride).saturating_add(offset);
@@ -1714,12 +1808,14 @@ pub fn swizzle_into(
         }
         let s = range.start;
         if range.len() != lv.size {
+            // No overflow: s and lv.size are each at most MAX_BUFFER.
+            reserve(out, s + lv.size)?;
             out.truncate(s);
             out.resize(s + lv.size, 0);
         }
         let dst = &mut out[s..s + lv.size];
         dst.fill(0);
-        walk(&lv, lv.row_bytes, lv.rows, legacy, |t, l, n| {
+        walk(lv, lv.row_bytes, lv.rows, legacy, |t, l, n| {
             dst[t..t + n].copy_from_slice(&src[l..l + n]);
         });
     }
@@ -2311,6 +2407,64 @@ mod tests {
             Err("memoryview assignment: lvalue and rvalue have different structures".to_string())
         );
         assert_eq!(out[..64], [1; 64]);
+    }
+
+    /// Garbage render-target registers give sizes past usize or past what a buffer can hold: the
+    /// converters return Err before they allocate, instead of panicking or overflowing.
+    #[test]
+    fn oversized_surfaces_are_errors() {
+        let base = 0x800;
+        let mut regs = HashMap::from([
+            (base, 0x1),
+            (base + 4, 0x2340_0000),
+            (base + 8, 0xFFF_FFFF),
+            (base + 12, 0x1_FFFF),
+            (base + 16, 0xCA), // 8 bytes a texel
+            (base + 20, 4 << 4),
+            (base + 24, 0xFFF_FFFF), // layers
+            (base + 28, 0x100),
+        ]);
+        let layered = target_desc(reader(&regs), 0).unwrap();
+        // Each layer's packed rows fit in usize, but not those of every layer.
+        assert_eq!(
+            deswizzle(&[0; 64], &layered, 0),
+            Err("level 0 of the surface is larger than a buffer can hold".to_string())
+        );
+        let too_short = format!("16 linear bytes, level needs more than {}", usize::MAX);
+        assert_eq!(swizzle(&[0; 16], &layered, 0), Err(too_short.clone()));
+        let mut out = vec![7; 8];
+        assert_eq!(
+            swizzle_into(&[0; 16], &layered, 0, &mut out),
+            Err(too_short)
+        );
+        assert_eq!(out, [7; 8]);
+        // A volume of 0x10000 slices: its packed rows fit in usize but are more than isize::MAX.
+        regs.insert(base + 20, 4 << 4 | 1 << 16);
+        regs.insert(base + 24, 0x1_0000);
+        let volume = target_desc(reader(&regs), 0).unwrap();
+        assert_eq!(volume.depth, 0x1_0000);
+        assert!(deswizzle(&[], &volume, 0).is_err());
+        assert!(swizzle(&[0; 16], &volume, 0).is_err());
+        // One layer of 2**45 bytes: the short input is the error, before the surface is allocated.
+        let wide = SurfaceDesc::new(0, 0xFFF_FFFF, 0x1_FFFF, r8());
+        assert_eq!(
+            swizzle(&[0; 10], &wide, 0),
+            Err(format!(
+                "10 linear bytes, level needs {}",
+                0xFFF_FFFF_usize * 0x1_FFFF
+            ))
+        );
+        // Rows of blocks whose size does not fit in usize, and a shift past usize.
+        let need = format!("need more than {}", usize::MAX);
+        assert_eq!(
+            untile(&[0; 10], usize::MAX, 2, 0, 0, false),
+            Err(format!("10 block-linear bytes, 2 rows of blocks {need}"))
+        );
+        assert_eq!(
+            tile(&[0; 10], 1, 1, 64, 0, false),
+            Err(format!("10 linear bytes, 1 rows of blocks {need}"))
+        );
+        assert!(untile(&[0; 10], 1, 1, 0, 70, true).is_err());
     }
 
     #[test]

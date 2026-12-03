@@ -25,8 +25,10 @@
 //!
 //! Methods are byte addresses here, as in NVIDIA's class headers. The decoder counts the writes of each
 //! class and method in flat tables indexed by the method's word address, and calls a sink for each
-//! write, so decoding allocates nothing.
+//! write, so decoding allocates nothing. Classes it does not know get no table of their own: a
+//! malformed stream can bind any number of them, so their writes are counted in a map instead.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use crate::memory::Memory;
@@ -152,17 +154,28 @@ struct CountTable {
     counts: Box<[u32]>,
 }
 
+/// Where the writes of a subchannel are counted: in a table, or among the sparse counts of the
+/// classes without one.
+#[derive(Clone, Copy)]
+enum Counts {
+    Table(usize),
+    Sparse(u16),
+}
+
 /// Decodes a channel's pushbuffer words into method writes. It keeps its state between segments and
 /// submits, as the GPU does: subchannel bindings and a method whose values are still to come.
 pub struct Decoder {
     /// Subchannel -> class.
     bindings: [Option<u16>; 8],
-    /// Subchannel -> its count table.
-    subchannel_table: [usize; 8],
-    /// Table 0 counts the host class and table 1 unbound subchannels.
+    /// Subchannel -> where its writes are counted.
+    subchannel_counts: [Counts; 8],
+    /// Table 0 counts the host class and table 1 unbound subchannels; the others count the classes
+    /// class_short_name() names, each made when a subchannel is first bound to it.
     tables: Vec<CountTable>,
     /// The (table, word address) of each count that is not zero, in no order.
     touched: Vec<(u16, u16)>,
+    /// (class, word address) -> writes, for the classes without a table.
+    sparse: HashMap<(u16, u16), u32>,
     pub errors: Vec<String>,
     // The method under way: its opcode, subchannel and method, values left and values seen.
     opcode: u32,
@@ -189,9 +202,10 @@ impl Decoder {
         };
         Decoder {
             bindings: [None; 8],
-            subchannel_table: [UNBOUND_TABLE; 8],
+            subchannel_counts: [Counts::Table(UNBOUND_TABLE); 8],
             tables: vec![table(Target::Host), table(Target::Unbound)],
             touched: Vec::new(),
+            sparse: HashMap::new(),
             errors: Vec::new(),
             opcode: 0,
             subchannel: 0,
@@ -223,39 +237,53 @@ impl Decoder {
         if method == SET_OBJECT {
             self.bind(subchannel, (value & 0xFFFF) as u16);
         }
-        let table = if method < HOST_METHODS {
-            HOST_TABLE
+        let counts = if method < HOST_METHODS {
+            Counts::Table(HOST_TABLE)
         } else {
-            self.subchannel_table[subchannel as usize]
+            self.subchannel_counts[subchannel as usize]
         };
         let index = (method >> 2) as usize & (METHOD_WORDS - 1);
-        let count = &mut self.tables[table].counts[index];
-        if *count == 0 {
-            self.touched.push((table as u16, index as u16));
-        }
-        *count = count.wrapping_add(1);
+        let target = match counts {
+            Counts::Table(table) => {
+                let count = &mut self.tables[table].counts[index];
+                if *count == 0 {
+                    self.touched.push((table as u16, index as u16));
+                }
+                *count = count.wrapping_add(1);
+                self.tables[table].target
+            }
+            Counts::Sparse(class) => {
+                let count = self.sparse.entry((class, index as u16)).or_insert(0);
+                *count = count.wrapping_add(1);
+                Target::Class(class)
+            }
+        };
         Write {
             subchannel,
             method,
             value,
-            target: self.tables[table].target,
+            target,
         }
     }
 
     fn bind(&mut self, subchannel: u8, class: u16) {
         let target = Target::Class(class);
-        let table = match self.tables.iter().position(|t| t.target == target) {
-            Some(table) => table,
-            None => {
-                self.tables.push(CountTable {
-                    target,
-                    counts: vec![0; METHOD_WORDS].into_boxed_slice(),
-                });
-                self.tables.len() - 1
-            }
+        let counts = if class_short_name(class).is_none() {
+            Counts::Sparse(class)
+        } else {
+            Counts::Table(match self.tables.iter().position(|t| t.target == target) {
+                Some(table) => table,
+                None => {
+                    self.tables.push(CountTable {
+                        target,
+                        counts: vec![0; METHOD_WORDS].into_boxed_slice(),
+                    });
+                    self.tables.len() - 1
+                }
+            })
         };
         self.bindings[subchannel as usize] = Some(class);
-        self.subchannel_table[subchannel as usize] = table;
+        self.subchannel_counts[subchannel as usize] = counts;
     }
 
     /// Decodes words, calling sink with each write in order. A method whose values run past the end
@@ -325,10 +353,15 @@ impl Decoder {
 
     /// The writes counted for a target and method.
     pub fn count(&self, target: Target, method: u32) -> u32 {
-        self.tables
-            .iter()
-            .find(|t| t.target == target)
-            .map_or(0, |t| t.counts[(method >> 2) as usize & (METHOD_WORDS - 1)])
+        let index = (method >> 2) as usize & (METHOD_WORDS - 1);
+        if let Some(table) = self.tables.iter().find(|t| t.target == target) {
+            return table.counts[index];
+        }
+        match target {
+            Target::Class(class) => self.sparse.get(&(class, index as u16)).copied(),
+            _ => None,
+        }
+        .unwrap_or(0)
     }
 
     /// The writes counted so far, sorted by target and method.
@@ -344,17 +377,24 @@ impl Decoder {
                     table.counts[index as usize],
                 )
             })
+            .chain(
+                self.sparse
+                    .iter()
+                    .filter(|&(_, &n)| n != 0)
+                    .map(|(&(class, index), &n)| (Target::Class(class), (index as u32) << 2, n)),
+            )
             .collect();
         counts.sort_unstable();
         counts
     }
 
-    /// Forgets the counts.
+    /// Forgets the counts, and frees the memory of the sparse ones.
     pub fn clear_counts(&mut self) {
         for &(table, index) in &self.touched {
             self.tables[table as usize].counts[index as usize] = 0;
         }
         self.touched.clear();
+        self.sparse = HashMap::new();
     }
 
     /// The writes counted so far, by class and method: "3D 0xc797: 0x200 x4, 0x204 x1; ...".
@@ -829,6 +869,50 @@ mod tests {
         );
         decoder.clear_counts();
         assert_eq!(decoder.summary(), "");
+    }
+
+    #[test]
+    fn classes_without_a_table_are_counted_sparsely() {
+        let mut decoder = Decoder::new();
+        // Thousands of classes the decoder does not know, each bound and sent one method.
+        let mut words = Vec::new();
+        for class in 0x1000..0x2000 {
+            words.extend([header(INCREASING, 1, 0x0, 1), class]);
+            words.push(header(IMMEDIATE, 1, 0x200, 3));
+        }
+        words.extend([header(INCREASING, 2, 0x0, 1), 0xC797]);
+        words.extend([
+            header(IMMEDIATE, 2, 0x200, 1),
+            header(IMMEDIATE, 1, 0x204, 5),
+        ]);
+        let written = writes(&mut decoder, &words);
+        assert_eq!(written.len(), 0x1000 * 2 + 3);
+        // Only the 3D class, which the decoder knows, has a table besides host and unbound.
+        assert_eq!(decoder.tables.len(), 3);
+        assert_eq!(decoder.sparse.len(), 0x1000 + 1);
+        assert_eq!(decoder.count(Target::Class(0x1234), 0x200), 1);
+        assert_eq!(decoder.count(Target::Class(0x1FFF), 0x204), 1);
+        assert_eq!(decoder.count(Target::Class(0xC797), 0x200), 1);
+        assert_eq!(decoder.count(Target::Class(0x2000), 0x200), 0);
+        let counts = decoder.counts();
+        assert_eq!(counts[0], (Target::Host, 0x0, 0x1001));
+        assert_eq!(counts[1], (Target::Class(0x1000), 0x200, 1));
+        assert_eq!(
+            counts[counts.len() - 3..],
+            [
+                (Target::Class(0x1FFF), 0x200, 1),
+                (Target::Class(0x1FFF), 0x204, 1),
+                (Target::Class(0xC797), 0x200, 1),
+            ]
+        );
+        assert!(
+            decoder
+                .summary()
+                .ends_with("class 0x1fff: 0x200 x1, 0x204 x1; 3D 0xc797: 0x200 x1")
+        );
+        decoder.clear_counts();
+        assert_eq!(decoder.summary(), "");
+        assert_eq!(decoder.sparse.capacity(), 0);
     }
 
     #[test]
