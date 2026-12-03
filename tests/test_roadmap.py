@@ -118,3 +118,31 @@ def test_docs_roadmap_svg_matches_the_stage_tables():
     assert drawn == (docs / "roadmap.svg").read_text(), (
         "docs/roadmap.svg does not match the stage tables in docs/roadmap.md. Run: uv run siicl roadmap"
     )
+
+
+def test_details_reads_goals_cells_and_progress():
+    milestones = "## Milestones\n\n| Milestone | Goal |\n|---|---|\n| [0. Groundwork](#m0) | Read the `dump` |\n"
+    milestones += "| [1. The first frame](#m1) | Show it |\n"
+    progress = "### Stages\n\nProgress on the sample: the game\nstarts its *engine*.\n\n| Stage | Work | Status |"
+    doc = DOC.replace("Text before the milestones.", milestones).replace(
+        "### Stages\n\n| Stage | Work | Status |", progress
+    )
+    d = roadmap.details(doc)
+    assert d.goals == {0: "Read the dump", 1: "Show it"}
+    assert d.cells[(0, 1)] == {"Stage": "1. Readers", "Work": "Read a | b", "Done when": "Tests", "Status": "Done"}
+    assert d.cells[(0, 2)]["Work"] == "Scan"
+    assert d.cells[(1, 1)] == {"Stage": "1. Loader <&>", "Work": "Place the modules", "Status": "Planned"}
+    assert (1, 9) not in d.cells
+    assert d.progress == {1: "The game starts its engine."}
+
+
+def test_details_reads_what_parse_refuses():
+    assert roadmap.details(DOC.replace("| Planned |", "| Started |")).cells[(1, 1)]["Status"] == "Started"
+    assert roadmap.details("") == roadmap.Details({}, {}, {})
+
+
+def test_current_is_the_first_milestone_in_progress_or_not_done():
+    assert roadmap.current(roadmap.parse(DOC)).number == 0
+    assert roadmap.current(roadmap.parse(DOC.replace("| In progress |", "| Done |"))).number == 1
+    done = DOC.replace("| In progress |", "| Done |").replace("| Planned |", "| Done |")
+    assert roadmap.current(roadmap.parse(done)).number == 1
