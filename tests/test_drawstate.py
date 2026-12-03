@@ -71,6 +71,19 @@ def test_programs_streams_and_attributes():
     assert state.raster and state.notes == []
 
 
+def test_programs_without_a_binding_use_their_stages_group():
+    """A program whose SET_PIPELINE_BINDING was never written takes its stage's own bind group, so a
+    pixel program reads the buffers bound in group 4 and not those of the vertex stage."""
+    regs = basic()
+    del regs[ds.PIPELINE + 64 * 1 + 0x10], regs[ds.PIPELINE + 64 * 5 + 0x10]
+    regs[ds.PIPELINE + 64 * 4] = 1 | 4 << 4
+    cbufs = {0: {2: (0x6000, 0x100)}, 4: {2: (0x7000, 0x100)}}
+    state = ds.decode(regs, 4, cbufs)
+    assert [(p.kind, p.group) for p in state.programs] == [("vertex", 0), ("geometry", 3), ("pixel", 4)]
+    regs[ds.PIPELINE + 64 * 5 + 0x10] = 0  # a binding that was written is kept, even group 0
+    assert ds.decode(regs, 4, cbufs).program("pixel").group == 0
+
+
 def test_attribute_formats():
     assert ds.attribute_format(attribute(0, 0, 0x12, 7))[0] == 100  # R32_SFLOAT
     fmt, note = ds.attribute_format(attribute(0, 0, 0x04, 3))

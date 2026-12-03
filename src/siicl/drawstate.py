@@ -53,6 +53,9 @@ STREAMS, ATTRIBUTES, VIEWPORTS, TARGETS, PIPELINES, GROUPS = 16, 32, 16, 8, 6, 5
 # SET_PIPELINE_SHADER TYPE
 PROGRAM_TYPES = {0: "vertex cull before fetch", 1: "vertex", 2: "tessellation init", 3: "tessellation", 4: "geometry"}
 PROGRAM_TYPES[5] = "pixel"
+# The bind group of each program type when its SET_PIPELINE_BINDING was never written: a driver may
+# leave it unset and bind each stage's constant buffers in the stage's own group, vertex 0 ... pixel 4.
+DEFAULT_GROUPS = {0: 0, 1: 0, 2: 1, 3: 2, 4: 3, 5: 4}
 
 # -- topology: BEGIN OP -> (vkdraw topology, host conversion of the indices or None)
 
@@ -319,7 +322,8 @@ def decode(
         word = r(PIPELINE + 64 * j)
         if word & 1:
             kind = PROGRAM_TYPES.get(word >> 4 & 0xF, f"type {word >> 4 & 0xF}")
-            group = r(PIPELINE + 64 * j + 0x10) & 7
+            binding = regs.get(PIPELINE + 64 * j + 0x10)
+            group = binding & 7 if binding is not None else DEFAULT_GROUPS.get(word >> 4 & 0xF, 0)
             programs.append(Program(j, kind, address(PIPELINE + 64 * j + 0x14, PIPELINE + 64 * j + 0x18), group))
 
     streams = {}
