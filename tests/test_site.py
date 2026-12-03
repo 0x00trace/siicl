@@ -379,6 +379,12 @@ def test_each_advance_marks_what_is_new_in_it(tmp_path):
         # Another paragraph's sentence, and a change of case or spacing, are not new.
         ("It starts.\n\nIt stops.", "It  STOPS. It starts.", [[("It STOPS. It starts.", False)]]),
         (None, "It starts.", [[("It starts.", False)]]),
+        # A new sentence like one the note keeps is not an edit of it.
+        (
+            "The GPU clears the target.",
+            "The GPU clears the target. The GPU draws the scene.",
+            [[("The GPU clears the target.", False), ("The GPU draws the scene.", True)]],
+        ),
     ],
 )
 def test_marked(before, note, expected):

@@ -679,6 +679,10 @@ main:focus {
   margin: 18px 0 0;
 }
 
+.panel-note > p {
+  margin: 0;
+}
+
 .panel-more {
   margin: 18px 0 0;
   font-size: var(--t-14);

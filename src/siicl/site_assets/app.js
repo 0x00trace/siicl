@@ -286,11 +286,17 @@
           h("h3", {}, "Milestone " + m.number + ": " + m.name),
           m.goal && h("p", { class: "panel-goal" }, m.goal)),
         h("p", { class: "panel-counts" }, countsText(m))),
-      m.progress && m !== current &&
-        h("p", { class: "panel-note" }, h("strong", {}, "Progress on the sample: "), paragraphsOf(m.progress)[0]),
+      m.progress && m !== current && panelNote(m.progress),
       h("ol", { class: "stages" }, m.stages.map((st) => stageRow(st))),
       doc && h("p", { class: "panel-more" }, link(doc, "Read milestone " + m.number + " in docs/roadmap.md")),
     );
+  }
+
+  function panelNote(note) {
+    const [summary, ...account] = paragraphsOf(note);
+    return h("div", { class: "panel-note" },
+      h("p", {}, h("strong", {}, "Progress on the sample: "), summary),
+      account.length > 0 && accountOf(account.map((p) => h("p", {}, p)), "Read the whole account"));
   }
 
   function stageRow(st) {

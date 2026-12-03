@@ -330,14 +330,18 @@ def _word(word: str) -> str:
     return word.strip(".,;:!?()\"'").casefold()
 
 
-def _new_words(words: list[str], old: list[list[str]]) -> list[bool]:
-    """Which words of a sentence are new: none when the note before has the sentence, the words that changed
-    when it has a sentence like it (see SIMILAR), and else all of them."""
-    keys = [_word(w) for w in words]
+def _keys(text: str) -> tuple[str, ...]:
+    return tuple(_word(w) for w in text.split())
+
+
+def _new_words(words: list[str], old: set[tuple[str, ...]], gone: list[tuple[str, ...]]) -> list[bool]:
+    """Which words of a sentence are new: none when it is one of the old sentences, the words that changed when
+    it is like one of the old sentences gone from the note (see SIMILAR), and else all of them."""
+    keys = tuple(_word(w) for w in words)
+    if keys in old:
+        return [False] * len(words)
     best, ratio = None, SIMILAR
-    for sentence in old:
-        if sentence == keys:
-            return [False] * len(words)
+    for sentence in gone:
         m = difflib.SequenceMatcher(None, sentence, keys, autojunk=False)
         if m.real_quick_ratio() >= ratio and m.quick_ratio() >= ratio and m.ratio() >= ratio:
             best, ratio = m, m.ratio()
@@ -356,19 +360,21 @@ def marked(before: str | None, note: str) -> list[list[dict]]:
     """The paragraphs of a progress note, each as runs of its words, with whether each run is new: not in the
     note before it. With no note before it, nothing is new.
 
-    A sentence the note before has, in any paragraph, is old. In a sentence like one of the note before, the
-    words that changed are new. Any other sentence is new as a whole, so the words it shares with the note
-    before by chance, such as "the" or "GPU", don't break it up.
+    A sentence the note before has, in any paragraph, is old. A sentence like one of the note before that the
+    note no longer has is that one edited, and the words that changed are new. Any other sentence is new as a
+    whole, so the words it shares with the note before by chance, such as "the" or "GPU", don't break it up.
     """
-    old = (
-        None if before is None else [[_word(w) for w in s.split()] for p in before.split("\n\n") for s in sentences(p)]
-    )
+    split = [[sentences(p) for p in text.split("\n\n")] if text is not None else [] for text in (before, note)]
+    old = {_keys(s) for p in split[0] for s in p}
+    kept = {_keys(s) for p in split[1] for s in p}
+    gone = [k for k in dict.fromkeys(_keys(s) for p in split[0] for s in p) if k not in kept]
     paragraphs = []
-    for paragraph in note.split("\n\n"):
+    for paragraph in split[1]:
         runs: list[dict] = []
-        for sentence in sentences(paragraph):
+        for sentence in paragraph:
             words = sentence.split()
-            for word, new in zip(words, [False] * len(words) if old is None else _new_words(words, old), strict=True):
+            marks = [False] * len(words) if before is None else _new_words(words, old, gone)
+            for word, new in zip(words, marks, strict=True):
                 if runs and runs[-1]["new"] == new:
                     runs[-1]["text"] += " " + word
                 else:
