@@ -124,7 +124,7 @@ class RandomNumbers(Service):
 class ChatUserService(Service):
     name = "chat IUserService"
 
-    @command(0)
+    @command(1)
     def GetEvent(self, call: Call) -> int:
         call.copy(self.process.services.setdefault("chat event", Event("chat")).readable)
         return 0
@@ -135,7 +135,7 @@ class Chat(Service):
     """Voice and video chat between players, new on the Switch 2. No public documentation names the commands.
 
     The SDK's chat library makes a user service object with command 0 and takes an event from the object's
-    command 0. siicl never signals the event: nobody chats.
+    command 1. siicl never signals the event: nobody chats.
     """
 
     name = "chat:u"

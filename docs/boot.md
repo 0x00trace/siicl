@@ -151,8 +151,13 @@ Supervisor:
 | 401, 402, 301 | `BootGraphicsSystem` | Nothing | Result |
 | 434 | NVN's device setup | A u32 (1 in the sample) | Result |
 | 305 | the same | Two u32s (0x20000 and 3 in the sample) | Handle: a session for the display library, `nn::vi2` |
+| 1201 | `nn::chat::gsv::Initialize` | Nothing | Result |
+| 1202 | the same | Nothing | Handle: a session for the chat library (see below) |
+| 1203 | the chat library's finalization | Nothing | Result |
 
 The session from 202: command 1 returns a u32, which must be below 0x400; command 21 sends it back, capped at 63. siicl answers 63.
+
+The session from 1202 (its client is `nn::chat::gsv`): command 1 returns a u32, which must be below 0x400, and command 11 sends it and returns an event, which the client attaches as a system event and polls. siicl answers 0 and never signals the event. Command 103 sends a short name (up to 8 bytes) and the index of a slot the client takes from its own bitmap; the client reads only the result.
 
 The session from 497 (its clients are in `nn::gpu::sdk`):
 

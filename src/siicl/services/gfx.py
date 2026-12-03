@@ -12,6 +12,8 @@ number and by what the sample sends:
 - 1501, 1502: no arguments (from `nn::gsv::shim::detail::InitializeInterModuleImageContext`)
 - 1402: no arguments; the response carries one handle, a session for the GPU driver service
   (`nn::nvsrv`)
+- 1201, 1203: no arguments (the chat library, `nn::chat::gsv`, initializing and finalizing)
+- 1202: no arguments; the response carries one handle, the chat library's session
 """
 
 from __future__ import annotations
@@ -57,6 +59,39 @@ class Session202(Service):
     @command(21, "command 21")
     def Command21(self, call: Call) -> int:
         call.note(f"{call.arg('I')}")
+        return 0
+
+
+class ChatSession(Service):
+    """The session supervisor command 1202 hands out for the chat library (`nn::chat::gsv`). It speaks
+    TIPC. Its client reads a number from command 1 (it must be below 0x400) and sends it with command
+    11, which returns an event's readable side. siicl answers 0 and never signals the event. Command
+    103 sends a name of up to 8 bytes and the index of a slot the client has taken from a bitmap; the
+    client reads only the result."""
+
+    name = "gsv chat session"
+
+    def __init__(self, process) -> None:
+        super().__init__(process)
+        self.events: dict[int, Event] = {}
+
+    @command(1, "command 1")
+    def Command1(self, call: Call) -> int:
+        call.push("I", 0)
+        return 0
+
+    @command(11, "command 11 (event)")
+    def Command11(self, call: Call) -> int:
+        index = call.arg("I")
+        call.note(f"{index}")
+        self.events.setdefault(index, Event(f"gsv chat event {index}"))
+        call.move(self.events[index].readable)
+        return 0
+
+    @command(103, "command 103")
+    def Command103(self, call: Call) -> int:
+        name, index = call.args("8sI")
+        call.note(f"{name.rstrip(b'\0').decode('ascii', 'replace')!r}, slot {index}")
         return 0
 
 
@@ -456,4 +491,17 @@ class GraphicsSupervisor(Service):
     @command(1402, "command 1402 (GPU driver session)")
     def OpenNvService(self, call: Call) -> int:
         call.move(Session(NvService(self.process)))
+        return 0
+
+    @command(1201, "command 1201 (chat)")
+    def Command1201(self, call: Call) -> int:
+        return 0
+
+    @command(1202, "command 1202 (chat session)")
+    def OpenChatSession(self, call: Call) -> int:
+        call.move(Session(ChatSession(self.process)))
+        return 0
+
+    @command(1203, "command 1203 (chat)")
+    def Command1203(self, call: Call) -> int:
         return 0

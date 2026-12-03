@@ -226,6 +226,23 @@ def test_supervisor_sessions_hand_out_events_and_signal_them():
     assert struct.unpack_from("<III", p.cpu.read(p.main_thread.tls, 20), 8) == (0, 0, 63)
 
 
+def test_the_supervisor_hands_the_chat_library_a_session_with_an_event():
+    from siicl.kernel import ReadableEvent
+    from siicl.services import gfx
+
+    p = process()
+    _, msg = send(p, services.Session(gfx.GraphicsSupervisor(p)), tipc(1202))
+    chat = p.handles.get(msg.move_handles[0]).obj
+    assert isinstance(chat, gfx.ChatSession)
+    send(p, services.Session(chat), tipc(1))
+    assert struct.unpack_from("<II", p.cpu.read(p.main_thread.tls, 16), 8) == (0, 0)
+    _, msg = send(p, services.Session(chat), tipc(11, struct.pack("<I", 0)))
+    event = p.handles.get(msg.move_handles[0])
+    assert isinstance(event, ReadableEvent) and not event.signaled
+    text, _ = send(p, services.Session(chat), tipc(103, b"name\0\0\0\0" + struct.pack("<I", 1)))
+    assert text == "gsv chat session command 103('name', slot 1)"
+
+
 def test_the_display_session_opens_the_default_display():
     from siicl.services import gfx
 
@@ -414,8 +431,8 @@ def test_chat_makes_a_user_service_with_an_event_nobody_signals():
     assert text == "chat:u CreateUserService -> chat IUserService"
     user = services.Session(p.handles.get(msg.move_handles[0]).obj)
     assert isinstance(user.obj, misc.ChatUserService)
-    _, msg = send(p, user, cmif(0))
+    _, msg = send(p, user, cmif(1))
     event = p.handles.get(msg.copy_handles[0])
     assert isinstance(event, ReadableEvent) and not event.signaled
-    _, again = send(p, user, cmif(0))
+    _, again = send(p, user, cmif(1))
     assert p.handles.get(again.copy_handles[0]) is event
