@@ -147,8 +147,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jobs", type=int, default=None, help="processes (default: one per CPU)")
     args = parser.parse_args(argv)
     out = paths.ensure_outside_repo(args.out)
-    (out / "programs").mkdir(parents=True, exist_ok=True)
-    (out / "expected").mkdir(exist_ok=True)
+    for folder in (out / "programs", out / "expected"):
+        # Through a link the output could go anywhere, the repository included.
+        if paths.is_link(folder):
+            print(f"shader_check: {folder} is a link; it writes only to a folder of its own", file=sys.stderr)
+            return 2
+        folder.mkdir(parents=True, exist_ok=True)
 
     reader = vzip.VzipReader.open(args.nup)
     binaries = []
@@ -167,15 +171,15 @@ def main(argv: list[str] | None = None) -> int:
                 n = len(lines)
                 name = hashlib.sha1(program).hexdigest() + ".bin"
                 if not (out / "programs" / name).exists():
-                    (out / "programs" / name).write_bytes(program)
+                    paths.write_file(out / "programs" / name, program)
                 if spv is not None:
-                    (out / "expected" / f"{n}.spv").write_bytes(spv)
+                    paths.write_file(out / "expected" / f"{n}.spv", spv)
                 else:
                     # A module left by an earlier run would be read as this case's.
                     (out / "expected" / f"{n}.spv").unlink(missing_ok=True)
                 lines.append(f"{n}\t{call}\t{name}\t{options}\t{result}\n")
                 calls[f"{call.split()[0]} {'ok' if not result.startswith('error=') else 'error'}"] += 1
-    (out / "manifest.tsv").write_text("".join(lines), encoding="utf-8")
+    paths.write_file(out / "manifest.tsv", "".join(lines).encode("utf-8"))
     print(f"{len(binaries)} shader binaries, {len(lines)} cases in {out}")
     for key, count in sorted(stages.items()) + sorted(calls.items()):
         print(f"  {count:6}  {key}")

@@ -31,6 +31,9 @@
 //!   Python has SPIR-V too, and count the failures.
 //! - `--write`: save the Rust SPIR-V of each mismatch as `rust/<n>.spv` in the folder.
 //!
+//! It exits with 1 when a case differs or a Rust module is invalid, and with 2 when it can't run. It
+//! writes no file through a link.
+//!
 //! What it reads and writes is taken from a game dump, so it refuses a folder inside the
 //! repository.
 
@@ -590,7 +593,8 @@ struct Tally {
     matches: u64,
 }
 
-fn check(options: &Options) -> Result<(), String> {
+/// Check the cases; true when every one matches and, with `--validate`, every module is valid.
+fn check(options: &Options) -> Result<bool, String> {
     let dir = &options.dir;
     let manifest_path = dir.join("manifest.tsv");
     let manifest = fs::read_to_string(&manifest_path)
@@ -603,7 +607,14 @@ fn check(options: &Options) -> Result<(), String> {
     let mut validate = options.validate;
     let mut out = BufWriter::new(io::stdout().lock());
     if options.write {
-        fs::create_dir_all(dir.join("rust")).map_err(|err| err.to_string())?;
+        let rust_dir = dir.join("rust");
+        fs::create_dir_all(&rust_dir).map_err(|err| format!("{}: {err}", rust_dir.display()))?;
+        if is_link(&rust_dir) {
+            return Err(format!(
+                "{} is a link; the check writes only to a folder of its own",
+                rust_dir.display()
+            ));
+        }
     }
     for line in manifest.lines() {
         let Some(case) = Case::parse(line) else {
@@ -638,8 +649,7 @@ fn check(options: &Options) -> Result<(), String> {
             if options.write
                 && let Some(spirv) = &rust.spirv
             {
-                let path = dir.join("rust").join(format!("{}.spv", case.n));
-                fs::write(&path, spirv).map_err(|err| format!("{}: {err}", path.display()))?;
+                write_file(&dir.join("rust").join(format!("{}.spv", case.n)), spirv)?;
             }
         } else {
             tally.matches += 1;
@@ -692,10 +702,34 @@ fn check(options: &Options) -> Result<(), String> {
     }
     if options.only.is_none() {
         let path = dir.join("mismatches.tsv");
-        fs::write(&path, &mismatches).map_err(|err| format!("{}: {err}", path.display()))?;
+        write_file(&path, mismatches.as_bytes())?;
         let _ = writeln!(out, "\nfirst differences: {}", path.display());
     }
-    out.flush().map_err(|err| err.to_string())
+    out.flush().map_err(|err| err.to_string())?;
+    Ok(groups.is_empty() && invalid.is_empty())
+}
+
+/// Whether `path` is a symbolic link, or a junction on Windows (`paths.is_link`).
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Write `data` as the file `path` without following a link there (`paths.write_file`): the bytes
+/// go to a new file in the same folder, which then takes the name, so a link at `path` is replaced
+/// rather than written through.
+fn write_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let result = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .and_then(|mut file| file.write_all(data))
+        .and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result.map_err(|err| format!("{}: {err}", path.display()))
 }
 
 /// Both results of the case of `--only`, and where they first differ.
@@ -797,7 +831,8 @@ fn summary(
 fn main() -> ExitCode {
     let result = options().and_then(|options| check(&options));
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
         Err(message) => {
             eprintln!("{message}");
             ExitCode::from(2)
