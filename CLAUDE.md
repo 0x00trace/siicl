@@ -20,6 +20,7 @@ Never commit game files or anything taken from them. This covers dumps, extracte
 
 ## Commands
 
+- Rust tests, lint and format: `cargo test`, `cargo clippy --all-targets` and `cargo fmt`. Build for Windows in WSL: `cargo build --release --target x86_64-pc-windows-gnu`
 - Tests: `uv run --offline pytest`. The system `pytest` does not work: it can't import `unicorn` from the project's environment.
 - Lint and format: `uvx ruff check` and `uvx ruff format`
 - Describe a dump: `uv run siicl info <file.nup>`
@@ -37,6 +38,7 @@ Never commit game files or anything taken from them. This covers dumps, extracte
 
 - Targets: native Linux and native Windows (stage 5 of milestone 4 in `docs/roadmap.md` builds the Windows side). Keep platform code behind the seams that milestone's design decisions name: the Vulkan loader, the window and its input, the native libraries, file locks and paths. Don't add assumptions that hold only on Linux to new code. In WSL on the reference host, Vulkan has only lavapipe, which renders on the CPU: its images are right, but speed is measured natively on Windows.
 
+- The runtime is being rewritten in Rust (stages 6 and 7 of milestone 4 in `docs/roadmap.md`): a cargo workspace at the root, with its crates in `crates/`. Until a Rust part replaces its Python module, the Python module is the reference it is checked against, so keep the two in step. The crates may use `ash`, `winit`, `zstd`, `lz4_flex`, `cmake` and `cc` (and `gilrs` for controllers); add no other crate without asking. Rust tests build their synthetic data the way the Python tests do.
 - Python 3.14. The runtime uses the standard library (`compression.zstd`, and `ctypes` for the system liblz4, pacman package `lz4`) and one package from PyPI: `unicorn`, the CPU emulator that runs game code. Add no other runtime packages without asking.
 - The scanner runs `aarch64-linux-gnu-objdump` (pacman package `aarch64-linux-gnu-binutils`). Tests also use `aarch64-linux-gnu-as` from the same package.
 - `nvdisasm` comes from the pacman package `cuda` and is in `/opt/cuda/bin`. The shader tests that need it skip when it is missing.
