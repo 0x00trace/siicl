@@ -226,6 +226,18 @@ def test_supervisor_sessions_hand_out_events_and_signal_them():
     assert struct.unpack_from("<III", p.cpu.read(p.main_thread.tls, 20), 8) == (0, 0, 63)
 
 
+def test_the_supervisor_answers_the_memory_a_window_image_needs():
+    from siicl.services import gfx
+
+    p = process()
+    session = services.Session(gfx.GraphicsSupervisor(p))
+    preference = struct.pack("<16I", 0, 2, (100 - 1) | (50 - 1) << 16, 0, 3, 0x10, 1, 1, *[0] * 8)
+    text, _ = send(p, session, tipc(1510, preference + struct.pack("<I", 2)))
+    assert text.startswith("gsv IGraphicsSupervisor command 1510 (image requirement)(100x50, format 3")
+    result, size, alignment = struct.unpack_from("<IQQ", p.cpu.read(p.main_thread.tls, 28), 8)
+    assert (result, size, alignment) == (0, 448 * 128 * 2, 0x20000)
+
+
 def test_the_supervisor_hands_the_chat_library_a_session_with_an_event():
     from siicl.kernel import ReadableEvent
     from siicl.services import gfx
@@ -436,3 +448,14 @@ def test_chat_makes_a_user_service_with_an_event_nobody_signals():
     assert isinstance(event, ReadableEvent) and not event.signaled
     _, again = send(p, user, cmif(1))
     assert p.handles.get(again.copy_handles[0]) is event
+
+
+def test_chat_makes_a_camera_service_from_a_u64_and_the_process_id():
+    from siicl.services import misc
+
+    p = process()
+    session = services.Session(misc.Chat(p))
+    text, msg = send(p, session, cmif(3, struct.pack("<Q", 0x12), pid=0))
+    assert text == "chat:u CreateCameraService(0x12, process ID) -> chat camera service"
+    assert response(msg)[0] == 0
+    assert isinstance(p.handles.get(msg.move_handles[0]).obj, misc.ChatCameraService)

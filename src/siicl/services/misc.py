@@ -130,12 +130,20 @@ class ChatUserService(Service):
         return 0
 
 
+class ChatCameraService(Service):
+    """The object chat:u command 3 makes for the SDK's virtual camera, which shares a player's camera in a chat.
+    It answers no command yet: the boot calls none."""
+
+    name = "chat camera service"
+
+
 @service("chat:u")
 class Chat(Service):
     """Voice and video chat between players, new on the Switch 2. No public documentation names the commands.
 
     The SDK's chat library makes a user service object with command 0 and takes an event from the object's
-    command 1. siicl never signals the event: nobody chats.
+    command 1. siicl never signals the event: nobody chats. Command 3 makes the virtual camera's object the same way,
+    from a u64 and the process ID.
     """
 
     name = "chat:u"
@@ -143,4 +151,11 @@ class Chat(Service):
     @command(0)
     def CreateUserService(self, call: Call) -> int:
         call.push_object(ChatUserService(self.process))
+        return 0
+
+    @command(3)
+    def CreateCameraService(self, call: Call) -> int:
+        (value,) = call.args("Q")
+        call.note(f"{value:#x}, process ID")
+        call.push_object(ChatCameraService(self.process))
         return 0

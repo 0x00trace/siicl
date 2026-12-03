@@ -123,7 +123,7 @@ Services so far, each with the commands the sample has used:
 | `acc:u0` | One user account |
 | `csrng` | Random bytes, made from a fixed seed so that every run is the same |
 | `ssl`, `ssl:s` | TLS: the game sets the interface version and makes no connection |
-| `chat:u` | Chat between players: a user service object whose event is never signalled |
+| `chat:u` | Chat between players: a user service object whose event is never signalled (command 0), and an object for the virtual camera, which shares a player's camera in a chat (command 3: a u64 and the process ID in; the object answers nothing yet) |
 | `ldr:ro` | Takes the process handle |
 | `hid` | Input: the applet resource and its shared memory, which stays zeroed, so no controllers are connected. The memory takes the size of its first mapping (0x40000 bytes in the sample, as on the Switch 1). |
 | Graphics supervisor | Reached with ISelfController GetGraphicsSupervisor, not through `sm:`. Its sessions include the display library's. See below. |
@@ -154,6 +154,7 @@ Supervisor:
 | 1201 | `nn::chat::gsv::Initialize` | Nothing | Result |
 | 1202 | the same | Nothing | Handle: a session for the chat library (see below) |
 | 1203 | the chat library's finalization | Nothing | Result |
+| 1510 | the window system's image setup | An image preference of 16 u32s (0, a version, (width - 1) and (height - 1) as two u16s, a format code, a usage mask, flags, zeros) and a u32, probably the number of images | The size and the alignment the image's memory needs, two u64s after the result. The client raises the alignment to at least 0x1000 and rounds the size up to it. siicl answers for 4 bytes a pixel in the GPU's block-linear layout (the height rounded up to 128 rows) and a 128 KiB alignment, until it knows the formats. |
 
 The session from 202: command 1 returns a u32, which must be below 0x400; command 21 sends it back, capped at 63. siicl answers 63.
 

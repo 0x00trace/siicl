@@ -14,6 +14,7 @@ number and by what the sample sends:
   (`nn::nvsrv`)
 - 1201, 1203: no arguments (the chat library, `nn::chat::gsv`, initializing and finalizing)
 - 1202: no arguments; the response carries one handle, the chat library's session
+- 1510: an image preference (64 bytes) and a u32; the response carries the image's size and alignment
 """
 
 from __future__ import annotations
@@ -28,6 +29,10 @@ from siicl.services.nv import NvService
 # 1, a value, a size below 0x1000, then offsets into the read-only memory (3rd, 5th and 7th words
 # after the size) and into the read-write memory (4th and 6th). The values are guesses for now.
 QUEUE_HEADER = (1, 0, 0x800, 0x40, 0x0, 0x80, 0x40, 0x1000)
+
+# What command 1510 assumes of every window image until siicl knows the formats (see there).
+IMAGE_BYTES_PER_PIXEL = 4
+IMAGE_ALIGNMENT = 0x20000
 
 # The partitions of the GPU address space the supervisor reports. NVN reserves the GPU addresses that
 # mirror the CPU's (the 39-bit address space from 128 MiB) in the user partition, and then allocates
@@ -504,4 +509,21 @@ class GraphicsSupervisor(Service):
 
     @command(1203, "command 1203 (chat)")
     def Command1203(self, call: Call) -> int:
+        return 0
+
+    # The memory a window image needs, for the window system's image setup. The preference is 16 u32s:
+    # 0, a version (2), (width - 1) | (height - 1) << 16, then a format code and a usage mask, flags and
+    # zeros. A u32 follows (1 in the sample), probably the number of images. The client reads the size
+    # and the alignment (u64s after the result), raises the alignment to at least 0x1000 and rounds the
+    # size up to it. siicl does not know the formats yet, so it answers for 4 bytes a pixel in the GPU's
+    # block-linear layout: rows of 64-byte multiples, the height rounded up to 128 rows, and an
+    # alignment of 128 KiB, the GPU's big page.
+    @command(1510, "command 1510 (image requirement)")
+    def ImageRequirement(self, call: Call) -> int:
+        words = call.args("16II")
+        extent, image_format, usage, count = words[2], words[4], words[5], words[16]
+        width, height = (extent & 0xFFFF) + 1, (extent >> 16) + 1
+        size = -(-width * IMAGE_BYTES_PER_PIXEL // 64) * 64 * -(-height // 128) * 128 * max(count, 1)
+        call.note(f"{width}x{height}, format {image_format}, usage {usage:#x}, {count} -> {size:#x}")
+        call.push("QQ", size, IMAGE_ALIGNMENT)
         return 0
