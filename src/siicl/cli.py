@@ -177,7 +177,11 @@ def cmd_boot(args: argparse.Namespace) -> int:
         return 2
     process = kernel.Process(mods, npdm.parse(npdm_raw) if npdm_raw else None, cpu=backend)
     process.stub_unknown = args.stub_unknown
-    process.gpu = args.gpu
+    process.gpu = args.gpu if args.gpu is not None else _default_gpu()
+    process.frames_dir = out_dir / "frames"
+    process.max_frames, process.frame_step = args.frames, args.frame_step
+    for old in process.frames_dir.glob("frame-*.png"):
+        old.unlink()
     log_path = out_dir / "boot.log"
     reader = nup.NupReader(source) if not source.is_dir() else None
     if reader is not None:
@@ -190,11 +194,20 @@ def cmd_boot(args: argparse.Namespace) -> int:
             f"siicl boot log for {source.name}" + (f", title {title_id:016X}" if title_id is not None else ""), file=log
         )
         end = boot.boot(process, log, max_seconds=args.seconds)
+        backend = process.services.get("gpu backend")
+        if backend is not None:
+            print(backend.summary(), file=log)
+            backend.close()
     if reader is not None:
         reader.close()
     print(f"stopped at {process.seconds:.6f} s: {boot.describe_end(process, end)}")
     print(f"Wrote {log_path}", file=sys.stderr)
     return 0
+
+
+def _default_gpu() -> str:
+    """The GPU backend of a boot that names none."""
+    return "null"
 
 
 def _gib(n: int) -> str:
@@ -682,10 +695,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     bt.add_argument(
         "--gpu",
-        choices=("null", "off"),
-        default="null",
-        help="run each submit's work through the GPU engines and log its clears, draws and dispatches (null), "
-        "or only write its semaphore releases (off)",
+        choices=("vulkan", "null", "off"),
+        default=None,
+        help="run each submit's work through the GPU engines and carry out its clears on a Vulkan device, "
+        "writing presented frames as PNG files (vulkan), log its clears, draws and dispatches (null), "
+        "or only write its semaphore releases (off). Default: null",
+    )
+    bt.add_argument(
+        "--frames", type=int, default=10, metavar="N", help="with --gpu vulkan, write at most N frames (default 10)"
+    )
+    bt.add_argument(
+        "--frame-step",
+        type=int,
+        default=150,
+        metavar="K",
+        help="with --gpu vulkan, write one frame in K presents, from the first (default 150)",
     )
     bt.set_defaults(func=cmd_boot)
 

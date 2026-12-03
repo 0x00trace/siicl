@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import struct
 
+from siicl import gpuvk
 from siicl.kernel import Event
 from siicl.services.base import Call, Service, Session, command
 from siicl.services.nv import NvService
@@ -628,9 +629,14 @@ class DisplaySession(Service):
         width, height = call.args("HH", 16 + 4)
         sync = bytes(call.payload[80:96]).ljust(16, b"\0")
         self.presents += 1
+        frame = ""
+        backend = gpuvk.process_backend(self.process)
+        if backend is not None:
+            images = self.process.services.get("window images", [])
+            frame = backend.present(self.presents, width + 1, height + 1, images, value)
         call.note(
             f"layer {layer:#x}, slot {slot}, recorder {value}, {width + 1}x{height + 1}, sync {sync.hex()}, "
-            f"frame {self.presents}"
+            f"frame {self.presents}" + (f", {frame}" if frame else "")
         )
         call.push("Q", self.FRAME_SLOTS)
         call.push("16s", sync)
@@ -803,6 +809,13 @@ class GraphicsSupervisor(Service):
     def Command315(self, call: Call) -> int:
         image, value = call.args("II")
         call.note(f"image {image}, {value}")
+        # The window images, in the order they come, for the presents to show.
+        preference, _, memory = self.native_images.get(image, (None, 0, 0))
+        binding = self.native_memory.get(memory, (None, 0, None))[2]
+        if preference is not None and binding is not None:
+            extent = preference[2]
+            desc = gpuvk.window_image(binding[0], (extent & 0xFFFF) + 1, (extent >> 16) + 1)
+            self.process.services.setdefault("window images", []).append(desc)
         return 0
 
     @command(1402, "command 1402 (GPU driver session)")

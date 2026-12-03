@@ -256,7 +256,9 @@ class Process:
         self.romfs = None  # the game's romfs image (siicl.romfs.RomFsImage), if it has one
         self.save_root = None  # the host folder that holds the game's save data (a pathlib.Path), if any
         self.stub_unknown = False  # answer unknown service commands with success instead of ending the run
-        self.gpu = "null"  # the GPU backend the channels run their work on: "null" records it, "off" skips it
+        self.gpu = "null"  # the GPU backend the channels run their work on: "vulkan", "null" records it, "off" skips it
+        self.frames_dir = None  # where the vulkan backend writes presented frames as PNG files
+        self.max_frames, self.frame_step = 10, 150  # it writes at most max_frames, one per frame_step presents
         self.stubbed: list[str] = []
         self.condvar_waiters: list[Thread] = []
         self.arbiter_waiters: list[Thread] = []

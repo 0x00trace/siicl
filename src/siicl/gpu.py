@@ -17,7 +17,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from siicl import gpfifo, gpucopy, mme
+from siicl import gpfifo, gpucopy, mme, surfaces
 
 THREE_D, COMPUTE = gpfifo.THREE_D, 0xC7C0
 
@@ -38,6 +38,9 @@ SET_VERTEX_ARRAY_START, DRAW_VERTEX_ARRAY = 0xD74, 0xD78
 SET_COLOR_CLEAR_VALUE = 0xD80  # four words
 SET_Z_CLEAR_VALUE, SET_STENCIL_CLEAR_VALUE = 0xD90, 0xDA0
 SET_ZT_A, SET_ZT_B = 0xFE0, 0xFE4
+SET_CLEAR_RECT_HORIZONTAL, SET_CLEAR_RECT_VERTICAL = 0xD6C, 0xD70  # min 15:0, max 31:16
+SET_SCISSOR_ENABLE, SET_SCISSOR_HORIZONTAL, SET_SCISSOR_VERTICAL = 0xE00, 0xE04, 0xE08  # scissor 0
+SET_CLEAR_SURFACE_CONTROL = 0x10F8  # bit 4 clear rect, bit 8 scissor 0, bit 12 viewport clip 0
 DRAW_VERTEX_ARRAY_INSTANCE_FIRST, DRAW_VERTEX_ARRAY_INSTANCE_SUBSEQUENT = 0x1214, 0x1218
 DRAW_INLINE_INDEX4X8, DRAW_INLINE_INDEX, DRAW_INLINE_INDEX2X16 = 0x1304, 0x15E8, 0x15F0
 END, BEGIN = 0x1614, 0x1618
@@ -107,6 +110,9 @@ class Clear:
     stencil: int
     color_address: int  # GPU address of the selected colour target
     depth_address: int
+    color_surface: surfaces.SurfaceDesc | None = None  # the selected colour target, if valid
+    depth_surface: surfaces.SurfaceDesc | None = None
+    rect: tuple[int, int, int, int] | None = None  # (x, y, w, h) when a clear rect or scissor limits it
 
     @property
     def target(self) -> int:
@@ -278,8 +284,29 @@ class Engine3D(MacroEngine):
                 self.state(SET_STENCIL_CLEAR_VALUE),
                 self._address(target, target + 4),
                 self._address(SET_ZT_A, SET_ZT_B),
+                surfaces.target_desc(self.regs, value >> 6 & 0xF) if value & 0x3C else None,
+                surfaces.depth_desc(self.regs) if value & 3 else None,
+                self._clear_rect(),
             )
         )
+
+    def _clear_rect(self) -> tuple[int, int, int, int] | None:
+        """The rectangle the clear rect and scissor 0 limit a clear to, or None for all of it."""
+        control = self.state(SET_CLEAR_SURFACE_CONTROL)
+        bounds = []
+        if control >> 4 & 1:
+            bounds.append((self.state(SET_CLEAR_RECT_HORIZONTAL), self.state(SET_CLEAR_RECT_VERTICAL)))
+        if control >> 8 & 1 and self.state(SET_SCISSOR_ENABLE) & 1:
+            bounds.append((self.state(SET_SCISSOR_HORIZONTAL), self.state(SET_SCISSOR_VERTICAL)))
+        if control >> 12 & 1:
+            self.executor.once("clear viewport clip", "clear limited to viewport 0: not applied")
+        if not bounds:
+            return None
+        x0 = max(h & 0xFFFF for h, _ in bounds)
+        x1 = min(h >> 16 for h, _ in bounds)
+        y0 = max(v & 0xFFFF for _, v in bounds)
+        y1 = min(v >> 16 for _, v in bounds)
+        return x0, y0, max(0, x1 - x0), max(0, y1 - y0)
 
     def _read_fifoed(self, length: int) -> None:
         """Memory read into the running macro's parameters, which it loads next."""
@@ -404,6 +431,11 @@ class Executor:
         if not self.unknown[(klass, method)]:
             self.note(f"unknown method {klass:#x}:{method:#x}")
         self.unknown[(klass, method)] += 1
+
+    def present(self, number: int, width: int, height: int, images: list, hint: int = 0) -> str:
+        """Show presented frame `number`: the backend writes it out if it can. Returns what it did."""
+        present = getattr(self.backend, "present", None)
+        return present(number, width, height, images, hint) if present is not None else ""
 
     def stats(self) -> str:
         """The events and messages since the last call, for the submit's log line."""

@@ -15,7 +15,7 @@ import struct
 from collections.abc import Callable
 from typing import ClassVar
 
-from siicl import gpfifo, gpu
+from siicl import gpfifo, gpu, gpuvk
 from siicl.kernel import Event, Unimplemented
 from siicl.services.base import Call, Service, command, stub
 
@@ -659,7 +659,9 @@ class NvHostGpu(Device):
             return memory.write(self.process.cpu, address, data)
 
         if self.executor is None and getattr(self.process, "gpu", "null") != "off":
-            self.executor = gpu.Executor(self.decoder, self.semaphores, read=read, write=write)
+            backend = gpuvk.process_backend(self.process)
+            options = {"backend": backend} if backend is not None else {}
+            self.executor = gpu.Executor(self.decoder, self.semaphores, read=read, write=write, **options)
         if self.executor is not None:
             self.executor.read, self.executor.write = read, write
         for entry, segment in gpfifo.read_segments(entries, read):
