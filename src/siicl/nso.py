@@ -6,11 +6,12 @@ import hashlib
 import struct
 from dataclasses import dataclass
 
-from siicl import lz4
+from siicl import lz4, zbic
 
 MAGIC = b"NSO0"
 HEADER_SIZE = 0x100
 SEGMENT_NAMES = ("text", "rodata", "data")
+FLAG_ZBIC = 1 << 7  # compressed segments are ZBIC frames, not LZ4 blocks
 
 
 class NsoError(ValueError):
@@ -44,7 +45,15 @@ class Nso:
         if end > len(self.raw):
             raise NsoError(f"{name} segment runs past the end of the file")
         stored = self.raw[seg.file_offset : end]
-        data = lz4.decompress_block(stored, seg.size) if seg.compressed else stored
+        if not seg.compressed:
+            data = stored
+        elif self.flags & FLAG_ZBIC:
+            try:
+                data = zbic.decompress(stored)
+            except zbic.ZbicError as e:
+                raise NsoError(f"{name} segment: {e}") from None
+        else:
+            data = lz4.decompress_block(stored, seg.size)
         if len(data) != seg.size:
             raise NsoError(f"{name} segment is {len(data)} bytes, expected {seg.size}")
         if seg.hashed and hashlib.sha256(data).digest() != seg.sha256:

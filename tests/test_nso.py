@@ -17,6 +17,22 @@ def test_reads_segments(compress):
     assert exe.module_id == b"\x11" * 32
 
 
+def test_reads_zbic_segments():
+    rodata = b"".join(i.to_bytes(4, "little") for i in range(0, 200_000, 3))
+    exe = nso.parse(build_nso(TEXT, rodata, b"data!!" * 100, zbic=True))
+    assert exe.raw[exe.segments["text"].file_offset :][:4] == b"ZBIC"
+    assert exe.segment_data("text") == TEXT
+    assert exe.segment_data("rodata") == rodata
+    assert exe.segment_data("data") == b"data!!" * 100
+
+
+def test_rejects_damaged_zbic_segment():
+    raw = bytearray(build_nso(TEXT, zbic=True))
+    raw[0x100 + 20] ^= 0xFF
+    with pytest.raises(nso.NsoError, match="text"):
+        nso.parse(bytes(raw)).segment_data("text")
+
+
 def test_rejects_segment_whose_hash_does_not_match():
     raw = bytearray(build_nso(TEXT, compress=False))
     raw[0x100] ^= 0xFF
