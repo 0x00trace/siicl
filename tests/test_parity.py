@@ -92,4 +92,39 @@ def test_a_shared_output_place_is_refused(tmp_path, option):
 
 def test_a_boot_runs_the_reference_on_dynarmic(tmp_path):
     out = parity(tmp_path, "boot", "x", reference=side(tmp_path, "a"), candidate=side(tmp_path, "b"))
-    assert out.returncode == 1 and "line 3, reference: --cpu" in out.stdout
+    assert out.returncode == 1 and "line 2, reference: --cpu" in out.stdout
+
+
+def test_a_reference_command_and_a_relative_input_are_part_of_the_cache_key(tmp_path):
+    for name in ("one", "two"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "game.nup").write_bytes(b"x")
+    a, b = side(tmp_path, "a", "first"), side(tmp_path, "b", "first")
+    assert parity(tmp_path, "info", "game.nup", reference=a, candidate=b, cwd=tmp_path / "one").stdout == "same\n"
+    # Another reference command, or the same name in another folder, runs the reference again.
+    other = side(tmp_path, "c", "second")
+    assert parity(tmp_path, "info", "game.nup", reference=other, candidate=b, cwd=tmp_path / "one").returncode == 1
+    assert parity(tmp_path, "info", "game.nup", reference=other, candidate=b, cwd=tmp_path / "two").returncode == 1
+
+
+@pytest.mark.parametrize("args", [["boot", "x", "--sa=/tmp/x"], ["boot", "x", "--ou", "y"], ["--ignore"]])
+def test_abbreviated_output_options_and_a_missing_pattern_are_refused(tmp_path, args):
+    out = parity(tmp_path, *args, reference=side(tmp_path, "a"), candidate=side(tmp_path, "b"))
+    assert out.returncode == 2
+
+
+def test_a_side_that_does_not_start_is_not_the_same(tmp_path):
+    missing = str(tmp_path / "missing")
+    out = parity(tmp_path, "info", "x", reference=missing, candidate=missing)
+    assert out.returncode == 2 and "did not start" in out.stderr
+
+
+def test_the_dynarmic_option_goes_before_a_double_dash(tmp_path):
+    out = parity(tmp_path, "boot", "--", "-x", reference=side(tmp_path, "a"), candidate=side(tmp_path, "b"))
+    assert "line 2, reference: --cpu" in out.stdout
+
+
+def test_a_cache_folder_in_the_repository_is_refused(tmp_path):
+    env = dict(os.environ, XDG_CACHE_HOME=str(SCRIPT.parents[1] / ".cache"), SIICL_REFERENCE="HEAD")
+    out = subprocess.run(["bash", str(SCRIPT), "info", "x"], env=env, capture_output=True, text=True, check=False)
+    assert out.returncode == 2 and "in the repository" in out.stderr

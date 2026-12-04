@@ -39,6 +39,10 @@ work=${XDG_CACHE_HOME:-$HOME/.cache}/siicl/parity
 
 ignore=()
 while [[ ${1:-} == --ignore ]]; do
+    if [[ $# -lt 2 ]]; then
+        echo "parity: --ignore needs a pattern" >&2
+        exit 2
+    fi
     ignore+=(-e "$2")
     shift 2
 done
@@ -47,6 +51,13 @@ if [[ $# -eq 0 ]]; then
     exit 2
 fi
 
+case $work/ in
+"$repo"/*)
+    echo "parity: $work is in the repository; the output of a dump stays outside it" >&2
+    exit 2
+    ;;
+esac
+
 commit=$(git -C "$repo" rev-parse --verify --quiet "$rev^{commit}") || {
     echo "parity: no revision $rev; fetch the tags with: git fetch origin --tags" >&2
     exit 2
@@ -54,7 +65,8 @@ commit=$(git -C "$repo" rev-parse --verify --quiet "$rev^{commit}") || {
 
 for arg in "$@"; do
     case $arg in
-    --out | --out=* | --save | --save=*)
+    # and the abbreviations argparse accepts
+    --o | --o=* | --ou* | --sa* | --sav* | --save*)
         echo "parity: $arg would have both sides write to the same place; let each use its cache folder" >&2
         exit 2
         ;;
@@ -66,6 +78,11 @@ if [[ -n ${SIICL_REFERENCE_COMMAND:-} ]]; then
 else
     reference_command=(uv run --offline --frozen --project "$ref" siicl)
 fi
+
+# One run at a time uses the reference worktree, which holds one revision.
+mkdir -p "$work"
+exec 9>"$work/reference.lock"
+flock 9
 
 # The reference worktree, at the tag's commit, with its virtual environment and dynarmic built.
 if [[ -n ${SIICL_REFERENCE_COMMAND:-} ]]; then
@@ -107,8 +124,12 @@ uv_cache=$(uv cache dir)
 
 # The key of the reference run: the commit, the arguments, and each file argument's size and time.
 key=$( {
-    printf '%s\0' "$commit" "$@"
+    printf '%s\0' "$commit" "${reference_command[@]}" -- "$@"
     for arg in "$@"; do
+        arg=${arg#--*=}  # the value of --option=value
+        if [[ -e $arg ]]; then
+            realpath -e -- "$arg"
+        fi
         if [[ -f $arg ]]; then
             stat -L -c '%s %Y' -- "$arg"
         elif [[ -d $arg ]]; then
@@ -130,13 +151,19 @@ run() {
 mkdir -p "$work/reference" "$work/candidate"
 reference=$work/reference/$key
 if [[ ! -e $reference/status ]]; then
-    extra=()
+    args=("$@")
     if [[ $1 == boot ]]; then
-        extra=(--cpu dynarmic)
+        args=(boot --cpu dynarmic "${@:2}")  # before any --
     fi
     echo "parity: running the reference ($rev)" >&2
     part=$(mktemp -d "$reference.XXXXXX")
-    run "$part" "${reference_command[@]}" "$@" "${extra[@]}"
+    run "$part" "${reference_command[@]}" "${args[@]}"
+    if [[ $(cat "$part/status") -ge 126 && ! -s $part/stdout ]]; then
+        echo "parity: the reference did not start:" >&2
+        cat "$part/stderr" >&2
+        rm -rf "$part"
+        exit 2
+    fi
     # Another run of the same command may have finished first: keep its output.
     mv -T "$part" "$reference" 2>/dev/null || rm -rf "$part"
 fi
@@ -144,6 +171,12 @@ fi
 candidate_out=$(mktemp -d "$work/candidate/$key.XXXXXX")
 echo "parity: running ${candidate[*]}" >&2
 run "$candidate_out" "${candidate[@]}" "$@"
+exec 9>&-
+if [[ $(cat "$candidate_out/status") -ge 126 && ! -s $candidate_out/stdout ]]; then
+    echo "parity: the candidate did not start:" >&2
+    cat "$candidate_out/stderr" >&2
+    exit 2
+fi
 
 # filtered SIDE FILE: standard output or a log without the ignored lines, and with a side's cache
 # folder (the reference's is named as it ran, before it took its final name) written as <cache>; any
