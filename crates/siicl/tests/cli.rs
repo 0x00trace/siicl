@@ -154,6 +154,26 @@ Metadata records of the content that runs:
 ";
 
 #[test]
+fn a_repeated_option_takes_its_last_value_as_python_did() {
+    let dir = TempDir::new();
+    let src = dir.path().join("game.nup");
+    std::fs::write(&src, NupSpec::new(&[("top", b"tt", false)]).build()).unwrap();
+    let path = src.to_str().unwrap();
+    let (code, out, err) = run(&[
+        "info",
+        path,
+        "--verify",
+        "--verify",
+        "--verify-limit",
+        "1",
+        "--verify-limit",
+        "2",
+    ]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert!(out.ends_with("\n  top: hash matches\n"), "{out}");
+}
+
+#[test]
 fn a_bad_command_line_exits_with_status_2() {
     let (code, out, err) = run(&["info"]);
     assert_eq!((code, out.as_str()), (2, ""));

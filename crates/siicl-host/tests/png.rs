@@ -114,6 +114,8 @@ fn test_write_replaces_a_link_rather_than_following_it() {
 
 #[test]
 fn test_rejects_bad_input() {
+    assert!(png::encode(1 << 31, 1 << 31, &[], 4).is_err());
+    assert!(png::encode(u32::MAX, u32::MAX, &[], 4).is_err());
     assert!(png::encode(2, 2, &[0; 15], 4).is_err());
     assert!(png::encode(1, 1, &[0; 2], 2).is_err());
     assert!(png::encode(0, 1, b"", 4).is_err());

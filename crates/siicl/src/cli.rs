@@ -11,7 +11,9 @@ use siicl_dump::nup;
 #[derive(Parser)]
 #[command(
     name = "siicl",
-    about = "Research tools toward a Switch 2 compatibility layer."
+    about = "Research tools toward a Switch 2 compatibility layer.",
+    // As argparse: an option given again takes its last value.
+    args_override_self = true
 )]
 struct Cli {
     #[command(subcommand)]

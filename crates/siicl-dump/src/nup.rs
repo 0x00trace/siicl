@@ -544,7 +544,10 @@ impl NupReader {
             )));
         }
         let size = size.min(entry.size.saturating_sub(offset));
-        self.file.seek(SeekFrom::Start(entry.offset + offset))?;
+        let start = entry.offset.checked_add(offset).ok_or_else(|| {
+            NupError::new(format!("{} runs past the end of the container", entry.path))
+        })?;
+        self.file.seek(SeekFrom::Start(start))?;
         Ok(read_up_to(&mut self.file, size)?)
     }
 

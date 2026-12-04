@@ -437,6 +437,16 @@ fn test_declares_its_own_size() {
 }
 
 #[test]
+fn a_range_past_the_end_of_the_address_space_is_refused() {
+    let dir = TempDir::new();
+    let raw = with_files(|files| NupSpec::new(files).build());
+    let mut r = NupReader::open(write(&dir, "x.nup", &raw)).unwrap();
+    let mut entry = r.find("romfs/data.bin").unwrap().clone();
+    entry.offset = u64::MAX - 1;
+    assert!(r.read_range(&entry, 2, 3).is_err());
+}
+
+#[test]
 fn a_damaged_zstd_file_says_so() {
     let dir = TempDir::new();
     let mut raw = with_files(|files| NupSpec::new(files).build());

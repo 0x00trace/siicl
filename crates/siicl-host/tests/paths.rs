@@ -138,8 +138,11 @@ fn test_refuses_output_inside_the_repo() {
 fn test_finds_this_repository_as_project_root() {
     // The test executable runs from target/ in the checkout. CI runs the Windows tests from a folder
     // of their own, with no checkout around them.
+    // Cargo's --target-dir can put it elsewhere.
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    if !manifest.is_dir() {
+    let exe = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+    let workspace = manifest.parent().and_then(Path::parent);
+    if !workspace.is_some_and(|w| fs::canonicalize(w).is_ok_and(|w| exe.starts_with(w))) {
         eprintln!("skipped: not run from a checkout");
         return;
     }
@@ -163,6 +166,34 @@ fn resolve_folds_dots_in_the_part_that_does_not_exist() {
         .join(".")
         .join("c");
     assert_eq!(paths::resolve(&path), real.join("b").join("c"));
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_follows_a_link_after_a_folded_missing_folder() {
+    // As Python's Path.resolve: "missing/.." folds away, and the link after it is still followed.
+    let tmp = TempDir::new();
+    let real = fs::canonicalize(tmp.path()).unwrap();
+    let other = real.join("siicl");
+    checkout(&other, "siicl");
+    std::os::unix::fs::symlink(&other, real.join("link")).unwrap();
+    let path = real.join("missing").join("..").join("link").join("out");
+    assert_eq!(paths::resolve(&path), other.join("out"));
+    assert!(paths::ensure_outside_repo(&path, Some(&real.join("this"))).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn write_file_makes_a_file_only_its_owner_reads() {
+    // As Python's tempfile.mkstemp, whose file takes the name.
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new();
+    let path = tmp.path().join("out.bin");
+    paths::write_file(&path, b"one").unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 }
 
 #[test]

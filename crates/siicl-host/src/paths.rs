@@ -96,31 +96,25 @@ pub fn resolve(path: &Path) -> PathBuf {
         _ => path.to_path_buf(),
     };
     let absolute = std::path::absolute(&expanded).unwrap_or(expanded);
-    // Follow the links of the longest part that exists, then add the rest, folding its `..`.
-    let mut existing = absolute.as_path();
-    let mut rest = Vec::new();
-    loop {
-        if let Ok(real) = fs::canonicalize(existing) {
-            let mut out = real;
-            for part in rest.iter().rev() {
-                match part {
-                    Component::ParentDir => {
-                        out.pop();
-                    }
-                    Component::CurDir => {}
-                    other => out.push(other.as_os_str()),
+    // One component at a time, as os.path.realpath does: `..` leaves the folder resolved so far,
+    // and each step that exists is resolved, links and all, so a link after a missing folder that
+    // `..` took away is still followed.
+    let mut out = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => {
+                out.push(other.as_os_str());
+                if let Ok(real) = fs::canonicalize(&out) {
+                    out = real;
                 }
             }
-            return out;
-        }
-        match (existing.parent(), existing.components().next_back()) {
-            (Some(parent), Some(last)) => {
-                rest.push(last);
-                existing = parent;
-            }
-            _ => return absolute,
         }
     }
+    out
 }
 
 /// Refuse an output folder inside the SIICL repository (see CLAUDE.md): the checkout siicl runs
@@ -168,11 +162,12 @@ pub fn write_file(path: &Path, data: &[u8]) -> io::Result<()> {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         temp_name.push(format!(".{}-{n}.tmp", std::process::id()));
         let temp = folder.join(temp_name);
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-        {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // Only its owner may read it, as Python's tempfile.mkstemp has it.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&temp) {
             Ok(file) => break (temp, file),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),

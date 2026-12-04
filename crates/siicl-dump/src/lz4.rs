@@ -80,8 +80,9 @@ pub fn decompress_linked<'a>(
 
 /// Compress `data` into LZ4 blocks in linked mode (the inverse of [`decompress_linked`]).
 pub fn compress_linked(data: &[u8], block_size: usize) -> Vec<Vec<u8>> {
+    assert!(block_size > 0, "LZ4 blocks need a block size above 0");
     (0..data.len())
-        .step_by(block_size.max(1))
+        .step_by(block_size)
         .map(|pos| {
             let end = (pos + block_size).min(data.len());
             lz4_flex::block::compress_with_dict(&data[pos..end], &data[pos - pos.min(WINDOW)..pos])

@@ -68,8 +68,11 @@ pub fn encode_level(
             "PNG size must be positive, not {width}x{height}"
         )));
     }
-    let stride = width as usize * channels as usize;
-    let needed = stride * height as usize;
+    let too_large = || PngError(format!("PNG size {width}x{height}x{channels} is too large"));
+    let stride = (width as usize)
+        .checked_mul(channels as usize)
+        .ok_or_else(too_large)?;
+    let needed = stride.checked_mul(height as usize).ok_or_else(too_large)?;
     if pixels.len() < needed {
         return Err(PngError(format!(
             "{} bytes for {width}x{height}x{channels} needs {needed}",

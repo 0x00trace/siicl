@@ -56,6 +56,12 @@ fn the_head_of_a_block_stops_inside_a_match() {
 }
 
 #[test]
+#[should_panic(expected = "block size")]
+fn linked_blocks_need_a_block_size() {
+    lz4::compress_linked(b"data", 0);
+}
+
+#[test]
 fn linked_blocks_must_fill_the_output_exactly() {
     let data = noise(0x18000, 7);
     let blocks = lz4::compress_linked(&data, 0x10000);
