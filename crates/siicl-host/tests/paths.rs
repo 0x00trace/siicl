@@ -214,6 +214,21 @@ fn a_root_given_as_written_still_holds_its_folders() {
 }
 
 #[test]
+fn a_root_holds_its_folders_whatever_their_length() {
+    // Past 260 characters a Windows path keeps the verbatim prefix it is resolved with, unless the
+    // root's resolved path drops it the same way.
+    let tmp = TempDir::new();
+    let root = tmp.path().join("repo");
+    let deep = root
+        .join("a".repeat(100))
+        .join("b".repeat(100))
+        .join("c".repeat(80))
+        .join("sub");
+    fs::create_dir_all(&deep).unwrap();
+    assert!(paths::ensure_outside_repo(&deep, Some(&root)).is_err());
+}
+
+#[test]
 fn an_empty_path_is_the_current_folder() {
     // As Python's Path(""), which is ".".
     let cwd = paths::resolve(&std::env::current_dir().unwrap());

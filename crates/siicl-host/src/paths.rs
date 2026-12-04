@@ -107,7 +107,7 @@ pub fn resolve(path: &Path) -> PathBuf {
 
 /// `path` without the verbatim prefix (`\\\\?\\`) that canonicalizing gives it on Windows, as Python's
 /// resolve writes it, so that a folder as a user writes it is a prefix of the paths in it. A path
-/// that the prefix lets hold more than a plain path can keep it.
+/// that only the prefix can name keeps it.
 fn plain(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
@@ -122,9 +122,8 @@ fn plain(path: PathBuf) -> PathBuf {
             _ => None,
         };
         // Only where the plain path names the same file: no reserved names, trailing dots or
-        // spaces, and not too long.
+        // spaces. A long one is fine: the standard library adds the prefix back when it opens one.
         if let Some(plain) = plain
-            && plain.as_os_str().len() < 260
             && fs::canonicalize(&plain).is_ok_and(|again| again == path)
         {
             return plain;

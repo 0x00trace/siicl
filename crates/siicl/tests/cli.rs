@@ -205,6 +205,20 @@ fn a_limit_reads_as_python_reads_an_integer() {
 }
 
 #[test]
+fn an_option_may_be_abbreviated_as_with_argparse() {
+    let dir = TempDir::new();
+    let src = dir.path().join("game.nup");
+    std::fs::write(&src, NupSpec::new(&[("top", b"tt", false)]).build()).unwrap();
+    let (code, out, err) = run(&["info", src.to_str().unwrap(), "--verify", "--verify-l=1"]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert!(
+        out.ends_with("  skipped top (2 bytes, over --verify-limit)\n"),
+        "{out}"
+    );
+    assert_eq!(run(&["info", src.to_str().unwrap(), "--ver"]).0, 2); // --verify or --verify-limit
+}
+
+#[test]
 fn a_bad_command_line_exits_with_status_2() {
     let (code, out, err) = run(&["info"]);
     assert_eq!((code, out.as_str()), (2, ""));

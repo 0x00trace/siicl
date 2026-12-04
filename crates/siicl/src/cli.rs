@@ -12,8 +12,10 @@ use siicl_dump::nup;
 #[command(
     name = "siicl",
     about = "Research tools toward a Switch 2 compatibility layer.",
-    // As argparse: an option given again takes its last value.
-    args_override_self = true
+    // As argparse: an option given again takes its last value, and a long option may be shortened
+    // to any prefix that names only it.
+    args_override_self = true,
+    infer_long_args = true
 )]
 struct Cli {
     #[command(subcommand)]
