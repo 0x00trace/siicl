@@ -578,6 +578,8 @@ def test_a_channel_bound_to_another_group_uses_that_groups_macros(driver):
     fds = nv.state(p)["fds"]
     moved, other = fds[channels[0]], fds[channels[1]]
     call_ioctl(p, session, groups[0], request(1, "T", 2, 4), struct.pack("<i", channels[0]))
+    submit_words(p, session, channels[0], bind)  # unbound: macros of its own
+    assert moved.executor.ram.words is not fds[groups[0]].macro_ram.words
     call_ioctl(p, session, groups[1], request(1, "T", 1, 4), struct.pack("<i", channels[0]))
     submit_words(p, session, channels[0], bind)
     assert moved.executor.ram.words is other.executor.ram.words

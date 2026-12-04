@@ -456,6 +456,7 @@ class NvHostTsgGpu(Device):
         channel = device_at(self.process, fd)
         if isinstance(channel, NvHostGpu):
             channel.tsg = None
+            channel.executor = None  # its next submit makes an executor with macros of its own
         call.note(f"channel fd {fd}")
         return NV_OK, data, None
 

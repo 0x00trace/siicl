@@ -501,9 +501,10 @@ class Process:
                     self.ticks = max(self.ticks, min(timer[0] for timer in self.timers))
                     self._run_timers()
                     continue
-                self.ticks = max(self.ticks, min(deadlines))
-                self._time_out()
+                # A timer due first runs first: what it signals may end a wait before the wait times out.
+                self.ticks = max(self.ticks, min(deadlines + [timer[0] for timer in self.timers]))
                 self._run_timers()
+                self._time_out()
                 continue
             idle_from = None
             self.switch_to(thread)

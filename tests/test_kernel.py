@@ -691,6 +691,35 @@ def test_a_timer_wakes_a_thread_that_waits_without_a_timeout(tmp_path):
     assert end.reason == "exit"
 
 
+def test_a_timer_wakes_a_waiting_thread_before_its_timeout(tmp_path):
+    from siicl.kernel import Event
+
+    def build(source):
+        return kernel.Process({"rtld": build_nso(assemble(source, tmp_path), bss=0)}, npdm())
+
+    event = Event("timer test")
+    handle = build("svc #0x07").handles.add(event.readable)
+    p = build(
+        f"""
+        sub sp, sp, #16
+        mov w9, #{handle & 0xFFFF}
+        movk w9, #{handle >> 16}, lsl #16
+        str w9, [sp]
+        mov x1, sp
+        mov w2, #1
+        movz x3, #0x05f5, lsl #16
+        movk x3, #0xe100
+        svc #0x18
+        mov x20, x0
+        svc #0x07
+        """
+    )  # waits up to 100 ms for an event a timer signals after 5 ms
+    assert p.handles.add(event.readable) == handle
+    p.every(0.005, lambda: event.signal(p))
+    end = p.run(io.StringIO(), max_seconds=1.0)
+    assert end.reason == "exit" and p.cpu.x(20) == 0  # signaled, not timed out
+
+
 def test_waiting_for_what_no_timer_signals_is_still_a_deadlock(tmp_path):
     end = _wait_for_event_then_exit(tmp_path, lambda p, event: p.every(0.005, lambda: None))
     assert end.reason == "deadlock"
