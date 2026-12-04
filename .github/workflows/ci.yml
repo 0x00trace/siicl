@@ -18,6 +18,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+# bash -e without pipefail is the default; with `shell: bash` a failed command in a pipeline fails the step.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   rust:
     runs-on: ubuntu-latest

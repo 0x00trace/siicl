@@ -21,7 +21,13 @@
 # argument that is a file, so a reference run is made once.
 #
 # The candidate is target/release/siicl of this checkout, or the command $SIICL_CANDIDATE gives
-# (split on spaces). SIICL_REFERENCE names another revision than pyref-1.
+# (split on spaces). SIICL_REFERENCE names another revision than pyref-1, and SIICL_REFERENCE_COMMAND
+# a command to run instead of the reference worktree's siicl (for the script's own tests).
+#
+# Both sides see the same arguments from the same folder. An argument that is a file or folder is
+# part of the cache key with the size and time of each file in it. --out and --save are refused:
+# both sides would write to the same place. Where a side's standard output or a log names its cache
+# folder, the folder is written as <cache>, so the two sides compare equal.
 #
 # All output stays in ~/.cache/siicl: never put what this script writes in the repository.
 set -euo pipefail
@@ -46,22 +52,44 @@ commit=$(git -C "$repo" rev-parse --verify --quiet "$rev^{commit}") || {
     exit 2
 }
 
+for arg in "$@"; do
+    case $arg in
+    --out | --out=* | --save | --save=*)
+        echo "parity: $arg would have both sides write to the same place; let each use its cache folder" >&2
+        exit 2
+        ;;
+    esac
+done
+
+if [[ -n ${SIICL_REFERENCE_COMMAND:-} ]]; then
+    read -ra reference_command <<<"$SIICL_REFERENCE_COMMAND"
+else
+    reference_command=(uv run --offline --frozen --project "$ref" siicl)
+fi
+
 # The reference worktree, at the tag's commit, with its virtual environment and dynarmic built.
-if [[ ! -e $ref/.git ]]; then
+if [[ -n ${SIICL_REFERENCE_COMMAND:-} ]]; then
+    :
+elif [[ ! -e $ref/.git ]]; then
     git -C "$repo" worktree add --detach "$ref" "$commit" >&2
 fi
-if [[ $(git -C "$ref" rev-parse HEAD) != "$commit" ]]; then
+if [[ -z ${SIICL_REFERENCE_COMMAND:-} ]]; then
     if [[ -n $(git -C "$ref" status --porcelain --untracked-files=no) ]]; then
         echo "parity: $ref has changes; the reference must be the tag as it is" >&2
         exit 2
     fi
-    git -C "$ref" checkout --quiet --detach "$commit"
-    rm -rf "$ref/build/native"
-fi
-git -C "$ref" submodule update --init --quiet native/dynarmic
-if [[ ! -e $ref/build/native/libsiicl_dynarmic.so ]]; then
-    cmake -S "$ref/native" -B "$ref/build/native" -G Ninja -DCMAKE_BUILD_TYPE=Release >&2
-    cmake --build "$ref/build/native" >&2
+    if [[ $(git -C "$ref" rev-parse HEAD) != "$commit" ]]; then
+        git -C "$ref" checkout --quiet --detach "$commit"
+        rm -rf "$ref/build/native"
+    fi
+    git -C "$ref" submodule update --init --quiet native/dynarmic
+    if [[ ! -e $ref/build/native/libsiicl_dynarmic.so ]]; then
+        cmake -S "$ref/native" -B "$ref/build/native" -G Ninja -DCMAKE_BUILD_TYPE=Release >&2
+        cmake --build "$ref/build/native" >&2
+    fi
+    # Set up the environment here, online, so that a missing package fails now and is never
+    # cached as the reference's output.
+    uv sync --quiet --frozen --project "$ref"
 fi
 
 if [[ -n ${SIICL_CANDIDATE:-} ]]; then
@@ -69,7 +97,7 @@ if [[ -n ${SIICL_CANDIDATE:-} ]]; then
 else
     candidate=("$repo/target/release/siicl")
     if [[ ! -x ${candidate[0]} ]]; then
-        echo "parity: build the candidate first: cargo build --release" >&2
+        echo "parity: no ${candidate[0]}: build the siicl program with cargo build --release, or name a candidate in SIICL_CANDIDATE" >&2
         exit 2
     fi
 fi
@@ -83,6 +111,8 @@ key=$( {
     for arg in "$@"; do
         if [[ -f $arg ]]; then
             stat -L -c '%s %Y' -- "$arg"
+        elif [[ -d $arg ]]; then
+            (cd -- "$arg" && find -L . -type f -printf '%p %s %T@\n' | LC_ALL=C sort)
         fi
     done
 } | sha256sum | cut -c1-16)
@@ -91,13 +121,13 @@ key=$( {
 run() {
     local side=$1
     shift
-    rm -rf "$side"
     mkdir -p "$side/cache/siicl"
     local status=0
     XDG_CACHE_HOME=$side/cache UV_CACHE_DIR=$uv_cache "$@" >"$side/stdout" 2>"$side/stderr" || status=$?
     echo "$status" >"$side/status"
 }
 
+mkdir -p "$work/reference" "$work/candidate"
 reference=$work/reference/$key
 if [[ ! -e $reference/status ]]; then
     extra=()
@@ -105,28 +135,41 @@ if [[ ! -e $reference/status ]]; then
         extra=(--cpu dynarmic)
     fi
     echo "parity: running the reference ($rev)" >&2
-    run "$reference.part" uv run --offline --directory "$ref" siicl "$@" "${extra[@]}"
-    rm -rf "$reference"
-    mv "$reference.part" "$reference"
+    part=$(mktemp -d "$reference.XXXXXX")
+    run "$part" "${reference_command[@]}" "$@" "${extra[@]}"
+    # Another run of the same command may have finished first: keep its output.
+    mv -T "$part" "$reference" 2>/dev/null || rm -rf "$part"
 fi
-candidate_out=$work/candidate/$key
+# A folder of this run's own, kept when the two sides differ.
+candidate_out=$(mktemp -d "$work/candidate/$key.XXXXXX")
 echo "parity: running ${candidate[*]}" >&2
 run "$candidate_out" "${candidate[@]}" "$@"
 
-# A file without the ignored lines, for a log or standard output.
+# filtered SIDE FILE: standard output or a log without the ignored lines, and with a side's cache
+# folder (the reference's is named as it ran, before it took its final name) written as <cache>; any
+# other file as it is.
 filtered() {
-    if [[ ${#ignore[@]} -gt 0 && ( $1 == */stdout || $1 == *.log ) ]]; then
-        grep -Ev "${ignore[@]}" -- "$1" || true
+    local path=$1/$2 status=0
+    if [[ $2 == stdout || $2 == *.log ]]; then
+        if [[ ${#ignore[@]} -gt 0 ]]; then
+            grep -Ev "${ignore[@]}" -- "$path" || status=$?
+            if [[ $status -gt 1 ]]; then
+                echo "parity: grep failed on an --ignore pattern" >&2
+                exit 2
+            fi
+        else
+            cat -- "$path"
+        fi | sed -E "s|$(sed 's/[][\\.*^$|(){}?+]/\\&/g' <<<"$work")/[a-z]+/[^/]*/cache|<cache>|g"
     else
-        cat -- "$1"
+        cat -- "$path"
     fi
 }
 
 # Say where two files first differ, and fail.
 differ() {
     local name=$1 a=$2 b=$3 line
-    line=$(cmp -- "$a" "$b" 2>&1 | sed -n 's/.*line \([0-9]*\).*/\1/p')
-    echo "differ: $name"
+    line=$(cmp -- "$a" "$b" 2>&1 | sed -n 's/.*line \([0-9]*\).*/\1/p') || true
+    echo "differ: $name (the candidate's output is in $candidate_out)"
     if [[ -n $line ]]; then
         echo "  line $line, reference: $(sed -n "${line}p" -- "$a")"
         echo "  line $line, candidate: $(sed -n "${line}p" -- "$b")"
@@ -141,7 +184,7 @@ if [[ $(cat "$reference/status") != "$(cat "$candidate_out/status")" ]]; then
     exit 1
 fi
 files() {
-    (cd "$1/cache/siicl" && find . -type f -print0 | LC_ALL=C sort -z)
+    (cd "$1/cache/siicl" && find . -type f -printf '%P\0' | LC_ALL=C sort -z)
 }
 if ! cmp -s <(files "$reference") <(files "$candidate_out"); then
     echo "differ: the files written"
@@ -151,12 +194,13 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 check() {
-    filtered "$reference/$1" >"$tmp/a"
-    filtered "$candidate_out/$1" >"$tmp/b"
+    filtered "$reference" "$1" >"$tmp/a"
+    filtered "$candidate_out" "$1" >"$tmp/b"
     cmp -s "$tmp/a" "$tmp/b" || differ "$1" "$tmp/a" "$tmp/b"
 }
 check stdout
 while IFS= read -r -d '' f; do
     check "cache/siicl/$f"
 done < <(files "$reference")
+rm -rf "$candidate_out"
 echo same
