@@ -1,0 +1,24 @@
+[package]
+name = "siicl-dump"
+description = "Readers for the dump formats: NUP containers and LZ4 blocks, later NSO, NPDM, romfs and the game archives."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Builders of synthetic dumps for tests (never real game data; see CLAUDE.md).
+testkit = []
+
+[lints]
+workspace = true
+
+[dependencies]
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode", "safe-encode"] }
+sha2 = "0.10"
+zstd = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+siicl-dump = { path = ".", features = ["testkit"] }
+siicl-host = { path = "../siicl-host", features = ["testkit"] }

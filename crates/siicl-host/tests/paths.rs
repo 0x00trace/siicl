@@ -1,0 +1,176 @@
+//! Where siicl writes its output, on Linux and on Windows, and the guard that keeps it out of the
+//! repository. Ported from tests/test_paths.py and tests/test_cli.py.
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use siicl_host::paths::{self, cache_dir_for};
+use siicl_host::testkit::TempDir;
+
+fn env_of(vars: &[(&str, &Path)]) -> impl Fn(&str) -> Option<OsString> + use<> {
+    let vars: Vec<(String, OsString)> = vars
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.as_os_str().into()))
+        .collect();
+    move |name| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+}
+
+#[test]
+fn test_the_cache_folder_is_under_xdg_cache_home_on_linux() {
+    let tmp = TempDir::new();
+    let home = PathBuf::from("/home/someone");
+    assert_eq!(
+        cache_dir_for(
+            false,
+            env_of(&[("XDG_CACHE_HOME", tmp.path())]),
+            home.clone()
+        ),
+        tmp.path().join("siicl")
+    );
+    assert_eq!(
+        cache_dir_for(false, env_of(&[]), home.clone()),
+        home.join(".cache").join("siicl")
+    );
+    // An empty variable counts as unset, as Python's `os.environ.get(...) or ...` has it.
+    assert_eq!(
+        cache_dir_for(
+            false,
+            env_of(&[("XDG_CACHE_HOME", Path::new(""))]),
+            home.clone()
+        ),
+        home.join(".cache").join("siicl")
+    );
+}
+
+#[test]
+fn test_the_cache_folder_is_under_local_app_data_on_windows() {
+    let tmp = TempDir::new();
+    let xdg = tmp.path().join("xdg"); // not read on Windows
+    let env = env_of(&[("LOCALAPPDATA", tmp.path()), ("XDG_CACHE_HOME", &xdg)]);
+    assert_eq!(
+        cache_dir_for(true, env, PathBuf::from("C:/Users/someone")),
+        tmp.path().join("siicl")
+    );
+    let home = PathBuf::from("C:/Users/someone");
+    assert_eq!(
+        cache_dir_for(true, env_of(&[]), home.clone()),
+        home.join("AppData").join("Local").join("siicl")
+    );
+}
+
+fn checkout(folder: &Path, name: &str) {
+    fs::create_dir_all(folder).unwrap();
+    fs::write(
+        folder.join("pyproject.toml"),
+        format!("[project]\nname = \"{name}\"\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_output_inside_another_checkout_is_refused() {
+    // A worktree's guard knows its own tree; the main checkout around it, or another clone, is a
+    // SIICL checkout too.
+    let tmp = TempDir::new();
+    let other = tmp.path().join("siicl");
+    checkout(&other, "siicl");
+    let err = paths::ensure_outside_repo(
+        &other.join("docs").join("out"),
+        Some(&tmp.path().join("this")),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("inside the SIICL repository"),
+        "{err}"
+    );
+}
+
+#[test]
+fn test_output_inside_another_project_is_allowed() {
+    let tmp = TempDir::new();
+    let project = tmp.path().join("other");
+    checkout(&project, "other");
+    let out = project.join("out");
+    let resolved = paths::ensure_outside_repo(&out, Some(&tmp.path().join("this"))).unwrap();
+    assert_eq!(resolved, fs::canonicalize(&project).unwrap().join("out"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_output_inside_a_checkout_whose_marker_is_unreadable_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    // A pyproject.toml that can't be read can't show the folder isn't a checkout.
+    let tmp = TempDir::new();
+    let other = tmp.path().join("siicl");
+    checkout(&other, "siicl");
+    let marker = other.join("pyproject.toml");
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = fs::read(&marker).is_ok(); // root reads it anyway
+    let result = paths::ensure_outside_repo(&other.join("out"), Some(&tmp.path().join("this")));
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+    if readable {
+        eprintln!("skipped: needs a file its owner can't read");
+        return;
+    }
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("inside the SIICL repository")
+    );
+}
+
+#[test]
+fn test_refuses_output_inside_the_repo() {
+    let tmp = TempDir::new();
+    let root = fs::canonicalize(tmp.path()).unwrap().join("repo");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    assert!(paths::ensure_outside_repo(&root.join("sub"), Some(&root)).is_err());
+    let elsewhere = tmp.path().join("elsewhere");
+    assert_eq!(
+        paths::ensure_outside_repo(&elsewhere, Some(&root)).unwrap(),
+        fs::canonicalize(tmp.path()).unwrap().join("elsewhere")
+    );
+}
+
+#[test]
+fn test_finds_this_repository_as_project_root() {
+    // The test executable runs from target/ in the checkout. CI runs the Windows tests from a folder
+    // of their own, with no checkout around them.
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if !manifest.is_dir() {
+        eprintln!("skipped: not run from a checkout");
+        return;
+    }
+    let root = paths::project_root().expect("the test runs inside a checkout");
+    assert!(
+        root.join("crates").join("siicl-host").is_dir(),
+        "{}",
+        root.display()
+    );
+}
+
+#[test]
+fn resolve_folds_dots_in_the_part_that_does_not_exist() {
+    let tmp = TempDir::new();
+    let real = fs::canonicalize(tmp.path()).unwrap();
+    let path = tmp
+        .path()
+        .join("a")
+        .join("..")
+        .join("b")
+        .join(".")
+        .join("c");
+    assert_eq!(paths::resolve(&path), real.join("b").join("c"));
+}
+
+#[test]
+fn write_file_leaves_no_temporary_file() {
+    let tmp = TempDir::new();
+    let path = tmp.path().join("out.bin");
+    paths::write_file(&path, b"one").unwrap();
+    paths::write_file(&path, b"two").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"two");
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+}

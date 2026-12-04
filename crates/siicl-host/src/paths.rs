@@ -1,0 +1,189 @@
+//! Where siicl writes its output, the guard that keeps it out of the repository, and files written
+//! whole without following a link.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// An output folder inside a SIICL checkout, which the tools refuse (see CLAUDE.md).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputPathError {
+    pub path: PathBuf,
+    pub root: PathBuf,
+}
+
+impl fmt::Display for OutputPathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} is inside the SIICL repository ({}). Output from a game dump must stay outside the \
+             repository; choose another folder.",
+            self.path.display(),
+            self.root.display()
+        )
+    }
+}
+
+impl std::error::Error for OutputPathError {}
+
+/// Whether `folder` is a SIICL source tree, a clone, worktree or copy: its pyproject.toml names
+/// siicl. One it has but can't read counts, so that output stays out of a folder it can't tell.
+pub fn is_checkout(folder: &Path) -> bool {
+    match fs::read(folder.join("pyproject.toml")) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).contains("name = \"siicl\""),
+        Err(err) => !matches!(
+            err.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ),
+    }
+}
+
+/// The nearest folder around `path`, or `path` itself, that is a SIICL checkout.
+pub fn checkout_around(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|folder| is_checkout(folder))
+        .map(Path::to_path_buf)
+}
+
+/// The SIICL source checkout this program runs from, if any: the one around its executable, as
+/// `target/release/siicl` is.
+pub fn project_root() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    checkout_around(&fs::canonicalize(&exe).unwrap_or(exe))
+}
+
+/// %LOCALAPPDATA%\\siicl on Windows, $XDG_CACHE_HOME/siicl or ~/.cache/siicl elsewhere.
+pub fn cache_dir() -> PathBuf {
+    cache_dir_for(
+        cfg!(windows),
+        |name| std::env::var_os(name),
+        std::env::home_dir().unwrap_or_default(),
+    )
+}
+
+/// [`cache_dir`] for the platform `windows` names, with the environment `env` reads and the home
+/// folder `home`. An empty variable counts as unset.
+pub fn cache_dir_for(
+    windows: bool,
+    env: impl Fn(&str) -> Option<OsString>,
+    home: PathBuf,
+) -> PathBuf {
+    let var = |name: &str| {
+        env(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let base = if windows {
+        var("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"))
+    } else {
+        var("XDG_CACHE_HOME").unwrap_or_else(|| home.join(".cache"))
+    };
+    base.join("siicl")
+}
+
+/// `path` with a leading `~` replaced by the home folder, made absolute, with each link in the
+/// part of it that exists followed, and `.` and `..` taken out, as Python's
+/// `Path.expanduser().resolve()` does.
+pub fn resolve(path: &Path) -> PathBuf {
+    let mut components = path.components();
+    let expanded = match components.next() {
+        Some(Component::Normal(first)) if first == "~" => std::env::home_dir()
+            .unwrap_or_default()
+            .join(components.as_path()),
+        _ => path.to_path_buf(),
+    };
+    let absolute = std::path::absolute(&expanded).unwrap_or(expanded);
+    // Follow the links of the longest part that exists, then add the rest, folding its `..`.
+    let mut existing = absolute.as_path();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(real) = fs::canonicalize(existing) {
+            let mut out = real;
+            for part in rest.iter().rev() {
+                match part {
+                    Component::ParentDir => {
+                        out.pop();
+                    }
+                    Component::CurDir => {}
+                    other => out.push(other.as_os_str()),
+                }
+            }
+            return out;
+        }
+        match (existing.parent(), existing.components().next_back()) {
+            (Some(parent), Some(last)) => {
+                rest.push(last);
+                existing = parent;
+            }
+            _ => return absolute,
+        }
+    }
+}
+
+/// Refuse an output folder inside the SIICL repository (see CLAUDE.md): the checkout siicl runs
+/// from (`root`, or [`project_root`] when `None`), or any other, such as the main checkout around a
+/// worktree. Returns the folder resolved.
+pub fn ensure_outside_repo(path: &Path, root: Option<&Path>) -> Result<PathBuf, OutputPathError> {
+    let resolved = resolve(path);
+    let mut root = root.map(Path::to_path_buf).or_else(project_root);
+    if !root
+        .as_deref()
+        .is_some_and(|root| resolved.starts_with(root))
+    {
+        root = checkout_around(&resolved);
+    }
+    match root {
+        Some(root) => Err(OutputPathError {
+            path: resolved,
+            root,
+        }),
+        None => Ok(resolved),
+    }
+}
+
+/// Whether `path` is a symbolic link, or a junction on Windows (which the standard library counts as
+/// a link there), which siicl does not write through.
+pub fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Write `data` as the file `path` without following a link there. The bytes go to a new file in the
+/// same folder, which then takes `path`'s name: a rename replaces a link (or a file) at `path` rather
+/// than what it leads to, and a reader never sees part of the file.
+pub fn write_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
+    let folder = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (temp, mut file) = loop {
+        let mut temp_name = OsString::from(".");
+        temp_name.push(name);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        temp_name.push(format!(".{}-{n}.tmp", std::process::id()));
+        let temp = folder.join(temp_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => break (temp, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    let result = file.write_all(data).and_then(|()| {
+        drop(file);
+        fs::rename(&temp, path)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}

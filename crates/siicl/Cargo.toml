@@ -1,0 +1,20 @@
+[package]
+name = "siicl"
+description = "The siicl program: info today, and later scan, boot and the vzip commands."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+siicl-dump = { path = "../siicl-dump" }
+siicl-host = { path = "../siicl-host" }
+
+[dev-dependencies]
+siicl-dump = { path = "../siicl-dump", features = ["testkit"] }
+siicl-host = { path = "../siicl-host", features = ["testkit"] }

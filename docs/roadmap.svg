@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="526" viewBox="0 0 880 526" role="img" aria-labelledby="title desc">
   <title id="title">Roadmap to parity with the console</title>
-  <desc id="desc">12 of 41 stages done. In progress: milestone 1, stage 5 (GPU commands and the first frame); milestone 2, stage 1 (Graphics shaders); milestone 2, stage 2 (Textures and surfaces); milestone 2, stage 3 (The 3D engine); milestone 2, stage 4 (Presentation); milestone 3, stage 1 (Input); milestone 3, stage 2 (Save data); milestone 4, stage 5 (Native Windows); milestone 4, stage 6 (The GPU in Rust). Milestone 0, Groundwork: 5 of 5 stages done. Milestone 1, The first frame: 4 of 5 stages done, 1 in progress. Milestone 2, The title screen: 0 of 5 stages done, 4 in progress. Milestone 3, In game: 0 of 5 stages done, 2 in progress. Milestone 4, Real time: 3 of 10 stages done, 2 in progress. Milestone 5, The whole game: 0 of 5 stages done. Milestone 6, Parity with the console: 0 of 6 stages done.</desc>
+  <desc id="desc">12 of 41 stages done. In progress: milestone 1, stage 5 (GPU commands and the first frame); milestone 2, stage 1 (Graphics shaders); milestone 2, stage 2 (Textures and surfaces); milestone 2, stage 3 (The 3D engine); milestone 2, stage 4 (Presentation); milestone 3, stage 1 (Input); milestone 3, stage 2 (Save data); milestone 4, stage 5 (Native Windows); milestone 4, stage 6 (The GPU in Rust); milestone 4, stage 7 (The runtime in Rust); milestone 4, stage 10 (The tools in Rust). Milestone 0, Groundwork: 5 of 5 stages done. Milestone 1, The first frame: 4 of 5 stages done, 1 in progress. Milestone 2, The title screen: 0 of 5 stages done, 4 in progress. Milestone 3, In game: 0 of 5 stages done, 2 in progress. Milestone 4, Real time: 3 of 10 stages done, 4 in progress. Milestone 5, The whole game: 0 of 5 stages done. Milestone 6, Parity with the console: 0 of 6 stages done.</desc>
   <style>
 svg { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
 .surface { fill: #ffffff; stroke: rgba(11, 11, 11, 0.10); }
@@ -23,7 +23,7 @@ svg { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
   </style>
   <rect class="surface" x="0.5" y="0.5" width="879" height="525" rx="8"/>
   <text x="24" y="40" class="ink" font-size="16" font-weight="600">Roadmap to parity with the console</text>
-  <text x="24" y="62" class="ink2" font-size="13">12 of 41 stages done. In progress: milestone 1, stage 5 (GPU commands and the first frame); milestone 2, stage 1 (Graphics shaders); milestone 2, stage 2 (Textures and surfaces); milestone 2, stage 3 (The 3D engine); milestone 2, stage 4 (Presentation); milestone 3, stage 1 (Input); milestone 3, stage 2 (Save data); milestone 4, stage 5 (Native Windows); milestone 4, stage 6 (The GPU in Rust).</text>
+  <text x="24" y="62" class="ink2" font-size="13">12 of 41 stages done. In progress: milestone 1, stage 5 (GPU commands and the first frame); milestone 2, stage 1 (Graphics shaders); milestone 2, stage 2 (Textures and surfaces); milestone 2, stage 3 (The 3D engine); milestone 2, stage 4 (Presentation); milestone 3, stage 1 (Input); milestone 3, stage 2 (Save data); milestone 4, stage 5 (Native Windows); milestone 4, stage 6 (The GPU in Rust); milestone 4, stage 7 (The runtime in Rust); milestone 4, stage 10 (The tools in Rust).</text>
   <rect x="24" y="80" width="12" height="12" rx="3" class="done"/>
   <text x="42" y="90.5" class="ink2" font-size="12">Done</text>
   <rect x="89" y="80" width="12" height="12" rx="3" class="progress"/>
@@ -178,9 +178,9 @@ svg { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
     <rect class="mark progress" x="515.0" y="346" width="47.4" height="24" rx="4"/>
   </g>
   <g class="seg">
-    <title>Milestone 4, stage 7: The runtime in Rust. Planned.</title>
+    <title>Milestone 4, stage 7: The runtime in Rust. In progress.</title>
     <rect class="hit" x="563.4" y="342" width="49.4" height="32"/>
-    <rect class="mark planned" x="564.4" y="346" width="47.4" height="24" rx="4"/>
+    <rect class="mark progress" x="564.4" y="346" width="47.4" height="24" rx="4"/>
   </g>
   <g class="seg">
     <title>Milestone 4, stage 8: GPU speed. Planned.</title>
@@ -193,12 +193,12 @@ svg { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
     <rect class="mark planned" x="663.2" y="346" width="47.4" height="24" rx="4"/>
   </g>
   <g class="seg">
-    <title>Milestone 4, stage 10: The tools in Rust. Planned.</title>
+    <title>Milestone 4, stage 10: The tools in Rust. In progress.</title>
     <rect class="hit" x="711.6" y="342" width="49.4" height="32"/>
-    <rect class="mark planned" x="712.6" y="346" width="47.4" height="24" rx="4"/>
+    <rect class="mark progress" x="712.6" y="346" width="47.4" height="24" rx="4"/>
   </g>
   <text x="856" y="362.5" class="ink2 num" font-size="13" text-anchor="end">3 of 10</text>
-  <text x="466" y="385" class="ink2" font-size="11">In progress: 5. Native Windows; 6. The GPU in Rust</text>
+  <text x="278" y="385" class="ink2" font-size="11">In progress: 5. Native Windows; 6. The GPU in Rust; 7. The runtime in Rust; 10. The tools in Rust</text>
   <text x="24" y="424.5" class="ink2 num" font-size="13">5</text>
   <text x="44" y="424.5" class="ink" font-size="13" font-weight="500">The whole game</text>
   <g class="seg">
