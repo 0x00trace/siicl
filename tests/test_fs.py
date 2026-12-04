@@ -372,6 +372,22 @@ def test_host_space_and_permission_errors_are_answered_with_fs_results(tmp_path,
     assert not (p.save_root / save_key()).exists()
 
 
+def test_a_host_error_is_noted_by_its_errno_name_without_the_host_path(tmp_path, monkeypatch):
+    # The save folder has a random name, so a note with the host path would differ from boot to boot.
+    p = process()
+    p.save_root, p.save_store = tmp_path / "work", tmp_path / "store"
+    (p.save_store / save_key()).mkdir(parents=True)
+    (p.save_store / save_key() / "a.bin").write_bytes(b"saved")
+
+    def copy2(source, target):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(target))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fs.shutil, "copy2", copy2)
+        text, _ = open_save(p)
+    assert "not opened: EACCES" in text and str(tmp_path) not in text
+
+
 def test_a_file_is_used_only_as_its_open_mode_allows(tmp_path):
     p = process()
     p.save_root = tmp_path

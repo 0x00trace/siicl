@@ -62,11 +62,11 @@ def host_result(error: OSError) -> int | None:
 
 
 def answer_host_error(call: Call, error: OSError, what: str) -> int:
-    """The FS result for a host error that stopped `what`, noted in the log; an error siicl does not
-    expect is raised again."""
+    """The FS result for a host error that stopped `what`, noted in the log by its errno name and not
+    its text, which names a host path; an error siicl does not expect is raised again."""
     if (result := host_result(error)) is None:
         raise error
-    call.note(f"{what}: {error}")
+    call.note(f"{what}: {errno.errorcode.get(error.errno, error.errno)}")
     return result
 
 
