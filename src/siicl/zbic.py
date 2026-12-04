@@ -14,6 +14,7 @@ with the standard library's `compression.zstd`.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from compression import zstd
 
 MAGIC = b"ZBIC"
@@ -25,8 +26,9 @@ _MAX_LL, _MAX_OF, _MAX_ML = 35, 31, 52
 _MIN_TABLE_LOG = 5
 _BLOCK_MAX = 128 << 10  # largest block content Zstandard allows
 # libzstd's streaming decoder refuses windows over 2**27 bytes unless told otherwise.
-_DEFAULT_WINDOW_LOG_MAX = 27
-_WINDOW_LOG_MAX = zstd.DecompressionParameter.window_log_max.bounds()[1]
+# A frame may declare a window larger than its content, and the decoder only fills
+# as much of it as it writes, so allow any window and cap the output instead.
+_DECODE_OPTIONS = {zstd.DecompressionParameter.window_log_max: zstd.DecompressionParameter.window_log_max.bounds()[1]}
 # The decoder keeps at least 40 bits of the BIC number while bytes remain.
 _REFILL_BELOW = 1 << 40
 _CHAR_NUM_RADIX = 0x34
@@ -278,11 +280,10 @@ def to_zstd(data: bytes) -> bytes:
     return b"".join(_frames(data))
 
 
-def _frames(data: bytes) -> list[bytes]:
-    """Rewrite each ZBIC frame in data as a standard Zstandard frame."""
+def _frames(data: bytes) -> Iterator[bytes]:
+    """Rewrite each ZBIC frame in data as a standard Zstandard frame, one at a time."""
     if not data:
         raise ZbicError("no ZBIC frame")
-    frames: list[bytes] = []
     pos = 0
     while pos < len(data):
         out: list[bytes] = []
@@ -332,21 +333,15 @@ def _frames(data: bytes) -> list[bytes]:
                 raise ZbicError("frame checksum is cut off")
             out.append(data[pos : pos + 4])
             pos += 4
-        frames.append(b"".join(out))
-    return frames
+        yield b"".join(out)
 
 
 def decompress(data: bytes, max_size: int | None = None) -> bytes:
     """Decompress ZBIC data, refusing to produce more than max_size bytes."""
-    if max_size is None:
-        window_log = _WINDOW_LOG_MAX
-    else:  # a single-segment frame's window is its whole content
-        window_log = min(_WINDOW_LOG_MAX, max(_DEFAULT_WINDOW_LOG_MAX, (max_size - 1).bit_length()))
-    options = {zstd.DecompressionParameter.window_log_max: window_log}
     out: list[bytes] = []
     total = 0
     for frame in _frames(data):
-        decoder = zstd.ZstdDecompressor(options=options)
+        decoder = zstd.ZstdDecompressor(options=_DECODE_OPTIONS)
         limit = -1 if max_size is None else max_size + 1 - total
         try:
             chunk = decoder.decompress(frame, max_length=limit)

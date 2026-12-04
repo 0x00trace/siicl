@@ -149,6 +149,25 @@ def test_decodes_windows_over_128_mib():
     assert len(out) == size and not any(out[:: 1 << 20])
 
 
+def test_decodes_small_frames_with_large_windows():
+    window = bytes([18 << 3])  # 2**(10 + 18) bytes: 256 MiB
+    frame = b"ZBIC" + bytes([0]) + window + (1 | 25 << 3).to_bytes(3, "little") + b"x" * 25  # one raw block
+    assert zbic.decompress(frame, 25) == b"x" * 25
+
+
+def test_stops_at_the_first_frame_over_the_limit():
+    frame = zbic_compress(random.Random(14).randbytes(1 << 20))
+    stream = frame * 16
+    tracemalloc.start()
+    try:
+        with pytest.raises(zbic.ZbicError, match="more than 4096 bytes"):
+            zbic.decompress(stream, 4096)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 << 20
+
+
 def test_decodes_concatenated_frames_in_linear_time():
     frame = zbic_compress(b"abc" * 10)
 
