@@ -107,7 +107,9 @@ def test_a_reference_command_and_a_relative_input_are_part_of_the_cache_key(tmp_
     assert parity(tmp_path, "info", "game.nup", reference=other, candidate=b, cwd=tmp_path / "two").returncode == 1
 
 
-@pytest.mark.parametrize("args", [["boot", "x", "--sa=/tmp/x"], ["boot", "x", "--ou", "y"], ["--ignore"]])
+@pytest.mark.parametrize(
+    "args", [["boot", "x", "--sa=/tmp/x"], ["boot", "x", "--ou", "y"], ["boot", "x", "--cpu=unicorn"], ["--ignore"]]
+)
 def test_abbreviated_output_options_and_a_missing_pattern_are_refused(tmp_path, args):
     out = parity(tmp_path, *args, reference=side(tmp_path, "a"), candidate=side(tmp_path, "b"))
     assert out.returncode == 2

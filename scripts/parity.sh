@@ -70,6 +70,10 @@ for arg in "$@"; do
         echo "parity: $arg would have both sides write to the same place; let each use its cache folder" >&2
         exit 2
         ;;
+    --c | --c=* | --cp*)
+        echo "parity: $arg: the reference runs on dynarmic, as the Rust siicl does" >&2
+        exit 2
+        ;;
     esac
 done
 
@@ -80,8 +84,8 @@ else
 fi
 
 # One run at a time uses the reference worktree, which holds one revision.
-mkdir -p "$work"
-exec 9>"$work/reference.lock"
+mkdir -p "$work" "$(dirname "$ref")"
+exec 9>"$ref.lock"
 flock 9
 
 # The reference worktree, at the tag's commit, with its virtual environment and dynarmic built.
@@ -131,7 +135,7 @@ key=$( {
             realpath -e -- "$arg"
         fi
         if [[ -f $arg ]]; then
-            stat -L -c '%s %Y' -- "$arg"
+            stat -L -c '%s %.9Y' -- "$arg"
         elif [[ -d $arg ]]; then
             (cd -- "$arg" && find -L . -type f -printf '%p %s %T@\n' | LC_ALL=C sort)
         fi
