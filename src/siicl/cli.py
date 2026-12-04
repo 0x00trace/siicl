@@ -61,12 +61,20 @@ def cmd_info(args: argparse.Namespace) -> int:
         print(f"File size {i.file_size:,} bytes; table of contents hash checked")
         print(f"Unknown fields: {', '.join(f'{k}={v:#x}' for k, v in i.unknown.items())}")
         print()
+        print("Contents:")
+        for c in i.contents:
+            runs = ", runs" if c is i.current else ""
+            print(
+                f"  program {c.program_id:016X}, version {c.version:#x}, kind {c.kind:#x}, {len(c.files):,} files{runs}"
+            )
+        print()
+        print("Files of the content that runs:")
         print(f"{'Path':<34} {'Size':>16} {'Stored':>16} Compression")
         for e in r.files:
             comp = nup.COMPRESSION_NAMES.get(e.compression, str(e.compression))
             print(f"{e.path:<34} {e.size:>16,} {e.stored_size:>16,} {comp}")
         print()
-        print("Metadata records:")
+        print("Metadata records of the content that runs:")
         for rec in r.metadata():
             print(f"  kind {rec.kind} ({rec.description}): {len(rec.data):,} bytes")
         if args.verify:

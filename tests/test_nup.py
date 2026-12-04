@@ -1,3 +1,6 @@
+import hashlib
+import struct
+
 import pytest
 
 from siicl import nup
@@ -64,6 +67,62 @@ def test_rejects_other_files(tmp_path):
     p = tmp_path / "x.nup"
     p.write_bytes(b"PFS0" + bytes(200))
     with pytest.raises(nup.NupError, match="not a NUP"):
+        nup.NupReader(p)
+
+
+BASE = [
+    ("stray", b"left by the dumping host", False),
+    ("exefs/main", b"old code " * 50, True),
+    ("exefs/main.npdm", b"META old", True),
+    ("romfs/data.bin", b"old data", False),
+    ("romfs/removed.bin", b"only in the game as released", False),
+]
+UPDATE = [
+    ("exefs/main", b"new code " * 60, True),
+    ("exefs/main.npdm", b"META new", True),
+    ("romfs/data.bin", b"new data", False),
+    ("romfs/sub/added.bin", b"only in the update", False),
+]
+
+
+def test_a_container_with_an_update_runs_the_update(tmp_path):
+    p = tmp_path / "updated.nup"
+    raw = build_nup(
+        BASE,
+        version=0,
+        kind=0,
+        metadata=[(1, b"META old")],
+        updates=[(0x0400_0000_0000_1800, 0x20000, UPDATE, [(1, b"META new"), (8, b"Name")])],
+    )
+    p.write_bytes(raw)
+    with nup.NupReader(p) as r:
+        base, update = r.info.contents
+        assert (base.program_id, base.version, base.kind) == (0x0400_0000_0000_1000, 0, 0)
+        assert (update.program_id, update.version, update.kind) == (0x0400_0000_0000_1800, 0x20000, 1)
+        assert [f.path for f in base.files] == [path for path, _, _ in BASE]
+        assert r.info.current is update
+        assert r.info.title_id == 0x0400_0000_0000_1000
+        assert [f.path for f in r.files] == [path for path, _, _ in UPDATE]
+        for path, data, _ in UPDATE:
+            assert r.read(r.find(path)) == data
+        assert [(m.kind, m.data) for m in r.metadata()] == [(1, b"META new"), (8, b"Name")]
+
+
+def test_the_newest_content_runs_whatever_its_place(tmp_path):
+    p = tmp_path / "updated.nup"
+    p.write_bytes(build_nup(UPDATE, version=0x20000, updates=[(0x0400_0000_0000_1000, 0x10000, BASE, [])]))
+    with nup.NupReader(p) as r:
+        assert r.info.current is r.info.contents[0]
+        assert r.read(r.find("exefs/main")) == b"new code " * 60
+
+
+def test_rejects_a_content_whose_root_does_not_exist(tmp_path):
+    raw = bytearray(build_nup(BASE, updates=[(0x0400_0000_0000_1800, 0x20000, UPDATE, [])]))
+    struct.pack_into("<I", raw, 0x80 + 0x70 + 0x08, 999)  # the second content's root directory
+    raw[0x18:0x38] = hashlib.sha256(raw[0x80 : 0x80 + struct.unpack_from("<Q", raw, 0x10)[0]]).digest()
+    p = tmp_path / "bad.nup"
+    p.write_bytes(bytes(raw))
+    with pytest.raises(nup.NupError, match="directory that does not exist"):
         nup.NupReader(p)
 
 

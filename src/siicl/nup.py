@@ -1,6 +1,6 @@
 """Reader for NUP dump containers.
 
-The layout was worked out from one sample and is described in
+The layout was worked out from three samples and is described in
 docs/nup-format.md. Values this module does not understand are kept in
 `Nup.unknown` so they can be compared across samples.
 """
@@ -17,7 +17,8 @@ from typing import BinaryIO, Self
 MAGIC = b"NUP"
 TOC_MAGIC = b"TOC"
 HEADER_SIZE = 0x80
-TOC_DIRS_OFFSET = 0x70
+CONTENTS_OFFSET = 0x30
+CONTENT_RECORD_SIZE = 0x40
 DIR_RECORD_SIZE = 0x18
 FILE_ENTRY_SIZE = 0x50
 
@@ -58,6 +59,22 @@ class MetadataRecord:
         return METADATA_KINDS.get(self.kind, "unknown")
 
 
+@dataclass(frozen=True)
+class NupContent:
+    """One tree of files in the container: the game as released, or an update to it.
+
+    Each content holds the whole game at its version (its own exefs and its whole romfs), so the
+    newest one is the game the console runs. Contents share stored data that they have in common.
+    """
+
+    program_id: int
+    version: int
+    metadata_offset: int
+    metadata_size: int
+    files: list[NupFile]
+    kind: int  # unknown: 0 for a first content, 1 for an update, 0x101 in a one-content sample
+
+
 @dataclass
 class Nup:
     version: int
@@ -65,10 +82,25 @@ class Nup:
     toc_sha256: bytes
     data_offset: int
     file_size: int
-    metadata_offset: int
-    metadata_size: int
-    files: list[NupFile]
+    contents: list[NupContent]
     unknown: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def current(self) -> NupContent:
+        """The content the game runs from: the newest version, and the last of equal ones."""
+        return max(reversed(self.contents), key=lambda c: c.version)
+
+    @property
+    def files(self) -> list[NupFile]:
+        return self.current.files
+
+    @property
+    def metadata_offset(self) -> int:
+        return self.current.metadata_offset
+
+    @property
+    def metadata_size(self) -> int:
+        return self.current.metadata_size
 
 
 def _u32(buf: bytes, off: int) -> int:
@@ -96,14 +128,22 @@ def _parse(header: bytes, toc: bytes) -> Nup:
     if toc[:3] != TOC_MAGIC:
         raise NupError("table of contents magic is not 'TOC'")
 
+    content_count = _u32(toc, 0x04)
     dir_count = _u32(toc, 0x08)
     file_count = _u64(toc, 0x10)
     str_off, str_size = _u64(toc, 0x18), _u64(toc, 0x20)
-    if dir_count < 1 or str_off + str_size > len(toc):
+    dirs_off = CONTENTS_OFFSET + content_count * CONTENT_RECORD_SIZE
+    if content_count < 1 or dir_count < content_count or str_off + str_size > len(toc):
         raise NupError("table of contents has bad counts or offsets")
-    files_off = TOC_DIRS_OFFSET + dir_count * DIR_RECORD_SIZE
-    if files_off + file_count * FILE_ENTRY_SIZE > str_off:
+    files_off = dirs_off + dir_count * DIR_RECORD_SIZE
+    nodes_off = files_off + file_count * FILE_ENTRY_SIZE
+    if nodes_off > str_off:
         raise NupError("file entries overlap the string table")
+    # The children of every directory, in one list: each directory's run of it starts at its
+    # first-child index. An item is a node number: below the number of directory records it is a
+    # directory record, and from there on a file entry.
+    node_count = (str_off - nodes_off) // 4
+    nodes = struct.unpack_from(f"<{node_count}I", toc, nodes_off)
     strings = toc[str_off : str_off + str_size]
 
     def name_at(off: int, length: int) -> str:
@@ -113,7 +153,7 @@ def _parse(header: bytes, toc: bytes) -> Nup:
 
     dirs = []
     for i in range(dir_count):
-        o = TOC_DIRS_OFFSET + i * DIR_RECORD_SIZE
+        o = dirs_off + i * DIR_RECORD_SIZE
         noff, nlen, first, count = struct.unpack_from("<IIII", toc, o)
         dirs.append((name_at(noff, nlen), first, count))
 
@@ -125,48 +165,48 @@ def _parse(header: bytes, toc: bytes) -> Nup:
         compression = _u32(toc, o + 0x40)
         raw_files.append((name_at(noff, nlen), size, offset, stored, digest, compression))
 
-    # Build full paths by walking the directory tree from the root.
-    paths: dict[int, str] = {}
-    sub_dirs = dir_count - 1
-    seen: set[int] = set()
-
-    def walk(dir_index: int, prefix: str) -> None:
-        if dir_index in seen:
-            raise NupError("directory tree has a cycle")
-        seen.add(dir_index)
-        _, first, count = dirs[dir_index]
-        for node in range(first, first + count):
-            if node < sub_dirs:
-                child = node + 1
-                walk(child, f"{prefix}{dirs[child][0]}/")
-            elif node - sub_dirs < file_count:
-                paths[node - sub_dirs] = prefix + raw_files[node - sub_dirs][0]
-            else:
+    def tree(root: int) -> list[NupFile]:
+        """The files under a content's root directory, with paths from that root."""
+        if root >= dir_count:
+            raise NupError("content refers to a directory that does not exist")
+        found: list[tuple[int, NupFile]] = []
+        seen: set[int] = set()
+        todo = [(root, "")]
+        while todo:
+            dir_index, prefix = todo.pop()
+            if dir_index in seen:
+                raise NupError("directory tree has a cycle")
+            seen.add(dir_index)
+            _, first, count = dirs[dir_index]
+            if first + count > node_count:
                 raise NupError("directory refers to a node that does not exist")
+            for node in nodes[first : first + count]:
+                if node < dir_count:
+                    todo.append((node, f"{prefix}{dirs[node][0]}/"))
+                elif node - dir_count < file_count:
+                    name, size, offset, stored, digest, comp = raw_files[node - dir_count]
+                    found.append((node, NupFile(prefix + name, size, offset, stored, digest, comp)))
+                else:
+                    raise NupError("directory refers to a node that does not exist")
+        return [f for _, f in sorted(found, key=lambda x: x[0])]  # in the order of the file entries
 
-    walk(0, "")
-    files = [
-        NupFile(paths.get(i, name), size, offset, stored, digest, comp)
-        for i, (name, size, offset, stored, digest, comp) in enumerate(raw_files)
-    ]
+    contents = []
+    for i in range(content_count):
+        o = CONTENTS_OFFSET + i * CONTENT_RECORD_SIZE
+        program_id, root, _exefs, _romfs, version, kind = struct.unpack_from("<QIIIII", toc, o)
+        meta_off, meta_size = struct.unpack_from("<QQ", toc, o + 0x20)
+        contents.append(NupContent(program_id, version, meta_off, meta_size, tree(root), kind))
 
     return Nup(
         version=header[3],
-        title_id=_u64(toc, 0x30),
+        title_id=contents[0].program_id,
         toc_sha256=toc_sha,
         data_offset=_u64(header, 0x38),
         file_size=_u64(header, 0x40),
-        metadata_offset=_u64(toc, 0x50),
-        metadata_size=_u64(toc, 0x58),
-        files=files,
+        contents=contents,
         unknown={
             "header_0x06": struct.unpack_from("<H", header, 0x06)[0],
             "header_0x48": _u32(header, 0x48),
-            "toc_0x04": _u32(toc, 0x04),
-            "toc_0x3c": _u32(toc, 0x3C),
-            "toc_0x40": _u32(toc, 0x40),
-            "toc_0x44": _u32(toc, 0x44),
-            "toc_0x48": _u32(toc, 0x48),
         },
     )
 
