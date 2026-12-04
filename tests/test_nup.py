@@ -1,5 +1,6 @@
 import hashlib
 import struct
+import tracemalloc
 
 import pytest
 
@@ -167,11 +168,63 @@ def test_reads_an_empty_directory_whatever_its_first_child(tmp_path):
         assert [f.path for f in r.files] == ["exefs/main", "exefs/main.npdm", "exefs/data.bin"]
 
 
+def test_rejects_a_gap_after_the_child_list(tmp_path):
+    p = _write(tmp_path / "gap.nup", _widen_child_list(build_nup(FILES), 4))
+    with pytest.raises(nup.NupError, match="child list does not end"):
+        nup.NupReader(p)
+
+
+def test_refuses_a_repeated_directory_before_building_its_paths(tmp_path):
+    many = [(f"romfs/{i}", b"", False) for i in range(400)]
+    raw = bytearray(build_nup([*many, ("d" * 100_000 + "/f", b"", False)]))
+    toc_size = struct.unpack_from("<Q", raw, 0x10)[0]
+    nodes_off = 0x80 + 0x30 + 0x40 + 3 * 0x18 + 401 * 0x50
+    for i in range(400):  # every child of romfs is the directory with the long name, record 2
+        struct.pack_into("<I", raw, nodes_off + 4 * (2 + i), 2)
+    raw[0x18:0x38] = hashlib.sha256(raw[0x80 : 0x80 + toc_size]).digest()
+    p = _write(tmp_path / "bad.nup", raw)
+    tracemalloc.start()
+    try:
+        with pytest.raises(nup.NupError, match="directory"):
+            nup.NupReader(p)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 8 << 20
+
+
 def test_declares_its_own_size(tmp_path):
     p = tmp_path / "small.nup"
     p.write_bytes(build_nup([("romfs/one", b"1", False)]))
     with nup.NupReader(p) as r:
         assert r.info.file_size == p.stat().st_size
+
+
+def _widen_child_list(raw: bytes, extra: int) -> bytes:
+    """The container with `extra` zero bytes between the child list and the string table."""
+    toc_size = struct.unpack_from("<Q", raw, 0x10)[0]
+    toc = bytearray(raw[0x80 : 0x80 + toc_size])
+    contents, dirs = struct.unpack_from("<II", toc, 0x04)
+    files = struct.unpack_from("<Q", toc, 0x10)[0]
+    str_off = struct.unpack_from("<Q", toc, 0x18)[0]
+    toc[str_off:str_off] = bytes(extra)
+    toc += bytes(-len(toc) % 16)
+    delta = len(toc) - toc_size
+    struct.pack_into("<Q", toc, 0x18, str_off + extra)
+    for i in range(contents):
+        o = 0x30 + i * 0x40 + 0x20
+        if meta := struct.unpack_from("<Q", toc, o)[0]:
+            struct.pack_into("<Q", toc, o, meta + delta)
+    files_off = 0x30 + contents * 0x40 + dirs * 0x18
+    for i in range(files):
+        o = files_off + i * 0x50 + 0x10
+        struct.pack_into("<Q", toc, o, struct.unpack_from("<Q", toc, o)[0] + delta)
+    header = bytearray(raw[:0x80])
+    struct.pack_into("<Q", header, 0x10, len(toc))
+    header[0x18:0x38] = hashlib.sha256(toc).digest()
+    data_off, total = struct.unpack_from("<QQ", header, 0x38)
+    struct.pack_into("<QQ", header, 0x38, data_off + delta, total + delta)
+    return bytes(header + toc + raw[0x80 + toc_size :])
 
 
 def _write(p, raw):

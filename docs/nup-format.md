@@ -79,7 +79,7 @@ Each content is a whole copy of the game at its version: an update's tree has it
 | 0x0C | 4 | Number of child nodes |
 | 0x10 | 8 | Zero |
 
-The first-child index and the count select a run of the child list. Each item in the list is a node number: a number below the number of directory records is that directory record, and a larger one is file entry (number - number of directory records). The root of each content is no directory's child, so the list has one item for every directory record and file entry but the roots. In the sample with one content the list counts up from 1, so each directory's children follow one another in the tables.
+The first-child index and the count select a run of the child list. Each item in the list is a node number: a number below the number of directory records is that directory record, and a larger one is file entry (number - number of directory records). The root of each content is no directory's child, so the list has one item for every directory record and file entry but the roots, and ends where the string table starts. In the sample with one content the list counts up from 1, so each directory's children follow one another in the tables.
 
 The root's name is empty or a label for the content, and is not part of the paths of its files. Each content has two directories, `exefs` (the executables and their NPDM, as on Switch 1) and `romfs` (the game's data). In one sample, a root also holds a stray file that the dumping tool's host left.
 

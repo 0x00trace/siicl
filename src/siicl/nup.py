@@ -142,7 +142,9 @@ def _parse(header: bytes, toc: bytes) -> Nup:
     # The children of every directory, in one list: each directory's run of it starts at its
     # first-child index. An item is a node number: below the number of directory records it is a
     # directory record, and from there on a file entry.
-    node_count = (str_off - nodes_off) // 4
+    node_count = dir_count + file_count - content_count  # every directory and file but the roots
+    if nodes_off + 4 * node_count != str_off:
+        raise NupError("the child list does not end where the string table starts")
     nodes = struct.unpack_from(f"<{node_count}I", toc, nodes_off)
     strings = toc[str_off : str_off + str_size]
 
@@ -168,24 +170,29 @@ def _parse(header: bytes, toc: bytes) -> Nup:
     owner: dict[int, int] = {}  # directory record -> the content whose tree holds it
     placed: set[int] = set()  # file entries found in a tree
 
+    def claim(dir_index: int, content: int) -> None:
+        """Mark a directory as found, before its path is built: each is in one place."""
+        if dir_index in owner:
+            if owner[dir_index] == content:
+                raise NupError("a directory is in two places in a content's tree")
+            raise NupError("a directory is in the trees of two contents")
+        owner[dir_index] = content
+
     def tree(content: int, root: int) -> list[NupFile]:
         """The files under a content's root directory, with paths from that root."""
         if root >= dir_count:
             raise NupError("content refers to a directory that does not exist")
         found: list[tuple[int, NupFile]] = []
+        claim(root, content)
         todo = [(root, "")]
         while todo:
             dir_index, prefix = todo.pop()
-            if dir_index in owner:
-                if owner[dir_index] == content:
-                    raise NupError("directory tree has a cycle")
-                raise NupError("a directory is in the trees of two contents")
-            owner[dir_index] = content
             _, first, count = dirs[dir_index]
             if count and first + count > node_count:  # an empty directory's first child is unused
                 raise NupError("directory refers to a node that does not exist")
             for node in nodes[first : first + count]:
                 if node < dir_count:
+                    claim(node, content)
                     todo.append((node, f"{prefix}{dirs[node][0]}/"))
                 elif node - dir_count < file_count:
                     if node - dir_count in placed:
