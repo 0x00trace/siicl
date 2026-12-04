@@ -35,15 +35,14 @@ def assemble(source: str, workdir: Path) -> bytes:
     return out.read_bytes()
 
 
-def build_nup(files, *, title_id=0x0400_0000_0000_1000, metadata=()):
-    """files: list of (path, data, zstd_compress). Paths must be 'dir/name'."""
-    dirs: list[str] = []
-    for path, _, _ in files:
-        d = path.split("/", 1)[0]
-        if d not in dirs:
-            dirs.append(d)
-    by_dir = {d: [f for f in files if f[0].split("/", 1)[0] == d] for d in dirs}
-    ordered = [f for d in dirs for f in by_dir[d]]
+def build_nup(files, *, title_id=0x0400_0000_0000_1000, metadata=(), version=0x20000, kind=0x101, updates=()):
+    """files: list of (path, data, zstd_compress). Paths are 'dir/name', or 'name' for a file at the root.
+
+    updates: more contents after the first, each (program_id, version, files, metadata), as in a
+    container that holds a game and an update to it.
+    """
+    contents = [(title_id, version, kind, files, metadata)]
+    contents += [(pid, ver, 1, fs, meta) for pid, ver, fs, meta in updates]
 
     strings = bytearray()
 
@@ -52,58 +51,99 @@ def build_nup(files, *, title_id=0x0400_0000_0000_1000, metadata=()):
         strings.extend(name.encode())
         return off, len(name.encode())
 
-    dir_names = [add(d) for d in dirs]
-    file_names = [add(p.split("/", 1)[1]) for p, _, _ in ordered]
-    n_dirs = len(dirs) + 1
-    files_off = 0x70 + n_dirs * 0x18
-    nodes_off = files_off + len(ordered) * 0x50
-    str_off = nodes_off + 4 * (len(dirs) + len(ordered))
+    # Directory records and file entries: each content's tree in turn, depth first, each directory's
+    # files before its subdirectories.
+    dir_recs: list[tuple[tuple[int, int], list]] = []  # (name, children as ("dir", index) or ("file", index))
+    file_recs: list[tuple[tuple[int, int], bytes, bool]] = []
+    roots = []
+
+    def emit(node: dict, name: tuple[int, int]) -> int:
+        index = len(dir_recs)
+        children: list = []
+        dir_recs.append((name, children))
+        for file_name, data, compress in node.get(None, []):
+            children.append(("file", len(file_recs)))
+            file_recs.append((add(file_name), data, compress))
+        for sub, sub_node in node.items():
+            if sub is not None:
+                children.append(("dir", emit(sub_node, add(sub))))
+        return index
+
+    for _, _, _, fs, _ in contents:
+        tree: dict = {}  # directory name -> its tree; None -> its files
+        for path, data, compress in fs:
+            *parts, name = path.split("/")
+            node = tree
+            for part in parts:
+                node = node.setdefault(part, {})
+            node.setdefault(None, []).append((name, data, compress))
+        roots.append(emit(tree, (0, 0)))
+    n_dirs = len(dir_recs)
+    child_list, firsts = [], []
+    for _, children in dir_recs:
+        firsts.append(len(child_list))
+        child_list += [i if what == "dir" else n_dirs + i for what, i in children]
+
+    dirs_off = 0x30 + len(contents) * 0x40
+    files_off = dirs_off + n_dirs * 0x18
+    nodes_off = files_off + len(file_recs) * 0x50
+    str_off = nodes_off + 4 * len(child_list)
     toc_size = (str_off + len(strings) + 15) & ~15
     data_off = 0x80 + toc_size
 
     pos = data_off
     stored_list = []
-    for _, data, compress in ordered:
+    for _, data, compress in file_recs:
         stored = zstd.compress(data) if compress else data
         stored_list.append((pos, stored))
         pos = (pos + len(stored) + 15) & ~15
-    meta = b"".join(struct.pack("<II", kind, len(d)) + d for kind, d in metadata)
-    meta_off = pos
-    total = meta_off + len(meta)
+    metas = []
+    for _, _, _, _, meta in contents:
+        block = b"".join(struct.pack("<II", k, len(d)) + d for k, d in meta)
+        metas.append((pos if block else 0, block))
+        pos += len(block)
+    total = pos
 
     toc = bytearray(toc_size)
     toc[0:4] = b"TOC\x01"
-    struct.pack_into("<III", toc, 4, 1, n_dirs, 0)
-    struct.pack_into("<QQQ", toc, 0x10, len(ordered), str_off, len(strings))
-    struct.pack_into("<Q", toc, 0x30, title_id)
-    struct.pack_into("<IIIII", toc, 0x38, 0, 1, 2, 0x20000, 0x101)
-    struct.pack_into("<QQ", toc, 0x50, meta_off if meta else 0, len(meta))
-    struct.pack_into("<IIII", toc, 0x70, 0, 0, 0, len(dirs))
-    first = len(dirs)
-    for i, d in enumerate(dirs):
-        struct.pack_into("<IIII", toc, 0x70 + (i + 1) * 0x18, *dir_names[i], first, len(by_dir[d]))
-        first += len(by_dir[d])
-    for i, ((_, data, compress), (off, stored)) in enumerate(zip(ordered, stored_list, strict=True)):
+    struct.pack_into("<III", toc, 4, len(contents), n_dirs, 0)
+    struct.pack_into("<QQQ", toc, 0x10, len(file_recs), str_off, len(strings))
+    for i, ((pid, ver, knd, _, _), root, (meta_off, block)) in enumerate(zip(contents, roots, metas, strict=True)):
+        named = {
+            strings[n[0] : n[0] + n[1]].decode(): j
+            for what, j in dir_recs[root][1]
+            if what == "dir"
+            for n in [dir_recs[j][0]]
+        }
+        exefs, romfs = named.get("exefs", 0), named.get("romfs", 0)
+        struct.pack_into("<QIIIII", toc, 0x30 + i * 0x40, pid, root, exefs, romfs, ver, knd)
+        struct.pack_into("<QQ", toc, 0x30 + i * 0x40 + 0x20, meta_off, len(block))
+    for i, ((name, children), first) in enumerate(zip(dir_recs, firsts, strict=True)):
+        struct.pack_into("<IIII", toc, dirs_off + i * 0x18, *name, first, len(children))
+    for i, ((name, data, compress), (off, stored)) in enumerate(zip(file_recs, stored_list, strict=True)):
         o = files_off + i * 0x50
-        struct.pack_into("<IIQQQ", toc, o, *file_names[i], len(data), off, len(stored))
+        struct.pack_into("<IIQQQ", toc, o, *name, len(data), off, len(stored))
         toc[o + 0x20 : o + 0x40] = hashlib.sha256(data).digest()
         struct.pack_into("<I", toc, o + 0x40, 1 if compress else 0)
-    for i in range(len(dirs) + len(ordered)):
-        struct.pack_into("<I", toc, nodes_off + 4 * i, i + 1)
+    for i, node in enumerate(child_list):
+        struct.pack_into("<I", toc, nodes_off + 4 * i, node)
     toc[str_off : str_off + len(strings)] = strings
 
     header = bytearray(0x80)
     header[0:4] = b"NUP\x01"
     struct.pack_into("<HHQQ", header, 4, 0x80, 1, 0x80, toc_size)
     header[0x18:0x38] = hashlib.sha256(toc).digest()
-    struct.pack_into("<QQI", header, 0x38, data_off, total, 1)
+    struct.pack_into("<QQI", header, 0x38, data_off, total, len(contents))
 
     out = bytearray(header + toc)
     for off, stored in stored_list:
         out.extend(b"\0" * (off - len(out)))
         out.extend(stored)
-    out.extend(b"\0" * (meta_off - len(out)))
-    out.extend(meta)
+    for meta_off, block in metas:
+        if block:
+            out.extend(b"\0" * (meta_off - len(out)))
+            out.extend(block)
+    out.extend(b"\0" * (total - len(out)))
     return bytes(out)
 
 

@@ -61,22 +61,41 @@ def cmd_info(args: argparse.Namespace) -> int:
         print(f"File size {i.file_size:,} bytes; table of contents hash checked")
         print(f"Unknown fields: {', '.join(f'{k}={v:#x}' for k, v in i.unknown.items())}")
         print()
+        print("Contents:")
+        current = i.current
+        for c in i.contents:
+            runs = ", runs" if c is current else ""
+            print(
+                f"  program {c.program_id:016X}, version {c.version:#x}, kind {c.kind:#x}, {len(c.files):,} files{runs}"
+            )
+        print()
+        print("Files of the content that runs:")
         print(f"{'Path':<34} {'Size':>16} {'Stored':>16} Compression")
         for e in r.files:
             comp = nup.COMPRESSION_NAMES.get(e.compression, str(e.compression))
             print(f"{e.path:<34} {e.size:>16,} {e.stored_size:>16,} {comp}")
         print()
-        print("Metadata records:")
+        print("Metadata records of the content that runs:")
         for rec in r.metadata():
             print(f"  kind {rec.kind} ({rec.description}): {len(rec.data):,} bytes")
         if args.verify:
             print()
-            for e in r.files:
-                if e.size > args.verify_limit:
-                    print(f"  skipped {e.path} ({e.size:,} bytes, over --verify-limit)")
-                    continue
-                r.read(e, max_size=args.verify_limit)
-                print(f"  {e.path}: hash matches")
+            checked = set()  # contents share the stored data of files they have in common
+            for c in i.contents:
+                label = f"version {c.version:#x}: " if len(i.contents) > 1 else ""
+                for e in c.files:
+                    key = (e.offset, e.stored_size, e.size, e.compression, e.sha256)
+                    if key in checked:
+                        continue
+                    if e.size > args.verify_limit:
+                        print(f"  skipped {label}{e.path} ({e.size:,} bytes, over --verify-limit)")
+                        continue
+                    try:
+                        r.read(e, max_size=args.verify_limit)
+                    except nup.NupError as err:
+                        raise nup.NupError(f"{label}{err}") from None
+                    checked.add(key)
+                    print(f"  {label}{e.path}: hash matches")
     return 0
 
 
@@ -744,7 +763,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     info = sub.add_parser("info", help="list the files and metadata in a NUP container")
     info.add_argument("file")
-    info.add_argument("--verify", action="store_true", help="also check every file against its hash")
+    info.add_argument("--verify", action="store_true", help="also check every file of every content against its hash")
     info.add_argument(
         "--verify-limit",
         type=int,

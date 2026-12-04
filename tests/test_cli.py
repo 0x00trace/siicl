@@ -1,4 +1,6 @@
+import hashlib
 import json
+import struct
 
 import pytest
 
@@ -42,6 +44,36 @@ def test_info_lists_files(tmp_path, capsys):
     assert "exefs/main" in out
     assert "kind 3 (JPEG image): 3 bytes" in out
     assert "exefs/main: hash matches" in out
+
+
+def test_info_verifies_every_content(tmp_path, capsys):
+    base = [("exefs/main", b"old", True), ("romfs/removed.bin", b"only in the game as released", False)]
+    update = [("exefs/main", b"new", True)]
+    raw = bytearray(build_nup(base, version=0, kind=0, updates=[(0x0400_0000_0000_1800, 0x20000, update, [])]))
+    src = tmp_path / "game.nup"
+    src.write_bytes(bytes(raw))
+    assert cli.main(["info", str(src), "--verify"]) == 0
+    out = capsys.readouterr().out
+    assert "version 0x0: romfs/removed.bin: hash matches" in out
+    assert "version 0x20000: exefs/main: hash matches" in out
+
+    raw[bytes(raw).index(b"only in the game")] ^= 0xFF
+    src.write_bytes(bytes(raw))
+    assert cli.main(["info", str(src), "--verify"]) == 1
+    assert "version 0x0: romfs/removed.bin does not match its SHA-256 hash" in capsys.readouterr().err
+
+
+def test_info_verifies_entries_that_share_data_but_decode_it_differently(tmp_path, capsys):
+    raw = bytearray(build_nup([("romfs/a", b"same", False), ("romfs/b", b"same", False)]))
+    files_off = 0x80 + 0x70 + 2 * 0x18  # after the content record, the root and romfs
+    first = struct.unpack_from("<Q", raw, files_off + 0x10)[0]
+    struct.pack_into("<Q", raw, files_off + 0x50 + 0x10, first)  # b's entry points at a's data
+    struct.pack_into("<I", raw, files_off + 0x50 + 0x40, 1)  # and calls it zstd
+    raw[0x18:0x38] = hashlib.sha256(raw[0x80 : 0x80 + struct.unpack_from("<Q", raw, 0x10)[0]]).digest()
+    src = tmp_path / "game.nup"
+    src.write_bytes(bytes(raw))
+    assert cli.main(["info", str(src), "--verify"]) == 1
+    assert "romfs/b: zstd data is damaged" in capsys.readouterr().err
 
 
 def test_refuses_output_inside_the_repo(tmp_path):
