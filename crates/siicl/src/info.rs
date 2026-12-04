@@ -86,7 +86,7 @@ pub fn run(args: &InfoArgs, out: &mut dyn Write) -> Result<(), Error> {
                 if checked.contains(&key) {
                     continue;
                 }
-                if i128::from(e.size) > i128::from(limit) {
+                if i128::from(e.size) > limit {
                     writeln!(
                         out,
                         "  skipped {label}{} ({} bytes, over --verify-limit)",
@@ -95,8 +95,8 @@ pub fn run(args: &InfoArgs, out: &mut dyn Write) -> Result<(), Error> {
                     )?;
                     continue;
                 }
-                // A negative limit skipped every file above.
-                r.verify(e, u64::try_from(limit).unwrap_or(0))
+                // A negative limit skipped every file above, and one past u64 holds them all.
+                r.verify(e, u64::try_from(limit).unwrap_or(u64::MAX))
                     .map_err(|err| err.prefixed(&label))?;
                 checked.insert(key);
                 writeln!(out, "  {label}{}: hash matches", e.path)?;

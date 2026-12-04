@@ -447,6 +447,35 @@ fn a_range_past_the_end_of_the_address_space_is_refused() {
 }
 
 #[test]
+fn verifying_a_file_does_not_hold_it_in_memory() {
+    let dir = TempDir::new();
+    let big = vec![7u8; 24 << 20];
+    let raw = NupSpec::new(&[("romfs/big.bin", &big, false)]).build();
+    let mut r = NupReader::open(write(&dir, "big.nup", &raw)).unwrap();
+    let entry = r.find("romfs/big.bin").unwrap().clone();
+    let (result, peak) = peak_of(|| r.verify(&entry, nup::DEFAULT_MAX_READ));
+    result.unwrap();
+    assert!(peak < 8 << 20, "{peak}");
+}
+
+#[test]
+fn a_range_stops_at_the_end_of_what_the_file_stores() {
+    let dir = TempDir::new();
+    let mut raw = NupSpec::new(&[
+        ("romfs/a", &[b'a'; 16], false),
+        ("romfs/b", &[b'b'; 16], false),
+    ])
+    .build();
+    let files_off = 0x80 + 0x70 + 2 * 0x18;
+    put_u64(&mut raw, files_off + 0x08, 32); // a says it holds 32 bytes, but stores 16
+    rehash_toc(&mut raw);
+    let mut r = NupReader::open(write(&dir, "x.nup", &raw)).unwrap();
+    let entry = r.find("romfs/a").unwrap().clone();
+    assert_eq!(r.read_range(&entry, 8, 16).unwrap(), [b'a'; 8]);
+    assert_eq!(r.read_range(&entry, 16, 16).unwrap(), b"");
+}
+
+#[test]
 fn a_damaged_zstd_file_says_so() {
     let dir = TempDir::new();
     let mut raw = with_files(|files| NupSpec::new(files).build());

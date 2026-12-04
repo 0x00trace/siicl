@@ -33,13 +33,18 @@ pub struct InfoArgs {
     #[arg(long)]
     pub verify: bool,
     /// skip files larger than this many bytes when verifying (default 2 GiB)
-    #[arg(long, default_value_t = nup::DEFAULT_MAX_READ as i64, allow_negative_numbers = true, value_parser = python_int)]
-    pub verify_limit: i64,
+    #[arg(
+        long,
+        default_value_t = i128::from(nup::DEFAULT_MAX_READ),
+        allow_hyphen_values = true,
+        value_parser = python_int
+    )]
+    pub verify_limit: i128,
 }
 
 /// An integer as Python's `int()` reads one: spaces around it, a sign, and single underscores
 /// between digits.
-fn python_int(text: &str) -> Result<i64, String> {
+fn python_int(text: &str) -> Result<i128, String> {
     let bad = || format!("invalid int value: '{text}'");
     let trimmed = text.trim();
     let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);

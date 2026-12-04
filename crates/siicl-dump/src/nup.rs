@@ -489,17 +489,18 @@ impl NupReader {
                 entry.path, entry.size
             )));
         }
-        self.file.seek(SeekFrom::Start(entry.offset))?;
-        let mut raw = Vec::new();
-        (&mut self.file)
-            .take(entry.stored_size)
-            .read_to_end(&mut raw)?;
-        if raw.len() as u64 != entry.stored_size {
+        // The stored bytes stream through the decoder and the hash: none of the file is held but
+        // what a read keeps.
+        let end = entry.offset.checked_add(entry.stored_size);
+        if end.is_none_or(|end| end > self.file.metadata().map_or(0, |m| m.len())) {
             return Err(NupError::new(format!(
                 "{} runs past the end of the container",
                 entry.path
             )));
         }
+        self.file.seek(SeekFrom::Start(entry.offset))?;
+        let mut raw =
+            io::BufReader::with_capacity(1 << 20, (&mut self.file).take(entry.stored_size));
         let mut sink = Checked {
             hash: Sha256::new(),
             count: 0,
@@ -508,11 +509,13 @@ impl NupReader {
         };
         match entry.compression {
             COMPRESSION_ZSTD => {
-                zstd::stream::copy_decode(&raw[..], &mut sink).map_err(|err| {
+                zstd::stream::copy_decode(raw, &mut sink).map_err(|err| {
                     NupError::new(format!("{}: zstd data is damaged: {err}", entry.path))
                 })?;
             }
-            COMPRESSION_NONE => sink.write_all(&raw)?,
+            COMPRESSION_NONE => {
+                io::copy(&mut raw, &mut sink)?;
+            }
             other => {
                 return Err(NupError::new(format!(
                     "{} uses unknown compression {other}",
@@ -543,7 +546,8 @@ impl NupReader {
                 entry.path
             )));
         }
-        let size = size.min(entry.size.saturating_sub(offset));
+        // Within what the entry holds, and what it stores, so a damaged entry can't reach the next.
+        let size = size.min(entry.size.min(entry.stored_size).saturating_sub(offset));
         let start = entry.offset.checked_add(offset).ok_or_else(|| {
             NupError::new(format!("{} runs past the end of the container", entry.path))
         })?;

@@ -197,6 +197,17 @@ fn resolve_follows_a_link_whose_target_is_missing() {
     assert!(paths::ensure_outside_repo(&path, Some(&real.join("this"))).is_err());
 }
 
+#[test]
+fn an_empty_path_is_the_current_folder() {
+    // As Python's Path(""), which is ".".
+    let cwd = fs::canonicalize(".").unwrap();
+    assert_eq!(paths::resolve(Path::new("")), cwd);
+    assert_eq!(
+        paths::resolve(Path::new("")),
+        paths::resolve(Path::new("."))
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn write_file_makes_a_file_only_its_owner_reads() {

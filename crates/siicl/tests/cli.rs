@@ -183,7 +183,9 @@ fn a_limit_reads_as_python_reads_an_integer() {
         ("1_500", true),
         (" +1499 ", false),
         ("-1", false),
+        ("-1_500", false),
         ("0_1500", true),
+        ("9223372036854775808", true),
     ] {
         let (code, out, err) = run(&["info", path, "--verify", "--verify-limit", limit]);
         assert_eq!((code, err.as_str()), (0, ""), "{limit}");

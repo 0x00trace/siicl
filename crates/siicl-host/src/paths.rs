@@ -88,6 +88,12 @@ pub fn cache_dir_for(
 /// part of it that exists followed, and `.` and `..` taken out, as Python's
 /// `Path.expanduser().resolve()` does.
 pub fn resolve(path: &Path) -> PathBuf {
+    // Python's Path("") is ".".
+    let path = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
     let mut components = path.components();
     let expanded = match components.next() {
         Some(Component::Normal(first)) if first == "~" => std::env::home_dir()
