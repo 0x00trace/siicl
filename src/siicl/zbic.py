@@ -23,6 +23,10 @@ ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 _MAX_WEIGHT_SYMBOL = 255
 _MAX_LL, _MAX_OF, _MAX_ML = 35, 31, 52
 _MIN_TABLE_LOG = 5
+_BLOCK_MAX = 128 << 10  # largest block content Zstandard allows
+# libzstd's streaming decoder refuses windows over 2**27 bytes unless told otherwise.
+_DEFAULT_WINDOW_LOG_MAX = 27
+_WINDOW_LOG_MAX = zstd.DecompressionParameter.window_log_max.bounds()[1]
 # The decoder keeps at least 40 bits of the BIC number while bytes remain.
 _REFILL_BELOW = 1 << 40
 _CHAR_NUM_RADIX = 0x34
@@ -271,9 +275,17 @@ def _block(buf: bytes, pos: int, end: int) -> bytes:
 
 def to_zstd(data: bytes) -> bytes:
     """Rewrite ZBIC frames as standard Zstandard frames of the same content."""
-    out: list[bytes] = []
+    return b"".join(_frames(data))
+
+
+def _frames(data: bytes) -> list[bytes]:
+    """Rewrite each ZBIC frame in data as a standard Zstandard frame."""
+    if not data:
+        raise ZbicError("no ZBIC frame")
+    frames: list[bytes] = []
     pos = 0
     while pos < len(data):
+        out: list[bytes] = []
         if data[pos : pos + 4] != MAGIC:
             raise ZbicError("not ZBIC data (magic is not 'ZBIC')")
         if pos + 5 > len(data):
@@ -298,10 +310,16 @@ def to_zstd(data: bytes) -> bytes:
             stop = body + (1 if kind == 1 else size)
             if kind == 3:
                 raise ZbicError("block has the reserved type")
+            if size > _BLOCK_MAX:
+                raise ZbicError(f"block is larger than {_BLOCK_MAX} bytes")
             if stop > len(data):
                 raise ZbicError("block runs past the end of the data")
             if kind == 2:
                 block = _block(data, body, stop)
+                if len(block) > _BLOCK_MAX:
+                    # Zstandard encoders leave a block uncompressed unless it saves at
+                    # least 1/256 of its size, so this needs a frame made by hand.
+                    raise ZbicError(f"block grows past {_BLOCK_MAX} bytes when its tables are recoded")
                 out.append((last | (kind << 1) | (len(block) << 3)).to_bytes(3, "little"))
                 out.append(block)
             else:
@@ -314,30 +332,30 @@ def to_zstd(data: bytes) -> bytes:
                 raise ZbicError("frame checksum is cut off")
             out.append(data[pos : pos + 4])
             pos += 4
-    return b"".join(out)
+        frames.append(b"".join(out))
+    return frames
 
 
 def decompress(data: bytes, max_size: int | None = None) -> bytes:
     """Decompress ZBIC data, refusing to produce more than max_size bytes."""
-    frames = to_zstd(data)
     if max_size is None:
-        try:
-            return zstd.decompress(frames)
-        except zstd.ZstdError as e:
-            raise ZbicError(f"ZBIC data is damaged: {e}") from None
+        window_log = _WINDOW_LOG_MAX
+    else:  # a single-segment frame's window is its whole content
+        window_log = min(_WINDOW_LOG_MAX, max(_DEFAULT_WINDOW_LOG_MAX, (max_size - 1).bit_length()))
+    options = {zstd.DecompressionParameter.window_log_max: window_log}
     out: list[bytes] = []
     total = 0
-    while frames:
-        decoder = zstd.ZstdDecompressor()
+    for frame in _frames(data):
+        decoder = zstd.ZstdDecompressor(options=options)
+        limit = -1 if max_size is None else max_size + 1 - total
         try:
-            chunk = decoder.decompress(frames, max_length=max_size + 1 - total)
+            chunk = decoder.decompress(frame, max_length=limit)
         except zstd.ZstdError as e:
             raise ZbicError(f"ZBIC data is damaged: {e}") from None
         total += len(chunk)
-        if total > max_size:
+        if max_size is not None and total > max_size:
             raise ZbicError(f"ZBIC data decodes to more than {max_size} bytes")
         if not decoder.eof:
             raise ZbicError("ZBIC data is cut off")
         out.append(chunk)
-        frames = decoder.unused_data
     return b"".join(out)

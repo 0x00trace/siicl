@@ -1,4 +1,5 @@
 import random
+import time
 import tracemalloc
 from compression import zstd
 
@@ -136,6 +137,56 @@ def test_stops_at_the_size_limit():
         tracemalloc.stop()
     assert peak < 4 << 20
     assert zbic.decompress(frame, 64 << 20) == bytes(64 << 20)
+
+
+def test_decodes_windows_over_128_mib():
+    size = (128 << 20) + (128 << 10)
+    blocks = size // (128 << 10)
+    frame = b"ZBIC" + bytes([0xA0]) + size.to_bytes(4, "little")  # single segment, 4-byte size
+    for i in range(blocks):  # RLE blocks of 128 KiB of zeros
+        frame += (int(i == blocks - 1) | 1 << 1 | (128 << 10) << 3).to_bytes(3, "little") + b"\0"
+    out = zbic.decompress(frame, size)
+    assert len(out) == size and not any(out[:: 1 << 20])
+
+
+def test_decodes_concatenated_frames_in_linear_time():
+    frame = zbic_compress(b"abc" * 10)
+
+    def seconds(n: int) -> float:
+        best = float("inf")
+        for _ in range(2):
+            start = time.perf_counter()
+            assert zbic.decompress(frame * n, 30 * n) == b"abc" * 10 * n
+            best = min(best, time.perf_counter() - start)
+        return best
+
+    assert seconds(80_000) < 8 * seconds(20_000)
+
+
+def sequences_block(literals: int, filler: int) -> bytes:
+    """A block of raw literals and one sequence whose literal-length table is FSE-coded."""
+    counts = [0, 1, 0, 4, 0, 1, 0, 1, 0, 1, 56]  # its standard coding is 3 bytes longer
+    head = (0 | 3 << 2 | literals << 4).to_bytes(3, "little")
+    return head + bytes(literals) + bytes([1, 0x80]) + bic_counts(counts, 6, False) + bytes(filler)
+
+
+def test_rejects_blocks_over_128_kib():
+    body = sequences_block((1 << 20) - 1, 0)
+    body += bytes((1 << 21) - 1 - len(body))
+    with pytest.raises(zbic.ZbicError, match="larger than"):
+        zbic.decompress(HEAD + block(body))
+
+
+def test_rejects_blocks_that_outgrow_128_kib_when_recoded():
+    body = sequences_block((128 << 10) - 30, 0)
+    body += bytes((128 << 10) - len(body))
+    with pytest.raises(zbic.ZbicError, match="grows past"):
+        zbic.decompress(HEAD + block(body))
+
+
+def test_rejects_empty_data():
+    with pytest.raises(zbic.ZbicError, match="no ZBIC frame"):
+        zbic.decompress(b"", 0)
 
 
 def test_rejects_too_many_symbols():
