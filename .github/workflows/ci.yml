@@ -1,0 +1,108 @@
+# Check each push and pull request: format, lint and tests of the Rust workspace and the Python package on
+# Linux, and the Rust tests on Windows, cross-built on Linux with MinGW as the reference host builds them.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# No permissions by default: each job asks for what it needs.
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format
+        run: cargo fmt --check
+      - name: Lint
+        run: cargo clippy --all-targets --workspace -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+
+  python:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The site tests read the history of main.
+          fetch-depth: 0
+      - name: Install the tools the tests use
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils-aarch64-linux-gnu spirv-tools liblz4-1 libboost-dev ninja-build
+      - name: Build the dynarmic library
+        run: |
+          git submodule update --init native/dynarmic
+          cmake -S native -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/native
+      # setup-uv has no major tag v10, only full release tags.
+      - uses: astral-sh/setup-uv@v10.4.1
+      - name: Install Python
+        run: uv python install
+      - name: Lint
+        run: uvx ruff check && uvx ruff format --check
+      - name: Test
+        run: uv run --frozen pytest -q
+
+  windows-build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Install MinGW
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+      - name: Build the test executables
+        run: |
+          mkdir tests-windows
+          cargo test --workspace --no-run --target x86_64-pc-windows-gnu --message-format=json \
+            | jq -r 'select(.profile.test == true) | .executable // empty' \
+            | xargs -I{} cp {} tests-windows/
+          ls tests-windows
+      - uses: actions/upload-artifact@v5
+        with:
+          name: tests-windows
+          path: tests-windows
+          retention-days: 3
+
+  windows-test:
+    needs: windows-build
+    runs-on: windows-latest
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: tests-windows
+      - name: Run the tests
+        shell: pwsh
+        run: |
+          $failed = 0
+          foreach ($exe in Get-ChildItem *.exe) {
+            Write-Output "== $($exe.Name)"
+            & $exe.FullName
+            if ($LASTEXITCODE -ne 0) { $failed++ }
+          }
+          if ($failed -ne 0) { throw "$failed test executables failed" }

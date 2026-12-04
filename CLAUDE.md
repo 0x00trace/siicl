@@ -32,6 +32,8 @@ Never commit game files or anything taken from them. This covers dumps, extracte
 - Build the progress site: `uv run siicl site`, which writes `build/site`. GitHub Actions deploys it to GitHub Pages on each push to main (`.github/workflows/pages.yml`)
 - Build the dynarmic backend's C library: `git submodule update --init native/dynarmic`, then `cmake -S native -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release` and `cmake --build build/native`
 - Build the Windows DLLs (`siicl_dynarmic.dll` and `lz4.dll`) in WSL with MinGW: `git submodule update --init native/dynarmic native/lz4`, then `cmake -S native -B build/native-windows -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake -DCMAKE_BUILD_TYPE=Release` and `cmake --build build/native-windows`
+- Compare the Rust `siicl` with the Python reference (`pyref-1`) on a command, such as a boot: `scripts/parity.sh boot /mnt/d/switch_2/<file>.nup --gpu null --seconds 60`. It prints the first line that differs. The reference runs from a worktree at `~/.cache/siicl-reference`, and both sides write under `~/.cache/siicl/parity`. See the script's header
+- Continuous integration (`.github/workflows/ci.yml`) runs `cargo fmt --check`, clippy, `cargo test`, ruff and pytest on Linux, and the Rust tests on Windows, cross-built with MinGW
 - Run natively on Windows from WSL: `scripts/windows.sh run boot 'D:\switch_2\<file>.nup' --gpu vulkan --window`, and the tests with `scripts/windows.sh test -q`. The script copies the checkout and the DLLs to `%USERPROFILE%\siicl` and runs uv for Windows there. Windows has no git, so the site tests skip there
 
 ## Environment

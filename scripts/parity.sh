@@ -9,7 +9,7 @@
 # output folder there, and the script compares, for the two sides:
 #   - the exit status,
 #   - standard output (standard error, which reports wall-clock times, is kept but not compared),
-#   - every file the command wrote to its cache folder, byte for byte.
+#   - every file the command wrote to its siicl folder there, byte for byte.
 # It prints the first line that differs and exits 1, or prints "same" and exits 0. --ignore drops
 # the lines that match REGEX (grep -E) from standard output and from .log files before comparing,
 # such as the Vulkan device and window lines of a boot.
@@ -74,6 +74,9 @@ else
     fi
 fi
 
+# uv keeps its own cache where it always does, not in the side's cache folder.
+uv_cache=$(uv cache dir)
+
 # The key of the reference run: the commit, the arguments, and each file argument's size and time.
 key=$( {
     printf '%s\0' "$commit" "$@"
@@ -89,9 +92,9 @@ run() {
     local side=$1
     shift
     rm -rf "$side"
-    mkdir -p "$side/cache"
+    mkdir -p "$side/cache/siicl"
     local status=0
-    XDG_CACHE_HOME=$side/cache "$@" >"$side/stdout" 2>"$side/stderr" || status=$?
+    XDG_CACHE_HOME=$side/cache UV_CACHE_DIR=$uv_cache "$@" >"$side/stdout" 2>"$side/stderr" || status=$?
     echo "$status" >"$side/status"
 }
 
@@ -138,7 +141,7 @@ if [[ $(cat "$reference/status") != "$(cat "$candidate_out/status")" ]]; then
     exit 1
 fi
 files() {
-    (cd "$1/cache" && find . -type f -print0 | LC_ALL=C sort -z)
+    (cd "$1/cache/siicl" && find . -type f -print0 | LC_ALL=C sort -z)
 }
 if ! cmp -s <(files "$reference") <(files "$candidate_out"); then
     echo "differ: the files written"
@@ -154,6 +157,6 @@ check() {
 }
 check stdout
 while IFS= read -r -d '' f; do
-    check "cache/$f"
+    check "cache/siicl/$f"
 done < <(files "$reference")
 echo same
