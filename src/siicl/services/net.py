@@ -63,11 +63,25 @@ class _Socket:
 
 
 @dataclass
+class _EventFd:
+    counter: int
+    flags: int
+
+    SEMAPHORE = 0x1  # a read takes 1 from the counter instead of all of it
+
+    def read(self) -> int:
+        value = 1 if self.flags & self.SEMAPHORE else self.counter
+        self.counter -= value
+        return value
+
+
+@dataclass
 class _BsdState:
     next_fd: int = 3
     next_port: int = 49152
     sockets: dict[int, _Socket] = field(default_factory=dict)
     listeners: dict[tuple[int, int], _Socket] = field(default_factory=dict)  # (kind, port) -> listening socket
+    eventfds: dict[int, _EventFd] = field(default_factory=dict)  # the descriptors EventFd made
 
     def add(self, sock: _Socket) -> int:
         fd = self.next_fd
@@ -151,6 +165,8 @@ class GeneralService(Service):
     GetCurrentNetworkProfile = stub(5, "GetCurrentNetworkProfile", result=RESULT_NO_NETWORK)
     GetCurrentIpAddress = stub(12, "GetCurrentIpAddress", result=RESULT_NO_NETWORK)
     GetInternetConnectionStatus = stub(18, "GetInternetConnectionStatus", result=RESULT_NO_NETWORK)
+    # What the Switch 2's SDK sends for GetCurrentNetworkProfile, with a C buffer for the profile.
+    GetCurrentNetworkProfile101 = stub(101, "command 101 (GetCurrentNetworkProfile)", result=RESULT_NO_NETWORK)
     IsWirelessCommunicationEnabled = stub(17, "IsWirelessCommunicationEnabled", None, "B", 0)
     IsEthernetCommunicationEnabled = stub(20, "IsEthernetCommunicationEnabled", None, "B", 0)
     IsAnyInternetRequestAccepted = stub(21, "IsAnyInternetRequestAccepted", None, "B", 0)
@@ -305,10 +321,13 @@ class Sockets(Service):
         data = bytearray(call.in_buffer(0)[: nfds * 8])
         sockets = self._state().sockets
         ready, notes = 0, []
+        eventfds = self._state().eventfds
         for offset in range(0, len(data) - 7, 8):
             fd, events = struct.unpack_from("<ih", data, offset)
             sock = sockets.get(fd)
-            if sock is None:
+            if fd in eventfds:  # readable while its counter is above 0, always writable
+                revents = ((POLLIN if eventfds[fd].counter else 0) | POLLOUT) & events
+            elif sock is None:
                 revents = POLLNVAL if fd >= 0 else 0
             else:
                 revents = (POLLIN if sock.pending else 0) | (POLLOUT if sock.connected else 0)
@@ -429,9 +448,59 @@ class Sockets(Service):
         call.push("ii", 0, 0)
         return 0
 
+    # EventFd: the flags (bit 0: semaphore, bit 2: non-blocking), then the counter's first value, a u64.
+    # The answer is the descriptor and errno. Read and Write move the counter, 8 bytes at a time.
+    @command(31)
+    def EventFd(self, call: Call) -> int:
+        flags, value = call.args("I4xQ")
+        state = self._state()
+        fd = state.next_fd
+        state.next_fd += 1
+        state.eventfds[fd] = _EventFd(value, flags)
+        call.note(f"{value}, flags {flags:#x}: fd {fd}")
+        call.push("ii", fd, 0)
+        return 0
+
+    # The descriptor, and the bytes in an A buffer. An event descriptor adds the u64 it is given to its
+    # counter; no data moves between siicl's sockets, so a socket takes none.
+    @command(24)
+    def Write(self, call: Call) -> int:
+        fd = call.arg("i")
+        data = call.in_buffer(0)
+        if (event := self._state().eventfds.get(fd)) is not None and len(data) >= 8:
+            event.counter += struct.unpack_from("<Q", data)[0]
+            call.note(f"fd {fd}: counter {event.counter}")
+            call.push("ii", 8, 0)
+            return 0
+        if event is not None:
+            return self._fail(call, f"fd {fd}, {len(data)} bytes", "EINVAL", BSD_EINVAL)
+        if self._socket(call, fd) is None:
+            return 0
+        return self._fail(call, f"fd {fd}", "EAGAIN", BSD_EAGAIN)
+
+    # The descriptor; the bytes go to a B buffer. An event descriptor gives its counter (1 of it as a
+    # semaphore), or EAGAIN while it is 0: siicl doesn't block the caller. A socket has no data.
+    @command(25)
+    def Read(self, call: Call) -> int:
+        fd = call.arg("i")
+        out = call.out_buffer(0)
+        if (event := self._state().eventfds.get(fd)) is not None and event.counter and out.size >= 8:
+            value = event.read()
+            call.write(out, struct.pack("<Q", value))
+            call.note(f"fd {fd}: {value}")
+            call.push("ii", 8, 0)
+            return 0
+        if event is None and self._socket(call, fd) is None:
+            return 0
+        return self._fail(call, f"fd {fd}", "EAGAIN", BSD_EAGAIN)
+
     @command(26)
     def Close(self, call: Call) -> int:
         fd = call.arg("i")
+        if self._state().eventfds.pop(fd, None) is not None:
+            call.note(f"fd {fd}")
+            call.push("ii", 0, 0)
+            return 0
         if (sock := self._socket(call, fd)) is None:
             return 0
         state = self._state()
@@ -448,6 +517,67 @@ class Sockets(Service):
     def RegisterClient36(self, call: Call) -> int:
         call.note(call.payload[:16].hex())
         call.push("i", 0)
+        return 0
+
+
+@service("nsd:a", "nsd:u")
+class NetworkServiceDiscovery(Service):
+    """Which of Nintendo's server environments the console uses."""
+
+    name = "nsd"
+    ENVIRONMENT = b"lp1"  # retail consoles' environment
+
+    # A u32, then the identifier, 8 bytes, in a B buffer.
+    @command(11)
+    def GetEnvironmentIdentifier(self, call: Call) -> int:
+        out = call.out_buffer(0)
+        call.write(out, self.ENVIRONMENT.ljust(out.size, b"\0")[: out.size])
+        call.note(self.ENVIRONMENT.decode())
+        return 0
+
+
+class NfpUser(Service):
+    """The NFC (amiibo) interface of an application. siicl has no NFC reader: the interface initializes and
+    finds no device."""
+
+    name = "nfp IUser"
+    STATE_NONE, STATE_INITIALIZED = 0, 1
+
+    def __init__(self, process) -> None:
+        super().__init__(process)
+        self.state = self.STATE_NONE
+
+    # The applet resource user ID, a reserved u64, the process ID, and the SDK's version in an X buffer.
+    @command(0)
+    def Initialize(self, call: Call) -> int:
+        call.note(f"{call.arg('Q'):#x}")
+        self.state = self.STATE_INITIALIZED
+        return 0
+
+    @command(1)
+    def Finalize(self, call: Call) -> int:
+        self.state = self.STATE_NONE
+        return 0
+
+    @command(19)
+    def GetState(self, call: Call) -> int:
+        call.push("I", self.state)
+        return 0
+
+    # The event the interface signals when NFC becomes available or unavailable; it never changes here.
+    @command(23)
+    def AttachAvailabilityChangeEvent(self, call: Call) -> int:
+        call.copy(self.process.services.setdefault("nfp availability", Event("nfp availability")).readable)
+        return 0
+
+
+@service("nfp:user")
+class NfcUser(Service):
+    name = "nfp:user"
+
+    @command(0)
+    def CreateUserInterface(self, call: Call) -> int:
+        call.push_object(NfpUser(self.process))
         return 0
 
 

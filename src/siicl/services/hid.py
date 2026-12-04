@@ -381,6 +381,9 @@ class Hid(Service):
     # VibrationDeviceHandle, the vibration value (four floats) and the applet resource user id. The
     # client reads only the result.
     SendVibrationValue2 = stub(213, "command 213 (SendVibrationValue)")
+    # What SendVibrationValues sends on the Switch 2, instead of command 206: the count, the applet
+    # resource user id, and the handles and values in two X buffers. The client reads only the result.
+    SendVibrationValues2 = stub(214, "command 214 (SendVibrationValues)", "I")
     ActivateConsoleSixAxisSensor = stub(300, "ActivateConsoleSixAxisSensor")
     StartConsoleSixAxisSensor = stub(301, "StartConsoleSixAxisSensor")
     SetNpadCommunicationMode = stub(1000, "SetNpadCommunicationMode")

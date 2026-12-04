@@ -652,6 +652,21 @@ def test_hid_accepts_vibration_and_the_mouse_sensor_of_a_controller():
     assert (response(msg)[0], text) == (0, "hid command 3112 (StartJcms)(0x0)")
 
 
+def test_hid_takes_vibration_values_by_the_switch_2_command():
+    from siicl.services import hid
+
+    p = process()
+    values = p.main_thread.stack_top - 0x100
+    request = cmif(
+        214,
+        struct.pack("<IIQQ", 2, 0, 0x51, 0),
+        pid=0,
+        statics=[ipc.Buffer(values, 8, 0), ipc.Buffer(values + 0x10, 0x20, 1)],
+    )
+    text, msg = send(p, services.Session(hid.Hid(p)), request)
+    assert (response(msg)[0], text) == (0, "hid command 214 (SendVibrationValues)(0x2)")
+
+
 def test_hid_accepts_the_gyroscope_zero_drift_mode():
     from siicl.services import hid
 
@@ -1002,3 +1017,88 @@ def test_play_report_discards_a_saved_report_and_answers_success():
     text, msg = send(p, session, cmif(10107, bytes(range(16)), pid=0))
     assert text.startswith("prepo SaveReportWithUser(")
     assert response(msg)[0] == 0
+
+
+def test_nsd_answers_the_environment_of_retail_consoles():
+    from siicl.services import net
+
+    p = process()
+    out = p.main_thread.stack_top - 0x100
+    p.cpu.write(out, b"\xff" * 8)
+    text, msg = send(
+        p, services.Session(net.NetworkServiceDiscovery(p)), cmif(11, bytes(4), receives=[ipc.Buffer(out, 8, 0)])
+    )
+    assert response(msg)[0] == 0 and text == "nsd GetEnvironmentIdentifier(lp1)"
+    assert p.cpu.read(out, 8) == b"lp1".ljust(8, b"\0")
+
+
+def test_bsd_event_fds_poll_by_their_counter_and_close():
+    from siicl.services import net
+
+    p = process()
+    session = services.Session(net.Sockets(p))
+    buffer = p.main_thread.stack_top - 0x100
+
+    def poll(fd):
+        p.cpu.write(buffer, struct.pack("<ihh", fd, net.POLLIN | net.POLLOUT, 0))
+        request = cmif(
+            6, struct.pack("<Ii", 1, 0), statics=[ipc.Buffer(buffer, 8)], receive_list=[ipc.Buffer(buffer + 0x40, 8)]
+        )
+        send(p, session, request)
+        return struct.unpack_from("<h", p.cpu.read(buffer + 0x46, 2))[0]
+
+    def rw(command, fd, value=None):
+        if value is None:
+            kw = {"receives": [ipc.Buffer(buffer + 0x80, 8, 0)]}
+        else:
+            p.cpu.write(buffer + 0x80, struct.pack("<Q", value))
+            kw = {"sends": [ipc.Buffer(buffer + 0x80, 8, 0)]}
+        _, msg = send(p, session, cmif(command, struct.pack("<i", fd), **kw))
+        return struct.unpack_from("<ii", response(msg)[1])
+
+    # The flags (bit 2: non-blocking), then the counter's first value.
+    text, msg = send(p, session, cmif(31, struct.pack("<IIQ", 4, 0, 0)))
+    fd, errno = struct.unpack_from("<ii", response(msg)[1])
+    assert fd >= 0 and errno == 0 and text == f"bsd EventFd(0, flags 0x4: fd {fd})"
+    assert poll(fd) == net.POLLOUT
+    assert rw(25, fd) == (-1, net.BSD_EAGAIN)
+    assert rw(24, fd, 3) == (8, 0) and rw(24, fd, 2) == (8, 0)
+    assert poll(fd) == net.POLLIN | net.POLLOUT
+    assert rw(25, fd) == (8, 0) and struct.unpack("<Q", p.cpu.read(buffer + 0x80, 8))[0] == 5
+    assert poll(fd) == net.POLLOUT
+    _, msg = send(p, session, cmif(31, struct.pack("<IIQ", 1, 0, 2)))  # a semaphore that starts at 2
+    counted = struct.unpack_from("<i", response(msg)[1])[0]
+    assert counted not in (-1, fd) and poll(counted) == net.POLLIN | net.POLLOUT
+    assert rw(25, counted) == (8, 0) and struct.unpack("<Q", p.cpu.read(buffer + 0x80, 8))[0] == 1
+    assert rw(25, counted) == (8, 0) and poll(counted) == net.POLLOUT
+    assert rw(25, 99) == (-1, net.BSD_EBADF)
+    _, msg = send(p, session, cmif(26, struct.pack("<i", fd)))
+    assert struct.unpack_from("<ii", response(msg)[1]) == (0, 0)
+    assert poll(fd) == net.POLLNVAL
+
+
+def test_nifm_has_no_network_profile_by_its_newer_command():
+    from siicl.services import net
+
+    p = process()
+    out = p.main_thread.stack_top - 0x400
+    _, msg = send(p, services.Session(net.GeneralService(p)), cmif(101, receive_list=[ipc.Buffer(out, 0x1B4)]))
+    assert response(msg)[0] == net.RESULT_NO_NETWORK
+
+
+def test_nfp_opens_a_user_interface_that_initializes():
+    from siicl.services import net
+
+    p = process()
+    text, msg = send(p, services.Session(net.NfcUser(p)), cmif(0))
+    assert response(msg)[0] == 0 and text == "nfp:user CreateUserInterface -> nfp IUser"
+    user = p.handles.get(msg.move_handles[0])
+    _, msg = send(p, user, cmif(19))
+    assert struct.unpack_from("<I", response(msg)[1])[0] == 0  # not initialized
+    text, msg = send(p, user, cmif(0, struct.pack("<QQ", 0x51, 0), pid=0))
+    assert response(msg)[0] == 0 and text.startswith("nfp IUser Initialize")
+    _, msg = send(p, user, cmif(19))
+    assert struct.unpack_from("<I", response(msg)[1])[0] == 1
+    _, msg = send(p, user, cmif(23))
+    event = p.handles.get(msg.copy_handles[0])
+    assert isinstance(event, kernel.ReadableEvent) and not event.signaled
