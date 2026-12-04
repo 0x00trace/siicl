@@ -184,6 +184,21 @@ fn resolve_follows_a_link_after_a_folded_missing_folder() {
 
 #[cfg(unix)]
 #[test]
+fn resolve_follows_a_link_whose_target_is_missing() {
+    // As Python's Path.resolve: the `..` after a dangling link leaves the link's target, not the link.
+    let tmp = TempDir::new();
+    let real = fs::canonicalize(tmp.path()).unwrap();
+    let other = real.join("siicl");
+    checkout(&other, "siicl");
+    fs::create_dir(real.join("out")).unwrap();
+    std::os::unix::fs::symlink(other.join("missing"), real.join("out").join("link")).unwrap();
+    let path = real.join("out").join("link").join("..").join("frames");
+    assert_eq!(paths::resolve(&path), other.join("frames"));
+    assert!(paths::ensure_outside_repo(&path, Some(&real.join("this"))).is_err());
+}
+
+#[cfg(unix)]
+#[test]
 fn write_file_makes_a_file_only_its_owner_reads() {
     // As Python's tempfile.mkstemp, whose file takes the name.
     use std::os::unix::fs::PermissionsExt;

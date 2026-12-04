@@ -174,6 +174,35 @@ fn a_repeated_option_takes_its_last_value_as_python_did() {
 }
 
 #[test]
+fn a_limit_reads_as_python_reads_an_integer() {
+    let dir = TempDir::new();
+    let src = dir.path().join("game.nup");
+    std::fs::write(&src, NupSpec::new(&[("top", &[b'x'; 1500], false)]).build()).unwrap();
+    let path = src.to_str().unwrap();
+    for (limit, verified) in [
+        ("1_500", true),
+        (" +1499 ", false),
+        ("-1", false),
+        ("0_1500", true),
+    ] {
+        let (code, out, err) = run(&["info", path, "--verify", "--verify-limit", limit]);
+        assert_eq!((code, err.as_str()), (0, ""), "{limit}");
+        assert_eq!(
+            out.ends_with("  top: hash matches\n"),
+            verified,
+            "{limit}: {out}"
+        );
+    }
+    for limit in ["1__500", "_1", "1_", "1.5", ""] {
+        assert_eq!(
+            run(&["info", path, "--verify-limit", limit]).0,
+            2,
+            "{limit}"
+        );
+    }
+}
+
+#[test]
 fn a_bad_command_line_exits_with_status_2() {
     let (code, out, err) = run(&["info"]);
     assert_eq!((code, out.as_str()), (2, ""));

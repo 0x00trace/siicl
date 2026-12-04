@@ -96,11 +96,15 @@ pub fn resolve(path: &Path) -> PathBuf {
         _ => path.to_path_buf(),
     };
     let absolute = std::path::absolute(&expanded).unwrap_or(expanded);
-    // One component at a time, as os.path.realpath does: `..` leaves the folder resolved so far,
-    // and each step that exists is resolved, links and all, so a link after a missing folder that
-    // `..` took away is still followed.
+    realpath(&absolute, 0)
+}
+
+/// The absolute `path` resolved one component at a time, as os.path.realpath does: `..` leaves the
+/// folder resolved so far, each step that exists is resolved, links and all, and a link whose target
+/// is missing is still followed to that target. `depth` counts the links followed, to stop a loop.
+fn realpath(path: &Path, depth: u32) -> PathBuf {
     let mut out = PathBuf::new();
-    for part in absolute.components() {
+    for part in path.components() {
         match part {
             Component::ParentDir => {
                 out.pop();
@@ -110,6 +114,11 @@ pub fn resolve(path: &Path) -> PathBuf {
                 out.push(other.as_os_str());
                 if let Ok(real) = fs::canonicalize(&out) {
                     out = real;
+                } else if depth < 40
+                    && let Ok(target) = fs::read_link(&out)
+                {
+                    out.pop();
+                    out = realpath(&out.join(target), depth + 1);
                 }
             }
         }

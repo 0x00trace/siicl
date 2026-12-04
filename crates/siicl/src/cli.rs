@@ -33,8 +33,25 @@ pub struct InfoArgs {
     #[arg(long)]
     pub verify: bool,
     /// skip files larger than this many bytes when verifying (default 2 GiB)
-    #[arg(long, default_value_t = nup::DEFAULT_MAX_READ as i64, allow_negative_numbers = true)]
+    #[arg(long, default_value_t = nup::DEFAULT_MAX_READ as i64, allow_negative_numbers = true, value_parser = python_int)]
     pub verify_limit: i64,
+}
+
+/// An integer as Python's `int()` reads one: spaces around it, a sign, and single underscores
+/// between digits.
+fn python_int(text: &str) -> Result<i64, String> {
+    let bad = || format!("invalid int value: '{text}'");
+    let trimmed = text.trim();
+    let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+    if digits.is_empty()
+        || digits.starts_with('_')
+        || digits.ends_with('_')
+        || digits.contains("__")
+        || !digits.chars().all(|c| c.is_ascii_digit() || c == '_')
+    {
+        return Err(bad());
+    }
+    trimmed.replace('_', "").parse().map_err(|_| bad())
 }
 
 /// What stops a command: printed as `siicl: <message>` with exit status 1.
