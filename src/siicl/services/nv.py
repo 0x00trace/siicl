@@ -432,6 +432,10 @@ class NvHostTsgGpu(Device):
         if fd not in self.channels:
             self.channels.append(fd)
         channel.tsg = self
+        if channel.executor is not None and channel.executor.ram.words is not self.macro_ram.words:
+            # A channel that ran in another group, or in none, takes this group's macros: its next submit
+            # makes a new executor that shares them.
+            channel.executor = None
         if subcontext is not None:
             channel.subcontext = subcontext
         call.note(f"channel fd {fd}" + ("" if subcontext is None else f", subcontext {subcontext}"))

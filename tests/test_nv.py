@@ -560,6 +560,29 @@ def test_channels_in_a_scheduling_group_keep_their_own_macro_data(driver):
         assert nv.state(p)["fds"][fd].executor.engine(gpu.THREE_D).state(0x1A08) == stored
 
 
+def test_a_channel_bound_to_another_group_uses_that_groups_macros(driver):
+    from siicl import gpu
+    from siicl.gpfifo import INCREASING, header
+
+    p, session = driver
+    groups = [open_device(p, session, "/dev/nvhost-tsg-gpu")[1][0] for _ in range(2)]
+    channels = []
+    for group in groups:
+        _, (fd, _) = open_device(p, session, "/dev/nvhost-gpu")
+        call_ioctl(p, session, fd, request(3, "H", 26, 0x20), struct.pack("<III", 64, 2, 0) + bytes(20))
+        call_ioctl(p, session, group, request(1, "T", 1, 4), struct.pack("<i", fd))
+        channels.append(fd)
+    bind = [header(INCREASING, 0, 0, 1), gpu.THREE_D]
+    for fd in channels:
+        submit_words(p, session, fd, bind)
+    fds = nv.state(p)["fds"]
+    moved, other = fds[channels[0]], fds[channels[1]]
+    call_ioctl(p, session, groups[0], request(1, "T", 2, 4), struct.pack("<i", channels[0]))
+    call_ioctl(p, session, groups[1], request(1, "T", 1, 4), struct.pack("<i", channels[0]))
+    submit_words(p, session, channels[0], bind)
+    assert moved.executor.ram.words is other.executor.ram.words
+
+
 def test_gpu_memory_writes_across_mappings_or_not_at_all(driver):
     p, _ = driver
     memory = gfx.gpu_memory(p)

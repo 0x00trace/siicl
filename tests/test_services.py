@@ -416,12 +416,36 @@ def test_session_202_signals_a_sync_point_request_and_cancels_it():
     assert isinstance(event, ReadableEvent) and not event.signaled
     _, msg = send(p, session, tipc(22, struct.pack("<I", 4)))
     other = p.handles.get(msg.copy_handles[0])
-    send(p, session, tipc(201, struct.pack("<IIQB", 3, 1, 8, 0)))
+    send(p, session, tipc(201, struct.pack("<IIQB", 3, 1, 7, 0)))  # a value the sync point has reached
     assert event.signaled and not other.signaled
     send(p, session, tipc(202, struct.pack("<I", 3)))
     assert not event.signaled
     send(p, session, tipc(103, struct.pack("<I", 1)))
     assert struct.unpack_from("<IQB", p.cpu.read(tls, 21), 8) == (0, 7, 0)
+
+
+def test_session_202_signals_a_sync_point_event_once_the_gpu_reaches_its_value():
+    from siicl.services import gfx, nv
+
+    p = process()
+    nv.allocate_syncpoint(p)
+    nv.state(p)["syncpoints"][1] = 7
+    session = services.Session(gfx.Session202(p))
+    events = [p.handles.get(send(p, session, tipc(22, struct.pack("<I", slot)))[1].copy_handles[0]) for slot in (0, 1)]
+    send(p, session, tipc(201, struct.pack("<IIQB", 0, 1, 8, 0)))
+    send(p, session, tipc(201, struct.pack("<IIQB", 1, 1, 9, 0)))
+    send(p, session, tipc(202, struct.pack("<I", 1)))  # cancelled before the GPU gets there
+    assert not events[0].signaled
+
+    def submit(value):  # what a channel's submit does: advance the sync point, then run the watchers
+        nv.state(p)["syncpoints"][1] = value
+        for watch in nv.state(p)["watchers"]:
+            watch()
+
+    submit(8)
+    assert events[0].signaled
+    submit(9)
+    assert not events[1].signaled
 
 
 def test_the_supervisor_hands_the_chat_library_a_session_with_an_event():
@@ -1172,6 +1196,9 @@ def test_bsd_event_fds_poll_by_their_counter_and_close():
     assert counted not in (-1, fd) and poll(counted) == net.POLLIN | net.POLLOUT
     assert rw(25, counted) == (8, 0) and struct.unpack("<Q", p.cpu.read(buffer + 0x80, 8))[0] == 1
     assert rw(25, counted) == (8, 0) and poll(counted) == net.POLLOUT
+    # The counter holds at most 2^64 - 2: a write past it would block, so a non-blocking one fails.
+    assert rw(24, counted, 0xFFFF_FFFF_FFFF_FFFE) == (8, 0) and rw(24, counted, 1) == (-1, net.BSD_EAGAIN)
+    assert rw(24, counted, 0xFFFF_FFFF_FFFF_FFFF) == (-1, net.BSD_EINVAL)
     assert rw(25, 99) == (-1, net.BSD_EBADF)
     _, msg = send(p, session, cmif(26, struct.pack("<i", fd)))
     assert struct.unpack_from("<ii", response(msg)[1]) == (0, 0)

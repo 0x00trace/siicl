@@ -480,6 +480,7 @@ class Process:
 
         max_ticks = int(max_seconds * TICK_HZ)
         poll_at = 0.0
+        idle_from = None  # the tick at which every thread was waiting with no timeout, while they are
         while True:
             window = self.window
             if window is not None and not window.closed and (now := time.monotonic()) >= poll_at:
@@ -492,11 +493,19 @@ class Process:
             if thread is None:
                 deadlines = [t.deadline for t in self.threads if t.state == "waiting" and t.deadline is not None]
                 if not deadlines:
-                    return End("deadlock", "every thread is waiting, and none has a timeout")
+                    # A timer may signal what a thread waits for, such as the audio renderer's frame event:
+                    # time goes on to the next timer, until each timer has run once with no thread woken.
+                    idle_from = self.ticks if idle_from is None else idle_from
+                    if not self.timers or self.ticks >= idle_from + max(timer[1] for timer in self.timers):
+                        return End("deadlock", "every thread is waiting, and none has a timeout")
+                    self.ticks = max(self.ticks, min(timer[0] for timer in self.timers))
+                    self._run_timers()
+                    continue
                 self.ticks = max(self.ticks, min(deadlines))
                 self._time_out()
                 self._run_timers()
                 continue
+            idle_from = None
             self.switch_to(thread)
             if self.cpu.native_counter:
                 # The CPU answers counter reads from its own counter, which advances with each read.

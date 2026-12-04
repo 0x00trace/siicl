@@ -311,3 +311,23 @@ def test_opus_packets_hold_the_samples_their_toc_byte_gives():
     assert audio.opus_samples(bytes([16 << 3 | 3, 5]), 48000) == 600  # five 2.5 ms CELT frames
     assert audio.opus_samples(bytes([31 << 3 | 2]), 24000) == 960  # two 20 ms frames at 24 kHz
     assert audio.opus_samples(b"", 48000) == 0
+
+
+def test_the_decoder_counts_only_the_bytes_and_samples_it_was_given_room_for():
+    from siicl.kernel import TransferMemory
+
+    p = process()
+    packet, out = p.main_thread.stack_top - 0x1000, p.main_thread.stack_top - 0x800
+    p.space.map(0x1000_0000, 0x4000, 3, 5, "lent")
+    codec = services.Session(audio.HardwareAudioCodec(p))
+    request = cmif(
+        4,
+        struct.pack("<5I", 48000, 1, 0, 0, 0x4000),
+        copy_handles=[p.handles.add(TransferMemory(0x1000_0000, 0x4000, 0))],
+    )
+    decoder = opened(p, send(p, codec, request)[1])
+    p.cpu.write(packet, struct.pack(">II", 100, 0) + bytes([31 << 3]))  # says 100 bytes, holds 1
+    sends, receives = [ipc.Buffer(packet, 9, 0)], [ipc.Buffer(out, 960, 0)]  # room for 480 of 960 samples
+    _, msg = send(p, decoder, cmif(8, b"\0", sends=sends, receives=receives))
+    result, payload, _ = response(msg)
+    assert (result, struct.unpack_from("<IIQ", payload)) == (0, (9, 480, 0))

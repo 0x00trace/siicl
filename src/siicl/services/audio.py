@@ -407,11 +407,12 @@ class HardwareOpusDecoder(Service):
         reset = call.arg("B")
         data = call.in_buffer(0)
         size = struct.unpack_from(">I", data)[0] if len(data) >= 8 else 0
-        samples = opus_samples(data[8 : 8 + size], self.rate)
+        consumed = min(8 + size, len(data))  # a packet cut off by the buffer's end is decoded as far as it goes
         out = call.out_buffer(0)
-        call.write(out, bytes(min(out.size, samples * self.channels * 2)))
+        samples = min(opus_samples(data[8:consumed], self.rate), out.size // (2 * max(self.channels, 1)))
+        call.write(out, bytes(samples * self.channels * 2))
         call.note(f"{size:#x} bytes: {samples} samples" + (", reset" if reset else ""))
-        call.push("IIQ", 8 + size, samples, 0)
+        call.push("IIQ", consumed, samples, 0)
         return 0
 
 

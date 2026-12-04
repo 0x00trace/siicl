@@ -18,6 +18,7 @@ USER_NICKNAME = b"siicl"
 BSD_EBADF = 9
 BSD_EAGAIN = 11
 BSD_EINVAL = 22
+EVENTFD_MAX = 0xFFFF_FFFF_FFFF_FFFE  # the largest value an event descriptor's counter holds, as on Linux
 BSD_EAFNOSUPPORT = 97
 BSD_EADDRINUSE = 98
 BSD_EADDRNOTAVAIL = 99
@@ -468,7 +469,12 @@ class Sockets(Service):
         fd = call.arg("i")
         data = call.in_buffer(0)
         if (event := self._state().eventfds.get(fd)) is not None and len(data) >= 8:
-            event.counter += struct.unpack_from("<Q", data)[0]
+            value = struct.unpack_from("<Q", data)[0]
+            if value == EVENTFD_MAX + 1:
+                return self._fail(call, f"fd {fd}, {value:#x}", "EINVAL", BSD_EINVAL)
+            if event.counter + value > EVENTFD_MAX:  # Linux blocks until a read makes room; siicl can't wait here
+                return self._fail(call, f"fd {fd}, {value:#x}", "EAGAIN", BSD_EAGAIN)
+            event.counter += value
             call.note(f"fd {fd}: counter {event.counter}")
             call.push("ii", 8, 0)
             return 0

@@ -659,6 +659,43 @@ def test_waiting_for_a_thread_that_never_starts_is_a_deadlock(tmp_path):
     assert end.reason == "deadlock"
 
 
+def _wait_for_event_then_exit(tmp_path, every):
+    """A process whose main thread waits, with no timeout, for an event that only a timer can signal."""
+    from siicl.kernel import Event
+
+    def build(source):
+        return kernel.Process({"rtld": build_nso(assemble(source, tmp_path), bss=0)}, npdm())
+
+    event = Event("timer test")
+    handle = build("svc #0x07").handles.add(event.readable)  # handles are numbered the same in each process
+    p = build(
+        f"""
+        sub sp, sp, #16
+        mov w9, #{handle & 0xFFFF}
+        movk w9, #{handle >> 16}, lsl #16
+        str w9, [sp]
+        mov x1, sp
+        mov w2, #1
+        mov x3, #-1
+        svc #0x18
+        svc #0x07
+        """
+    )
+    assert p.handles.add(event.readable) == handle
+    every(p, event)
+    return p.run(io.StringIO(), max_seconds=1.0)
+
+
+def test_a_timer_wakes_a_thread_that_waits_without_a_timeout(tmp_path):
+    end = _wait_for_event_then_exit(tmp_path, lambda p, event: p.every(0.005, lambda: event.signal(p)))
+    assert end.reason == "exit"
+
+
+def test_waiting_for_what_no_timer_signals_is_still_a_deadlock(tmp_path):
+    end = _wait_for_event_then_exit(tmp_path, lambda p, event: p.every(0.005, lambda: None))
+    assert end.reason == "deadlock"
+
+
 def test_cancel_synchronization_cancels_the_next_wait(tmp_path):
     p, end, _ = run(
         tmp_path,

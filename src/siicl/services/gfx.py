@@ -168,22 +168,40 @@ class Session202(Service):
         return 0
 
     # `nn::syncpt::sdk::RequestSyncPointEvent`: the slot of command 22 (a u32), then a sync point as a
-    # u32 and a u64, and a byte. The slot's event is to be signaled when the sync point is reached. The
-    # client reads only the result. siicl's GPU work has finished by the time it is submitted, so the
-    # event is signaled at once.
+    # u32 and its value as a u64, and a byte. The slot's event is to be signaled when the sync point
+    # reaches the value. The client reads only the result. siicl's GPU work has finished by the time it is
+    # submitted, so a value the sync point has reached signals the event at once; a later one waits for
+    # the submit that reaches it.
     @command(201, "command 201 (sync point event)")
     def SyncPointEvent(self, call: Call) -> int:
         slot, syncpoint, value, flag = call.args("IIQB")
         call.note(f"slot {slot}, sync point {syncpoint}, {value:#x}, {flag}")
-        self._event(slot).signal(self.process)
+        requests = self.__dict__.setdefault("requests", {})
+        if not requests and not self.__dict__.get("watching"):
+            nv_state(self.process).setdefault("watchers", []).append(self._check_requests)
+            self.watching = True
+        requests[slot] = (syncpoint, value)
+        self._check_requests()
         return 0
 
+    def _check_requests(self) -> None:
+        """Signals the events of the requests whose sync point has reached its value (compared as u32s,
+        so that a value that wrapped around counts as later)."""
+        values = nv_state(self.process)["syncpoints"]
+        requests = self.__dict__.get("requests", {})
+        for slot, (syncpoint, value) in list(requests.items()):
+            current = values[syncpoint] if syncpoint < len(values) else 0
+            if (current - value) & 0xFFFF_FFFF < 0x8000_0000:
+                del requests[slot]
+                self._event(slot).signal(self.process)
+
     # The slot of command 22 (a u32): it cancels the slot's request, before `SetFence` makes a new one. The
-    # client reads only the result. siicl clears the slot's event.
+    # client reads only the result. siicl forgets the request and clears the slot's event.
     @command(202, "command 202 (cancel sync point event)")
     def CancelSyncPointEvent(self, call: Call) -> int:
         slot = call.arg("I")
         call.note(f"slot {slot}")
+        self.__dict__.get("requests", {}).pop(slot, None)
         self._event(slot).clear()
         return 0
 
