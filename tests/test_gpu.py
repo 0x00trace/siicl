@@ -210,13 +210,13 @@ def test_compute_schedules_dispatch_and_dependence_actions_are_counted():
         write(COMPUTE, gpu.LOAD_INLINE_QMD_DATA, 0xA, 0xB, 0xC),
         write(COMPUTE, gpu.SEND_PCAS_A, 0x1234),
         write(COMPUTE, gpu.SEND_SIGNALING_PCAS2_B, 3),
-        write(COMPUTE, gpu.SEND_SIGNALING_PCAS2_B, 0xC),
+        write(COMPUTE, gpu.SEND_SIGNALING_PCAS2_B, 0xD),
     )
     (event,) = executor.backend.events
     assert event.qmd_address == 0x12_3400 and event.qmd[:4] == (0xA, 0xB, 0xC, 0)
     assert len(event.qmd) == gpu.QMD_WORDS
     assert executor.stats() == (
-        "gpu: 0 clears, 0 draws, 1 dispatches, PCAS action 0xc x1, "
+        "gpu: 0 clears, 0 draws, 1 dispatches, PCAS action 0xd x1, "
         "the QMD at 0x123400 is not mapped: its semaphores are not released"
     )
 
@@ -301,6 +301,21 @@ def test_a_launch_waits_for_its_dependence_count_and_counts_down_its_dependent()
     memory[b] = chained_qmd(c, 2)
     assert executor.run(pcas(c, 3) + pcas(b, 7)) == [gpfifo.Release(0x6000, struct.pack("<I", 2), "compute")]
     assert [event.qmd_address for event in executor.backend.events] == [a, b]
+
+
+def test_an_increment_holds_a_scheduled_qmd_until_a_decrement():
+    a = 0x5000_0000
+    memory = {a: chained_qmd(0x5000_0100, 5, count=0)}
+    executor, releases = run(pcas(a, 0xC), pcas(a, 3), read=lambda address, size: memory.get(address))
+    assert releases == [] and executor.backend.events == []
+    assert executor.run(pcas(a, 7)) == [gpfifo.Release(0x6000, struct.pack("<I", 5), "compute")]
+
+
+def test_a_two_word_release_writes_its_64_bit_payload():
+    words = qmd_words(0x12_3456_7800, (1, 1, 1), (32, 1, 1), 0, 16, {})
+    words[24], words[25], words[26], words[27] = 0x6000, 1 << 23 | 1 << 29 | 2 << 30, 0x89AB_CDEF, 0x0123_4567
+    _, releases = run(write(COMPUTE, gpu.LOAD_INLINE_QMD_DATA, *words))
+    assert releases == [gpfifo.Release(0x6000, struct.pack("<Q", 0x0123_4567_89AB_CDEF), "compute")]
 
 
 def test_qmds_that_schedule_each_other_in_a_ring_stop_at_the_launch_limit():

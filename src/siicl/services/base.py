@@ -81,6 +81,9 @@ class Service:
     def __init__(self, process: Process) -> None:
         self.process = process
 
+    def close(self) -> None:
+        """The client closed the object: let go of what it holds. It may be called more than once."""
+
 
 class Session:
     """A session handle's kernel object. With a domain, it holds several objects, by ID."""
@@ -195,6 +198,8 @@ def handle_request(p: Process, t: Thread, session: Session, address: int, size: 
             result, bytes(call.out), copy_handles=call.copy_handles, move_handles=call.move_handles
         )
     elif msg.type in (ipc.TYPE_CLOSE, ipc.TYPE_TIPC_CLOSE):
+        for obj in [session.obj, *(session.domain or {}).values()]:
+            obj.close()
         return f"{session.obj.name} close"
     elif msg.type in (ipc.TYPE_CONTROL, ipc.TYPE_CONTROL_WITH_CONTEXT):
         text, response = _control(p, t, session, msg)
@@ -206,6 +211,7 @@ def handle_request(p: Process, t: Thread, session: Session, address: int, size: 
                 raise Unimplemented(f"a request for object {req.object_id}, which the domain does not have")
             if req.domain_command == ipc.DOMAIN_CLOSE:
                 del session.domain[req.object_id]
+                target.close()
                 response = ipc.build_cmif_response(0, domain_objects=[])
                 p.cpu.write(address, response)
                 return f"{target.name} close object {req.object_id}"

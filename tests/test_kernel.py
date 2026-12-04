@@ -720,6 +720,54 @@ def test_a_timer_wakes_a_waiting_thread_before_its_timeout(tmp_path):
     assert end.reason == "exit" and p.cpu.x(20) == 0  # signaled, not timed out
 
 
+def test_a_timer_due_with_a_timeout_runs_first_while_another_thread_runs(tmp_path):
+    """Another thread keeps running, so time moves in its slices: a timer due by the end of the slice
+    in which a wait times out runs first, and what it signals ends the wait."""
+    from siicl.kernel import Event
+
+    def build(source):
+        return kernel.Process({"rtld": build_nso(assemble(source, tmp_path), bss=0)}, npdm())
+
+    event = Event("timer test")
+    handle = build("svc #0x07").handles.add(event.readable)
+    p = build(
+        HEAP_SETUP
+        + f"""
+        adr x1, spin
+        mov x2, #0
+        add x3, x19, #0x10000
+        mov w4, #44
+        mov w5, #0
+        svc #0x08
+        mov w0, w1
+        svc #0x09
+        sub sp, sp, #16
+        mov w9, #{handle & 0xFFFF}
+        movk w9, #{handle >> 16}, lsl #16
+        str w9, [sp]
+        mov x1, sp
+        mov w2, #1
+        movz x3, #0x4240
+        movk x3, #0xf, lsl #16
+        svc #0x18
+        mov x20, x0
+        svc #0x07
+    spin:
+        b spin
+        """
+    )  # waits up to 1 ms
+    assert p.handles.add(event.readable) == handle
+
+    def tick():  # signals the event once the wait's time is up, as a timer due then would
+        t = p.main_thread
+        if t.state == "waiting" and t.deadline is not None and p.ticks >= t.deadline:
+            event.signal(p)
+
+    p.every(1e-9, tick)
+    end = p.run(io.StringIO(), max_seconds=1.0)
+    assert end.reason == "exit" and p.cpu.x(20) == 0
+
+
 def test_waiting_for_what_no_timer_signals_is_still_a_deadlock(tmp_path):
     end = _wait_for_event_then_exit(tmp_path, lambda p, event: p.every(0.005, lambda: None))
     assert end.reason == "deadlock"

@@ -66,14 +66,15 @@ PCAS2_SCHEDULES = {2, 3, 9, 10, 11}  # PCAS_ACTION values that launch the grid
 # each starts at. It holds the address's low word, then its high byte and the flags (clc6c0qmd.h:
 # ENABLE 23, REDUCTION_ENABLE 26, PAYLOAD64B 29, STRUCTURE_SIZE 31:30), then the payload's two words.
 QMD_RELEASES = (24, 28, 52)
-QMD_RELEASE_FOUR_WORDS, QMD_RELEASE_ONE_WORD = 0, 1  # the structure sizes siicl writes
+QMD_RELEASE_FOUR_WORDS, QMD_RELEASE_ONE_WORD, QMD_RELEASE_TWO_WORDS = 0, 1, 2  # the structure sizes
 # A QMD in memory runs once it is scheduled and its dependence count (DEPENDENCE_COUNTER, bits 157:142)
 # is down to 0; DECREMENT_DEPENDENCE counts it down. When it has run, it can act on one dependent QMD
 # (DEPENDENT_QMD0: the pointer >> 8 in word 15, then ENABLE bit 0 and ACTION bits 3:1 of word 16).
-PCAS_DECREMENT_DEPENDENCE = 7
+PCAS_DECREMENT_DEPENDENCE, PCAS_INCREMENT_DEPENDENCE = 7, 0xC
 QMD_DEPENDENCE_WORD, QMD_DEPENDENCE_SHIFT = 4, 14
 QMD_DEPENDENT_POINTER, QMD_DEPENDENT_CONTROL = 15, 16
 DEPENDENT_SCHEDULE, DEPENDENT_INVALIDATE_COPY_SCHEDULE, DEPENDENT_DECREMENT = 1, 3, 4
+DEPENDENT_INCREMENT = -1  # not a dependent action: siicl's name for PCAS_INCREMENT_DEPENDENCE
 QMD_LAUNCH_LIMIT = 1024  # launches one method may start, so that QMDs scheduling each other stop
 
 # Methods that only set state: stored, and not reported as unknown. Byte ranges, end excluded.
@@ -435,7 +436,9 @@ class EngineCompute(MacroEngine):
             self._act(DEPENDENT_SCHEDULE)
         elif action == PCAS_DECREMENT_DEPENDENCE:
             self._act(DEPENDENT_DECREMENT)
-        elif action:  # the invalidate, put and prefetch actions schedule nothing themselves: count them
+        elif action == PCAS_INCREMENT_DEPENDENCE:
+            self._act(DEPENDENT_INCREMENT)
+        elif action:  # the invalidate, put, prefetch and reference count actions schedule nothing: count them
             self.executor.counts[f"PCAS action {action:#x}"] += 1
 
     def _act(self, action: int, address: int | None = None, words: tuple[int, ...] | None = None) -> None:
@@ -454,6 +457,8 @@ class EngineCompute(MacroEngine):
                     entry = self.waiting[address] = [count, False]
                 if action == DEPENDENT_DECREMENT:
                     entry[0] = max(entry[0] - 1, 0)
+                elif action == DEPENDENT_INCREMENT:
+                    entry[0] = min(entry[0] + 1, 0xFFFF)
                 else:
                     entry[1] = True
                 if entry[0] or not entry[1]:
@@ -511,6 +516,8 @@ class EngineCompute(MacroEngine):
             size = flags >> 30
             if size == QMD_RELEASE_FOUR_WORDS:
                 data = data.ljust(8, b"\0") + struct.pack("<Q", semaphores.timestamp() & 0xFFFF_FFFF_FFFF_FFFF)
+            elif size == QMD_RELEASE_TWO_WORDS:
+                data = data.ljust(8, b"\0")
             elif size != QMD_RELEASE_ONE_WORD:
                 semaphores.skipped[f"QMD release structure {size}"] += 1
                 continue
@@ -579,6 +586,15 @@ class Executor:
             else:
                 self.engine(klass).write(write.method, write.value)
         return self.releases
+
+    def use_macros(self, ram: mme.MacroRam) -> None:
+        """Run the macros of another RAM from now on, as a channel bound to another group does. The
+        engines keep their state, and the channel its own data RAM."""
+        ram.dram = self.ram.dram
+        self.ram = ram
+        for engine in self.engines.values():
+            if (caller := getattr(engine, "caller", None)) is not None:
+                caller.ram = ram
 
     def engine(self, klass: int) -> Engine:
         engine = self.engines.get(klass)

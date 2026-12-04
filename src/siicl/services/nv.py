@@ -433,9 +433,7 @@ class NvHostTsgGpu(Device):
             self.channels.append(fd)
         channel.tsg = self
         if channel.executor is not None and channel.executor.ram.words is not self.macro_ram.words:
-            # A channel that ran in another group, or in none, takes this group's macros: its next submit
-            # makes a new executor that shares them.
-            channel.executor = None
+            channel.executor.use_macros(self.macro_ram.sharing_code())  # from another group, or none
         if subcontext is not None:
             channel.subcontext = subcontext
         call.note(f"channel fd {fd}" + ("" if subcontext is None else f", subcontext {subcontext}"))
@@ -456,7 +454,8 @@ class NvHostTsgGpu(Device):
         channel = device_at(self.process, fd)
         if isinstance(channel, NvHostGpu):
             channel.tsg = None
-            channel.executor = None  # its next submit makes an executor with macros of its own
+            if channel.executor is not None:  # macros of its own from now on
+                channel.executor.use_macros(mme.MacroRam())
         call.note(f"channel fd {fd}")
         return NV_OK, data, None
 

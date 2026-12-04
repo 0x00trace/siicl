@@ -184,6 +184,10 @@ class Session202(Service):
         self._check_requests()
         return 0
 
+    def close(self) -> None:
+        if self.__dict__.pop("watching", False):
+            nv_state(self.process)["watchers"].remove(self._check_requests)
+
     def _check_requests(self) -> None:
         """Signals the events of the requests whose sync point has reached its value (compared as u32s,
         so that a value that wrapped around counts as later)."""
@@ -235,6 +239,11 @@ class VideoDecService(Service):
         self.memory = memory
         call.note(f"{size:#x} bytes, {values}")
         return 0
+
+    def close(self) -> None:
+        if self.__dict__.get("memory") is not None:
+            self.memory.release(self.process)
+            self.memory = None
 
     # Sent next by the same function: the width and height of the video as u32s, the frame rate, more
     # settings, and an A buffer of 10 bytes. The client reads only the result.
@@ -386,6 +395,8 @@ class CameraUserInterface(Service):
 
 
 SPARSE_MAP_REQUEST = struct.Struct("<QQ3xB4xI4xQ")  # address, size, memory kind, handle, offset
+SPARSE_MAP_FAILED = 1  # the result byte of a request siicl can't carry out (the value is a guess)
+VSYNC_HZ = 60  # the display's refresh rate
 
 
 class GpuMemory:
@@ -596,9 +607,12 @@ class GpuMemoryManager(Service):
         data = call.in_buffer(0)
         count = len(data) // size if size >= SPARSE_MAP_REQUEST.size else 0
         memory = gpu_memory(self.process)
+        failed = bytearray(count)
         for i in range(count):
             address, length, kind, handle, offset = SPARSE_MAP_REQUEST.unpack_from(data, i * size)
-            if handle:
+            if handle and handle not in memory.handles:  # memory that is gone: the page stays as it was
+                failed[i] = SPARSE_MAP_FAILED
+            elif handle:
                 memory.map(space, address, length, handle, offset)
             else:
                 memory.unmap(space, address, length)
@@ -606,7 +620,7 @@ class GpuMemoryManager(Service):
                 call.note(f"{address:#x}+{length:#x} to handle {handle} + {offset:#x}, kind {kind}")
         call.note(f"space {space}, {count} requests, sync {sync}, event {event}")
         results = call.out_buffer(0)
-        call.write(results, bytes(results.size))
+        call.write(results, bytes(failed[: results.size]).ljust(results.size, b"\0"))
         call.push("Q", count)
         self._signal(event)
         return 0
@@ -798,9 +812,15 @@ class DisplaySession(Service):
         return self._watch(call)
 
     # The same arguments, sent by the SDK's `GetDisplayVsyncEvent`: the event of command 31 with the id
-    # is the display's vsync.
+    # is the display's vsync. siicl signals it 60 times a second of guest time from the first watch on.
     @command(261, "command 261 (watch vsync)")
     def WatchVsync(self, call: Call) -> int:
+        index = call.arg("I", 8)
+        watched = self.__dict__.setdefault("vsyncs", set())
+        if index not in watched:  # the display's vsync, at 60 Hz of guest time
+            watched.add(index)
+            event = self.events.setdefault(1000 + index, Event(f"vi2 event 31/{index}"))
+            self.process.every(1 / VSYNC_HZ, lambda: event.signal(self.process))
         return self._watch(call)
 
     # A u32 (the id of command 261) and a copy of the readable event of command 31 with that id. The

@@ -400,6 +400,8 @@ def test_the_video_decoder_service_takes_its_input_and_signals_its_event():
         assert f"0x3 bytes at {stamp} us" in text
         assert struct.unpack_from("<IQ", p.cpu.read(tls, 20), 8) == (0, number)
         assert event.signaled
+    send(p, service, ipc.build(type=ipc.TYPE_TIPC_CLOSE))
+    assert not work.kept  # closing the game's handle now gives the pages back
 
 
 def test_session_202_signals_a_sync_point_request_and_cancels_it():
@@ -446,6 +448,8 @@ def test_session_202_signals_a_sync_point_event_once_the_gpu_reaches_its_value()
     assert events[0].signaled
     submit(9)
     assert not events[1].signaled
+    send(p, session, ipc.build(type=ipc.TYPE_TIPC_CLOSE))
+    assert nv.state(p)["watchers"] == []  # a closed session isn't asked again
 
 
 def test_the_supervisor_hands_the_chat_library_a_session_with_an_event():
@@ -559,6 +563,20 @@ def test_the_display_session_hands_out_the_vsync_event_again():
     assert struct.unpack_from("<II", p.cpu.read(p.main_thread.tls, 20), 12) == (msg.move_handles[0], 0)
     _, msg = send(p, session, tipc(32, struct.pack("<I", 0), copy_handles=[0x1234]))
     assert msg.move_handles == [] and struct.unpack_from("<I", msg.data)[0] != 0
+
+
+def test_the_vsync_event_is_signaled_at_each_vsync():
+    from siicl.services import gfx
+
+    p = process()
+    session = services.Session(gfx.DisplaySession(p))
+    event = p.handles.get(send(p, session, tipc(31, struct.pack("<I", 0)))[1].move_handles[0])
+    for _ in range(2):  # watching it twice doesn't double the timer
+        send(p, session, tipc(261, b"default\0" + struct.pack("<I", 0)))
+    assert len(p.timers) == 1 and not event.signaled
+    p.ticks += 19_200_000 // 60 + 1  # one display frame at 60 Hz
+    p._run_timers()
+    assert event.signaled
 
 
 def test_the_display_session_takes_the_refresh_rate_capability():

@@ -198,6 +198,13 @@ class TransferMemory:
     def __init__(self, address: int, size: int, perm: int) -> None:
         self.address, self.size, self.perm = address, size, perm
         self.kept = False  # a service holds it, so closing the game's handle does not give the pages back
+        self.closed = False  # the game has closed its handle
+
+    def release(self, process: Process) -> None:
+        """The service that held the memory let it go: the pages come back if the game's handle is closed."""
+        self.kept = False
+        if self.closed:
+            process.space.update(self.address, self.size, perm=READ | WRITE, attribute=0)
 
 
 class HandleTable:
@@ -431,10 +438,16 @@ class Process:
 
                 svcs.time_out(self, t)
 
-    def every(self, seconds: float, callback) -> None:
-        """Call callback() each time the given guest time has passed, as a timer of the console would."""
+    def every(self, seconds: float, callback) -> list:
+        """Call callback() each time the given guest time has passed, as a timer of the console would.
+        Returns the timer, which stop_timer takes."""
         period = max(1, round(seconds * TICK_HZ))
-        self.timers.append([self.ticks + period, period, callback])
+        timer = [self.ticks + period, period, callback]
+        self.timers.append(timer)
+        return timer
+
+    def stop_timer(self, timer: list) -> None:
+        self.timers[:] = [t for t in self.timers if t is not timer]
 
     def _run_timers(self) -> None:
         # A timer that fell behind (when time jumped to a thread's deadline) runs once, not once per period.
@@ -532,8 +545,8 @@ class Process:
             else:
                 return End("crash", f"the game crashed: {stop.describe()}", thread, stop)
             thread.context = self.cpu.save_context()
+            self._run_timers()  # first, as when every thread waits: a timer due by now may end a wait
             self._time_out()
-            self._run_timers()
 
     # Logs
 

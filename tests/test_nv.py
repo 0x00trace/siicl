@@ -288,6 +288,19 @@ def test_sparse_map_requests_put_memory_behind_a_sparse_region_and_take_it_away(
     assert memory.cpu_address(1, 0x81_0000_1010) is None
     assert sync.signaled
 
+    # A request naming memory that is gone fails, and leaves the page as it was.
+    gone = memory.create(0x106_0000_0000, 0x1000)
+    memory.destroy(gone)
+    p.cpu.write(buffer, struct.pack("<QQBBBBIIIQ", 0x81_0000_0000, 0x1000, 0, 1, 0, 6, 0, gone, 0, 0))
+    request = tipc(
+        216,
+        struct.pack("<QIQB3xI", 1, 1, 0x28, 1, 2),
+        sends=[ipc.Buffer(buffer, 0x28, 0)],
+        receives=[ipc.Buffer(results, 1, 0)],
+    )
+    send(p, manager, request)
+    assert p.cpu.read(results, 1) != b"\0" and memory.cpu_address(1, 0x81_0000_0010) == 0x105_0000_1010
+
 
 def test_gpu_memory_kind_change_answers_the_incompressible_kind_and_signals():
     p = process()
@@ -565,6 +578,8 @@ def test_a_channel_bound_to_another_group_uses_that_groups_macros(driver):
     from siicl.gpfifo import INCREASING, header
 
     p, session = driver
+    memory = gfx.gpu_memory(p)
+    memory.map(1, 0x10_0000_0000, 0x1000, memory.create(0x4800_2000, 0x1000), 0)
     groups = [open_device(p, session, "/dev/nvhost-tsg-gpu")[1][0] for _ in range(2)]
     channels = []
     for group in groups:
@@ -575,6 +590,7 @@ def test_a_channel_bound_to_another_group_uses_that_groups_macros(driver):
     bind = [header(INCREASING, 0, 0, 1), gpu.THREE_D]
     for fd in channels:
         submit_words(p, session, fd, bind)
+    submit_words(p, session, channels[0], [header(INCREASING, 0, 0x1A08, 1), 5])  # state the channel keeps
     fds = nv.state(p)["fds"]
     moved, other = fds[channels[0]], fds[channels[1]]
     call_ioctl(p, session, groups[0], request(1, "T", 2, 4), struct.pack("<i", channels[0]))
@@ -583,6 +599,7 @@ def test_a_channel_bound_to_another_group_uses_that_groups_macros(driver):
     call_ioctl(p, session, groups[1], request(1, "T", 1, 4), struct.pack("<i", channels[0]))
     submit_words(p, session, channels[0], bind)
     assert moved.executor.ram.words is other.executor.ram.words
+    assert moved.executor.engine(gpu.THREE_D).state(0x1A08) == 5
 
 
 def test_gpu_memory_writes_across_mappings_or_not_at_all(driver):

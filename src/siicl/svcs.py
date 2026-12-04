@@ -477,8 +477,10 @@ def close_handle(p: Process, t: Thread) -> str:
         p.handles.close(handle)
     except KeyError:
         return f"(handle={handle:#x})" + _result(p, INVALID_HANDLE)
-    if isinstance(obj, TransferMemory) and not obj.kept:  # the lent pages come back
-        p.space.update(obj.address, obj.size, perm=RW, attribute=0)
+    if isinstance(obj, TransferMemory):
+        obj.closed = True
+        if not obj.kept:  # the lent pages come back; a service that holds them gives them back later
+            obj.release(p)
     return f"(handle={handle:#x})" + _result(p, OK)
 
 

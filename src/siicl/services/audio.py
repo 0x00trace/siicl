@@ -189,7 +189,10 @@ class AudioRenderer(Service):
         self.frames = 0  # the updates answered, which the SDK reads as the frames rendered
         self.time_limit = 100
         self.voice_drop = 1.0
-        process.every(parameter.sample_count / parameter.sample_rate, self._frame)
+        self.timer = process.every(parameter.sample_count / parameter.sample_rate, self._frame)
+
+    def close(self) -> None:
+        self.process.stop_timer(self.timer)
 
     def _frame(self) -> None:
         if self.state == RENDERER_STARTED:
@@ -394,9 +397,14 @@ class HardwareOpusDecoder(Service):
 
     name = "hwopus decoder"
 
-    def __init__(self, process, rate: int, channels: int) -> None:
+    def __init__(self, process, rate: int, channels: int, memory=None) -> None:
         super().__init__(process)
-        self.rate, self.channels = rate, channels
+        self.rate, self.channels, self.memory = rate, channels, memory
+
+    def close(self) -> None:
+        if self.memory is not None:
+            self.memory.release(self.process)
+            self.memory = None
 
     @command(8)
     def DecodeInterleaved(self, call: Call) -> int:
@@ -445,7 +453,7 @@ class HardwareAudioCodec(Service):
         if memory is not None:
             memory.kept = True
         call.note(f"{rate} Hz, {channels} channels, flags {flags:#x}, work buffer {size:#x}")
-        call.push_object(HardwareOpusDecoder(self.process, rate, channels))
+        call.push_object(HardwareOpusDecoder(self.process, rate, channels, memory))
         return 0
 
     @command(100)

@@ -211,6 +211,20 @@ def test_a_started_renderer_signals_its_event_each_frame():
     assert event.signaled
 
 
+def test_a_closed_renderer_stops_its_frame_timer():
+    p = process()
+    timers = len(p.timers)
+    renderer = open_renderer(p)
+    _, msg = send(p, renderer, cmif(7))
+    event = p.handles.get(msg.copy_handles[0])
+    send(p, renderer, cmif(5))
+    text, _ = send(p, renderer, ipc.build(type=ipc.TYPE_CLOSE))
+    assert text == "aud IAudioRenderer close" and len(p.timers) == timers
+    p.ticks += 19_200_000 // 100
+    p._run_timers()
+    assert not event.signaled
+
+
 def update_input(pools):
     """An update's input: the header, a behavior block of 0x20 bytes, then each memory pool's address,
     size and state."""
@@ -331,3 +345,22 @@ def test_the_decoder_counts_only_the_bytes_and_samples_it_was_given_room_for():
     _, msg = send(p, decoder, cmif(8, b"\0", sends=sends, receives=receives))
     result, payload, _ = response(msg)
     assert (result, struct.unpack_from("<IIQ", payload)) == (0, (9, 480, 0))
+
+
+def test_closing_a_decoder_gives_back_its_work_buffer():
+    """The game may close its transfer memory handle while the decoder still holds the memory: the pages
+    come back when the decoder is closed."""
+    from siicl import svcs
+    from siicl.kernel import TransferMemory
+
+    p = process()
+    p.space.map(0x1000_0000, 0x4000, 0, 5, "lent")  # what CreateTransferMemory with no permission leaves
+    work = TransferMemory(0x1000_0000, 0x4000, 0)
+    handle = p.handles.add(work)
+    codec = services.Session(audio.HardwareAudioCodec(p))
+    decoder = opened(p, send(p, codec, cmif(4, struct.pack("<5I", 48000, 1, 0, 0, 0x4000), copy_handles=[handle]))[1])
+    p.cpu.set_x(0, handle)
+    svcs.close_handle(p, p.main_thread)
+    assert p.space.query(0x1000_0000).perm == 0  # the decoder still holds it
+    send(p, decoder, ipc.build(type=ipc.TYPE_CLOSE))
+    assert p.space.query(0x1000_0000).perm == svcs.RW and not work.kept
