@@ -58,20 +58,20 @@ fn symbol_count<F: FnMut(u64, usize) -> Option<Vec<u8>>>(
 ) -> Option<u64> {
     if let Some(&hash) = tags.get(&DT_HASH) {
         return mem
-            .u32(base.wrapping_add(hash).wrapping_add(4))
+            .u32(base.checked_add(hash)?.checked_add(4)?)
             .map(u64::from);
     }
     let Some(&gnu) = tags.get(&DT_GNU_HASH) else {
         return Some(0);
     };
-    let at = base.wrapping_add(gnu);
+    let at = base.checked_add(gnu)?;
     let head = mem.read(at, 16)?;
     let (nbuckets, symoffset, bloom_size) = (
         u64::from(u32_at(&head, 0)),
         u64::from(u32_at(&head, 4)),
         u64::from(u32_at(&head, 8)),
     );
-    let buckets_at = at.wrapping_add(16 + 8 * bloom_size);
+    let buckets_at = at.checked_add(16 + 8 * bloom_size)?;
     let buckets = mem.read(buckets_at, usize::try_from(4 * nbuckets).ok()?)?;
     let mut last = buckets
         .as_chunks::<4>()
@@ -83,8 +83,8 @@ fn symbol_count<F: FnMut(u64, usize) -> Option<Vec<u8>>>(
     if last < symoffset {
         return Some(symoffset);
     }
-    let chain_at = buckets_at.wrapping_add(4 * nbuckets);
-    while mem.u32(chain_at.wrapping_add(4 * (last - symoffset)))? & 1 == 0 {
+    let chain_at = buckets_at.checked_add(4 * nbuckets)?;
+    while mem.u32(chain_at.checked_add(4 * (last - symoffset))?)? & 1 == 0 {
         last += 1;
     }
     Some(last + 1)
@@ -112,14 +112,14 @@ pub fn module_symbols(
     text: &[u8],
 ) -> Option<Vec<Symbol>> {
     let mut mem = Memory { read };
-    let mod0 = base.wrapping_add(u64::from(u32_at(text.get(..8)?, 4)));
+    let mod0 = base.checked_add(u64::from(u32_at(text.get(..8)?, 4)))?;
     if mem.read(mod0, 4)? != MOD0 {
         return Some(Vec::new());
     }
-    let dynamic = mod0.wrapping_add_signed(i64::from(mem.u32(mod0.wrapping_add(4))? as i32));
+    let dynamic = mod0.checked_add_signed(i64::from(mem.u32(mod0.checked_add(4)?)? as i32))?;
     let mut tags = HashMap::new();
     for i in 0..512u64 {
-        let entry = mem.read(dynamic.wrapping_add(16 * i), 16)?;
+        let entry = mem.read(dynamic.checked_add(16 * i)?, 16)?;
         let tag = u64_at(&entry, 0) as i64;
         if tag == DT_NULL {
             break;
@@ -131,9 +131,9 @@ pub fn module_symbols(
     };
     let count = symbol_count(&mut mem, base, &tags)?;
     let strsz = usize::try_from(tags.get(&DT_STRSZ).copied().unwrap_or(0)).ok()?;
-    let strtab = mem.read(base.wrapping_add(strtab), strsz)?;
+    let strtab = mem.read(base.checked_add(strtab)?, strsz)?;
     let table = mem.read(
-        base.wrapping_add(symtab),
+        base.checked_add(symtab)?,
         usize::try_from(count.checked_mul(24)?).ok()?,
     )?;
     let mut out = Vec::new();
@@ -142,9 +142,13 @@ pub fn module_symbols(
         let info = entry[4];
         let shndx = u16::from_le_bytes([entry[6], entry[7]]);
         let (value, size) = (u64_at(entry, 8), u64_at(entry, 16));
+        // A symbol past 2**64 is kept by the Python reference, but no address reaches it.
+        let Some(address) = base.checked_add(value) else {
+            continue;
+        };
         if value != 0 && shndx != 0 && matches!(info & 0xF, STT_FUNC | STT_OBJECT) {
             out.push(Symbol {
-                address: base.wrapping_add(value),
+                address,
                 size,
                 name: ascii_replace(name_bytes(&strtab, name_off)),
             });
@@ -288,7 +292,11 @@ impl SymbolTable {
             .partition_point(|s| s.address <= address)
             .checked_sub(1)?;
         let s = &self.symbols[i];
-        if s.size != 0 && address >= s.address.wrapping_add(s.size) {
+        if s.size != 0
+            && s.address
+                .checked_add(s.size)
+                .is_some_and(|end| address >= end)
+        {
             return None;
         }
         Some((s, address - s.address))

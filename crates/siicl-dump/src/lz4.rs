@@ -27,14 +27,206 @@ pub fn decompress_block(src: &[u8], size: usize) -> Result<Vec<u8>, Lz4Error> {
         return Err(Lz4Error("LZ4 block is larger than liblz4 supports".into()));
     }
     let mut out = vec![0; size];
-    let n = lz4_flex::block::decompress_into(src, &mut out)
-        .map_err(|err| Lz4Error(format!("LZ4 block is damaged: {err}")))?;
-    if n != size {
+    let n = decode_safe(src, &mut out, 0, size, 0);
+    if n != size as isize {
         return Err(Lz4Error(format!(
             "LZ4 block decoded to {n} bytes, expected {size}"
         )));
     }
     Ok(out)
+}
+
+/// Room liblz4's decoder keeps before the end of the output for its fast loop.
+const FASTLOOP_SAFE_DISTANCE: isize = 64;
+const MIN_MATCH: usize = 4;
+const LAST_LITERALS: isize = 5;
+const MF_LIMIT: isize = 12;
+/// liblz4's error codes: a damaged block, an output too small for it, an offset before the output.
+const MALFORMED: isize = -1;
+const DST_TOO_SMALL: isize = -2;
+const OFFSET_ERROR: isize = -3;
+
+/// Decode one LZ4 block into `buf[start..start + out_size]` as LZ4_decompress_safe of liblz4 1.11.1,
+/// the library the Python reference loads on Linux, does, with matches reaching back to
+/// `low_prefix`: its fast loop, its shortcuts and its checks, so that the blocks it refuses are
+/// refused here, and the result is the number it returns: the bytes written, or its error code.
+fn decode_safe(
+    src: &[u8],
+    buf: &mut [u8],
+    start: usize,
+    out_size: usize,
+    low_prefix: usize,
+) -> isize {
+    if out_size == 0 {
+        return match src {
+            [0] => 0,
+            _ if src.len() > 1 => DST_TOO_SMALL,
+            _ => MALFORMED,
+        };
+    }
+    if src.is_empty() {
+        return MALFORMED;
+    }
+    // Positions as liblz4's pointers, which can lie before the start of a short block or output.
+    let iend = src.len() as isize;
+    let oend = (start + out_size) as isize;
+    let low_prefix = low_prefix as isize;
+    let short_iend = iend - 14 - 2;
+    let short_oend = oend - 14 - 18;
+    let mut ip: isize = 0;
+    let mut op = start as isize;
+
+    // A length's extra bytes, added up to the first that is not 255, each read before limit.
+    let extra = |ip: &mut isize, limit: isize| -> Option<usize> {
+        let mut len = 0;
+        loop {
+            if *ip >= limit {
+                return None;
+            }
+            let s = src[*ip as usize];
+            *ip += 1;
+            len += usize::from(s);
+            if s != 255 {
+                return Some(len);
+            }
+        }
+    };
+    let le16 = |ip: isize| usize::from(src[ip as usize]) | usize::from(src[ip as usize + 1]) << 8;
+    let literals = |buf: &mut [u8], op: isize, ip: isize, len: usize| {
+        let (o, i) = (op as usize, ip as usize);
+        buf[o..o + len].copy_from_slice(&src[i..i + len]);
+    };
+    // A match, as a forward copy from offset bytes back; an offset of 0 writes zeros, as liblz4's
+    // copies do.
+    let copy_match = |buf: &mut [u8], op: isize, offset: usize, len: usize| {
+        let op = op as usize;
+        if offset == 0 {
+            buf[op..op + len].fill(0);
+        } else {
+            for i in op..op + len {
+                buf[i] = buf[i - offset];
+            }
+        }
+    };
+
+    // A match the fast loop decoded in full and hands over to the safe loop's checks: its length
+    // (MIN_MATCH included) and offset.
+    let mut handed_over: Option<(usize, usize)> = None;
+    if oend - op >= FASTLOOP_SAFE_DISTANCE {
+        loop {
+            let token_pos = ip;
+            let token = src[ip as usize];
+            ip += 1;
+            let mut ll = usize::from(token >> 4);
+            if ip > iend - 17 {
+                // Too close to the input's end: the safe loop restarts this sequence.
+                ip = token_pos;
+                break;
+            }
+            if ll == 15 {
+                let Some(add) = extra(&mut ip, iend - 15) else {
+                    return MALFORMED;
+                };
+                ll += add;
+                if op + ll as isize > oend - 64 || ip + ll as isize > iend - 64 {
+                    ip = token_pos;
+                    break;
+                }
+            }
+            literals(buf, op, ip, ll);
+            ip += ll as isize;
+            op += ll as isize;
+
+            let offset = le16(ip);
+            ip += 2;
+            let mut ml = usize::from(token & 15);
+            if ml == 15 {
+                let Some(add) = extra(&mut ip, iend - (1 + LAST_LITERALS)) else {
+                    return MALFORMED;
+                };
+                ml += add;
+            }
+            ml += MIN_MATCH;
+            if op + ml as isize >= oend - FASTLOOP_SAFE_DISTANCE {
+                handed_over = Some((ml, offset));
+                break;
+            }
+            if op - (offset as isize) < low_prefix {
+                return OFFSET_ERROR;
+            }
+            copy_match(buf, op, offset, ml);
+            op += ml as isize;
+        }
+    }
+
+    loop {
+        let (ml, offset) = if let Some(decoded) = handed_over.take() {
+            decoded
+        } else {
+            let token = src[ip as usize];
+            ip += 1;
+            let mut ll = usize::from(token >> 4);
+            let offset;
+            if ll != 15 && ip < short_iend && op <= short_oend {
+                // The shortcut: literals, then a short match, without the end checks.
+                literals(buf, op, ip, ll);
+                op += ll as isize;
+                ip += ll as isize;
+                offset = le16(ip);
+                ip += 2;
+                let ml = usize::from(token & 15);
+                if ml != 15 && offset >= 8 && op - offset as isize >= low_prefix {
+                    copy_match(buf, op, offset, ml + MIN_MATCH);
+                    op += (ml + MIN_MATCH) as isize;
+                    continue;
+                }
+            } else {
+                if ll == 15 {
+                    let Some(add) = extra(&mut ip, iend - 15) else {
+                        return MALFORMED;
+                    };
+                    ll += add;
+                }
+                let cpy = op + ll as isize;
+                if cpy > oend - MF_LIMIT || ip + ll as isize > iend - (2 + 1 + LAST_LITERALS) {
+                    // The last literals: they must end the block, within the output.
+                    if ip + ll as isize != iend || cpy > oend {
+                        return if ip + ll as isize <= iend && cpy > oend - MF_LIMIT {
+                            DST_TOO_SMALL
+                        } else {
+                            MALFORMED
+                        };
+                    }
+                    literals(buf, op, ip, ll);
+                    op = cpy;
+                    break;
+                }
+                literals(buf, op, ip, ll);
+                ip += ll as isize;
+                op = cpy;
+                offset = le16(ip);
+                ip += 2;
+            }
+            let mut ml = usize::from(token & 15);
+            if ml == 15 {
+                let Some(add) = extra(&mut ip, iend - (1 + LAST_LITERALS)) else {
+                    return MALFORMED;
+                };
+                ml += add;
+            }
+            (ml + MIN_MATCH, offset)
+        };
+        if op - (offset as isize) < low_prefix {
+            return OFFSET_ERROR;
+        }
+        // The last LAST_LITERALS bytes must be literals.
+        if op + ml as isize > oend - LAST_LITERALS {
+            return DST_TOO_SMALL;
+        }
+        copy_match(buf, op, offset, ml);
+        op += ml as isize;
+    }
+    op - start as isize
 }
 
 /// Compress `src` into one raw LZ4 block.
@@ -62,22 +254,20 @@ pub fn decompress_linked<'a>(
                 "more LZ4 blocks than the output size allows".into(),
             ));
         }
-        let (history, rest) = out.split_at_mut(pos);
         let window = pos.min(WINDOW);
-        let dst = &mut rest[..block_size.min(size - pos)];
-        let got = match lz4_flex::block::decompress_into_with_dict(
+        let got = decode_safe(
             block,
-            dst,
-            &history[pos - window..],
-        ) {
-            Ok(got) if got > 0 => got,
-            _ => {
-                return Err(Lz4Error(format!(
-                    "LZ4 block at output offset {pos} is damaged"
-                )));
-            }
-        };
-        pos += got;
+            &mut out,
+            pos,
+            block_size.min(size - pos),
+            pos - window,
+        );
+        if got <= 0 {
+            return Err(Lz4Error(format!(
+                "LZ4 block at output offset {pos} is damaged"
+            )));
+        }
+        pos += got as usize;
     }
     if pos != size {
         return Err(Lz4Error(format!(

@@ -106,3 +106,32 @@ fn a_name_with_no_terminator_loses_its_last_byte_as_in_python() {
     let found = symbols::module_symbols(read, base, &image[..8]).unwrap();
     assert_eq!(found[0].name, "_Z3foo");
 }
+
+#[test]
+fn symbols_past_2_64_take_no_address_as_in_python() {
+    let mut image = module();
+    let base = 0x800_0000u64;
+    // bar defined, at a value that passes 2**64 from the module's base.
+    put(
+        &mut image,
+        0x430,
+        &sym(9, 0x11, 1, 0xFFFF_FFFF_FF00_0000, 0x8),
+    );
+    let read = |a: u64, n: usize| {
+        let at = usize::try_from(a.checked_sub(base)?).ok()?;
+        image.get(at..at + n).map(<[u8]>::to_vec)
+    };
+    let found = symbols::module_symbols(read, base, &image[..8]).unwrap();
+    let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["_Z3fooi"]);
+    // A symbol whose end passes 2**64 holds every address after its start.
+    let table = SymbolTable::new(vec![Symbol {
+        address: u64::MAX - 0x10,
+        size: 0x20,
+        name: "end".into(),
+    }]);
+    assert_eq!(
+        table.lookup(u64::MAX).map(|(s, o)| (s.name.as_str(), o)),
+        Some(("end", 0x10))
+    );
+}

@@ -3094,3 +3094,54 @@ fn linked_output_larger_than_liblz4_supports_is_refused() {
     let err = lz4::decompress_linked([[0u8].as_slice()], 0x8000_0000, 0x10000).unwrap_err();
     assert_eq!(err.to_string(), "output is larger than liblz4 supports");
 }
+
+#[test]
+fn blocks_are_refused_with_the_codes_liblz4_returns() {
+    // liblz4 1.11.1, which the Python reference loads on Linux: -2 when the output can't hold the
+    // block, here a match in its last 5 bytes, -3 for an offset before the output, -1 otherwise.
+    let cases: [(&[u8], usize, i32); 4] = [
+        (&[0x10, b'a', 1, 0], 5, -2),
+        (b"\x10a\x01\x00\x50vwxyz", 10, -2),
+        (
+            b"\x10a\x05\x00\xf0\x14xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            40,
+            -3,
+        ),
+        (&[0xF0], 20, -1),
+    ];
+    for (block, size, code) in cases {
+        let err = lz4::decompress_block(block, size).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("LZ4 block decoded to {code} bytes, expected {size}"),
+            "{block:?}"
+        );
+    }
+}
+
+#[test]
+fn a_match_at_offset_0_writes_zeros_as_liblz4_does() {
+    let block = b"\x10a\x00\x00\xc0123456789abc";
+    assert_eq!(
+        lz4::decompress_block(block, 17).unwrap(),
+        b"a\x00\x00\x00\x00123456789abc"
+    );
+}
+
+#[test]
+fn blocks_are_accepted_and_refused_as_liblz4_does() {
+    // A long match at offset 0, which liblz4 fills with zeros.
+    let block = [
+        0x1f, 0x09, 0x00, 0x00, 0x6a, 0x50, 0x01, 0x09, 0x09, 0x09, 0x09,
+    ];
+    let mut want = vec![9];
+    want.resize(126, 0);
+    want.extend([1, 9, 9, 9, 9]);
+    assert_eq!(lz4::decompress_block(&block, 131).unwrap(), want);
+    // An empty block is the single byte 0, and nothing else.
+    assert_eq!(lz4::decompress_block(&[0], 0).unwrap(), b"");
+    assert_eq!(
+        lz4::decompress_block(&[8], 0).unwrap_err().to_string(),
+        "LZ4 block decoded to -1 bytes, expected 0"
+    );
+}
