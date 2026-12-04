@@ -258,18 +258,43 @@ def bic_counts(counts: list[int], table_log: int, low_prob: bool) -> bytes:
     for mid, lo, hi in [*_bic_traversal(0, size), (0, 0, 1)]:
         if cum[lo] != cum[hi]:
             digits.append((cum[mid] - cum[lo], cum[hi] - cum[lo] + 1))
-    out = bytearray()
-    state = 0
-    for digit, radix in reversed(digits):
-        while (digit + radix * state) >> 32 > 0x10000:
+    # Encoders write the digits backward, spilling a byte whenever the state
+    # would pass 2**48 + 2**32, as the encoder in Atmosphere's zstd does. That
+    # rule loses a few tables (the decoder refills differently), so check each
+    # result and try again from another final state, which the decoder ignores.
+    for final in (0, *range(1 << 40, (1 << 40) + 64)):
+        out = bytearray()
+        state = final
+        for digit, radix in reversed(digits):
+            while (digit + radix * state) >> 32 > 0x10000:
+                out.append(state & 0xFF)
+                state >>= 8
+            state = digit + radix * state
+        while state:
             out.append(state & 0xFF)
             state >>= 8
-        state = digit + radix * state
-    while state:
-        out.append(state & 0xFF)
-        state >>= 8
-    assert len(out) < 128
-    return bytes([low_prob << 7 | len(out)]) + bytes(out)
+        if len(out) < 128 and _read_digits(bytes(out), [r for _, r in digits]) == [d for d, _ in digits]:
+            return bytes([low_prob << 7 | len(out)]) + bytes(out)
+    raise ValueError(f"cannot code the counts {counts} at table log {table_log}")
+
+
+def _read_digits(body: bytes, radices: list[int]) -> list[int] | None:
+    """The digits a ZBIC decoder takes from a description's bytes, or None if bytes are left over."""
+    left = len(body)
+
+    def refill(value: int) -> int:
+        nonlocal left
+        while left and value < 1 << 40:
+            left -= 1
+            value = value << 8 | body[left]
+        return value
+
+    value = refill(0)
+    digits = []
+    for radix in radices:
+        digits.append(value % radix)
+        value = refill(value // radix)
+    return None if left else digits
 
 
 def _recode(data: bytes, pos: int, low_prob: bool, stats: dict) -> tuple[bytes, int]:
@@ -341,11 +366,13 @@ def zbic_compress(data: bytes, level: int = 3, stats: dict | None = None) -> byt
         word = int.from_bytes(src[pos : pos + 3], "little")
         last, kind, size = word & 1, word >> 1 & 3, word >> 3
         body = src[pos + 3 : pos + 3 + (1 if kind == 1 else size)]
-        pos += 3 + len(body)
         if kind == 2:
             body = _recode_block(body, stats)
             stats["blocks"] = stats.get("blocks", 0) + 1
-        out += (last | kind << 1 | len(body) << 3).to_bytes(3, "little") + body
+            out += (last | kind << 1 | len(body) << 3).to_bytes(3, "little") + body
+        else:  # raw or RLE: an RLE block's size is the size it regenerates
+            out += src[pos : pos + 3] + body
+        pos += 3 + (1 if kind == 1 else size)
         if last:
             break
     return bytes(out + src[pos:])

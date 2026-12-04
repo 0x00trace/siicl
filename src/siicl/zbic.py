@@ -183,15 +183,15 @@ _LIT_HEADER_BYTES = (3, 3, 4, 5)
 
 def _literals(buf: bytes, pos: int, end: int, out: list[bytes]) -> int:
     """Copy the literals section at pos to out, rewriting a Huffman table's counts."""
+    if pos >= end:
+        raise ZbicError("block has no literals section")
     kind = buf[pos] & 3
     size_format = (buf[pos] >> 2) & 3
     if kind < 2:  # raw or RLE: no table
-        if size_format in (0, 2):
-            header, regen = 1, buf[pos] >> 3
-        elif size_format == 1:
-            header, regen = 2, (buf[pos] >> 4) | (buf[pos + 1] << 4)
-        else:
-            header, regen = 3, (buf[pos] >> 4) | (buf[pos + 1] << 4) | (buf[pos + 2] << 12)
+        header = (1, 2, 1, 3)[size_format]
+        if pos + header > end:
+            raise ZbicError("literals section runs past its block")
+        regen = int.from_bytes(buf[pos : pos + header], "little") >> (3 if header == 1 else 4)
         stop = pos + header + (regen if kind == 0 else 1)
         if stop > end:
             raise ZbicError("literals section runs past its block")
@@ -208,6 +208,8 @@ def _literals(buf: bytes, pos: int, end: int, out: list[bytes]) -> int:
     stop = body + comp
     if stop > end:
         raise ZbicError("literals section runs past its block")
+    if kind == 2 and comp == 0:
+        raise ZbicError("compressed literals section has no Huffman table")
     if kind == 3 or buf[body] >= 128:  # treeless, or weights stored directly: no counts
         out.append(buf[pos:stop])
         return stop
@@ -315,9 +317,27 @@ def to_zstd(data: bytes) -> bytes:
     return b"".join(out)
 
 
-def decompress(data: bytes) -> bytes:
-    """Decompress ZBIC data."""
-    try:
-        return zstd.decompress(to_zstd(data))
-    except zstd.ZstdError as e:
-        raise ZbicError(f"ZBIC data is damaged: {e}") from None
+def decompress(data: bytes, max_size: int | None = None) -> bytes:
+    """Decompress ZBIC data, refusing to produce more than max_size bytes."""
+    frames = to_zstd(data)
+    if max_size is None:
+        try:
+            return zstd.decompress(frames)
+        except zstd.ZstdError as e:
+            raise ZbicError(f"ZBIC data is damaged: {e}") from None
+    out: list[bytes] = []
+    total = 0
+    while frames:
+        decoder = zstd.ZstdDecompressor()
+        try:
+            chunk = decoder.decompress(frames, max_length=max_size + 1 - total)
+        except zstd.ZstdError as e:
+            raise ZbicError(f"ZBIC data is damaged: {e}") from None
+        total += len(chunk)
+        if total > max_size:
+            raise ZbicError(f"ZBIC data decodes to more than {max_size} bytes")
+        if not decoder.eof:
+            raise ZbicError("ZBIC data is cut off")
+        out.append(chunk)
+        frames = decoder.unused_data
+    return b"".join(out)

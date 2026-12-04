@@ -33,6 +33,13 @@ def test_rejects_damaged_zbic_segment():
         nso.parse(bytes(raw)).segment_data("text")
 
 
+def test_rejects_zbic_segment_larger_than_its_header_says():
+    raw = bytearray(build_nso(bytes(1 << 20), zbic=True))
+    raw[0x18:0x1C] = (0x1000).to_bytes(4, "little")  # the text segment's size
+    with pytest.raises(nso.NsoError, match="more than 4096 bytes"):
+        nso.parse(bytes(raw)).segment_data("text")
+
+
 def test_rejects_segment_whose_hash_does_not_match():
     raw = bytearray(build_nso(TEXT, compress=False))
     raw[0x100] ^= 0xFF

@@ -1,4 +1,5 @@
 import random
+import tracemalloc
 from compression import zstd
 
 import pytest
@@ -29,6 +30,7 @@ SAMPLES = {
     "records": records(200_000),
     "noise": RNG.randbytes(5000),
     "skewed": bytes(min(255, int(RNG.expovariate(0.08))) for _ in range(50_000)),
+    "run": b"a" * 300_000,  # later blocks are RLE blocks
 }
 
 
@@ -85,6 +87,55 @@ def test_reads_bic_table_descriptions(seed):
     std = zbic.write_zstd_counts(got, log) + bytes(8)
     back, back_log, _ = read_zstd_counts(std, 0)
     assert back_log == log and back == counts[: len(back)] and not any(counts[len(back) :])
+
+
+@pytest.mark.parametrize(
+    ("counts", "table_log"),
+    [
+        ([40, 41, 35, 38, 49, 50, 38, 53, 31, 42, 49, 46], 9),
+        ([4, 2, 3, 5, 2, 4, 3, 4, 2, 3, 4, 4, 1, 3, 2, 3, 3, 8, 2, 3, 8, 4, 0, 4, 6, 1, 4, 5, 7, 3, 5, 3, 5, 4, 4], 7),
+    ],
+)
+def test_codes_tables_that_the_plain_spill_rule_loses(counts, table_log):
+    desc = bic_counts(counts, table_log, False) + b"\0"
+    assert zbic.read_bic_counts(desc, 0, len(desc), 52)[:2] == (counts, table_log)
+
+
+HEAD = b"ZBIC" + bytes([0x20, 0])  # single segment, content size 0
+
+
+def block(body: bytes, *, kind: int = 2, size: int | None = None) -> bytes:
+    return (1 | kind << 1 | (len(body) if size is None else size) << 3).to_bytes(3, "little") + body
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        HEAD + block(b""),  # compressed block with no literals section
+        HEAD + block(bytes([0b0100])),  # raw literals with a cut-off 2-byte header
+        HEAD + block(bytes([0b1100, 0])),  # raw literals with a cut-off 3-byte header
+        HEAD + block((2 | 5 << 4).to_bytes(3, "little")),  # Huffman literals with no table
+        HEAD + block(bytes([0])),  # empty raw literals and no sequences section
+        HEAD + block(b"", size=9),  # block runs past the data
+        HEAD + bytes(2),  # cut-off block header
+    ],
+)
+def test_rejects_damaged_blocks(frame):
+    with pytest.raises(zbic.ZbicError):
+        zbic.decompress(frame)
+
+
+def test_stops_at_the_size_limit():
+    frame = zbic_compress(bytes(64 << 20))
+    tracemalloc.start()
+    try:
+        with pytest.raises(zbic.ZbicError, match="more than 4096 bytes"):
+            zbic.decompress(frame, 4096)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 << 20
+    assert zbic.decompress(frame, 64 << 20) == bytes(64 << 20)
 
 
 def test_rejects_too_many_symbols():

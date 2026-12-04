@@ -49,7 +49,7 @@ class Nso:
             data = stored
         elif self.flags & FLAG_ZBIC:
             try:
-                data = zbic.decompress(stored)
+                data = zbic.decompress(stored, seg.size)
             except zbic.ZbicError as e:
                 raise NsoError(f"{name} segment: {e}") from None
         else:
