@@ -93,7 +93,7 @@ fn test_output_inside_another_project_is_allowed() {
     checkout(&project, "other");
     let out = project.join("out");
     let resolved = paths::ensure_outside_repo(&out, Some(&tmp.path().join("this"))).unwrap();
-    assert_eq!(resolved, fs::canonicalize(&project).unwrap().join("out"));
+    assert_eq!(resolved, paths::resolve(&project).join("out"));
 }
 
 #[cfg(unix)]
@@ -124,13 +124,13 @@ fn test_output_inside_a_checkout_whose_marker_is_unreadable_is_refused() {
 #[test]
 fn test_refuses_output_inside_the_repo() {
     let tmp = TempDir::new();
-    let root = fs::canonicalize(tmp.path()).unwrap().join("repo");
+    let root = paths::resolve(tmp.path()).join("repo");
     fs::create_dir_all(root.join("sub")).unwrap();
     assert!(paths::ensure_outside_repo(&root.join("sub"), Some(&root)).is_err());
     let elsewhere = tmp.path().join("elsewhere");
     assert_eq!(
         paths::ensure_outside_repo(&elsewhere, Some(&root)).unwrap(),
-        fs::canonicalize(tmp.path()).unwrap().join("elsewhere")
+        paths::resolve(tmp.path()).join("elsewhere")
     );
 }
 
@@ -157,7 +157,7 @@ fn test_finds_this_repository_as_project_root() {
 #[test]
 fn resolve_folds_dots_in_the_part_that_does_not_exist() {
     let tmp = TempDir::new();
-    let real = fs::canonicalize(tmp.path()).unwrap();
+    let real = paths::resolve(tmp.path());
     let path = tmp
         .path()
         .join("a")
@@ -173,7 +173,7 @@ fn resolve_folds_dots_in_the_part_that_does_not_exist() {
 fn resolve_follows_a_link_after_a_folded_missing_folder() {
     // As Python's Path.resolve: "missing/.." folds away, and the link after it is still followed.
     let tmp = TempDir::new();
-    let real = fs::canonicalize(tmp.path()).unwrap();
+    let real = paths::resolve(tmp.path());
     let other = real.join("siicl");
     checkout(&other, "siicl");
     std::os::unix::fs::symlink(&other, real.join("link")).unwrap();
@@ -187,7 +187,7 @@ fn resolve_follows_a_link_after_a_folded_missing_folder() {
 fn resolve_follows_a_link_whose_target_is_missing() {
     // As Python's Path.resolve: the `..` after a dangling link leaves the link's target, not the link.
     let tmp = TempDir::new();
-    let real = fs::canonicalize(tmp.path()).unwrap();
+    let real = paths::resolve(tmp.path());
     let other = real.join("siicl");
     checkout(&other, "siicl");
     fs::create_dir(real.join("out")).unwrap();
@@ -198,9 +198,25 @@ fn resolve_follows_a_link_whose_target_is_missing() {
 }
 
 #[test]
+fn a_root_given_as_written_still_holds_its_folders() {
+    // On Windows the resolved folder must not be a verbatim (\\?\) path that a root as the user
+    // writes it, such as C:\Users\..., is not a prefix of.
+    let tmp = TempDir::new();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    assert!(paths::ensure_outside_repo(&root.join("sub"), Some(&root)).is_err());
+    let resolved = paths::resolve(&root);
+    assert!(
+        !resolved.to_string_lossy().starts_with(r"\\?\"),
+        "{}",
+        resolved.display()
+    );
+}
+
+#[test]
 fn an_empty_path_is_the_current_folder() {
     // As Python's Path(""), which is ".".
-    let cwd = fs::canonicalize(".").unwrap();
+    let cwd = paths::resolve(&std::env::current_dir().unwrap());
     assert_eq!(paths::resolve(Path::new("")), cwd);
     assert_eq!(
         paths::resolve(Path::new("")),

@@ -52,7 +52,7 @@ pub fn checkout_around(path: &Path) -> Option<PathBuf> {
 /// `target/release/siicl` is.
 pub fn project_root() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    checkout_around(&fs::canonicalize(&exe).unwrap_or(exe))
+    checkout_around(&resolve(&exe))
 }
 
 /// %LOCALAPPDATA%\\siicl on Windows, $XDG_CACHE_HOME/siicl or ~/.cache/siicl elsewhere.
@@ -105,6 +105,34 @@ pub fn resolve(path: &Path) -> PathBuf {
     realpath(&absolute, 0)
 }
 
+/// `path` without the verbatim prefix (`\\\\?\\`) that canonicalizing gives it on Windows, as Python's
+/// resolve writes it, so that a folder as a user writes it is a prefix of the paths in it. A path
+/// that the prefix lets hold more than a plain path can keep it.
+fn plain(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        let text = path.to_string_lossy();
+        let plain = match path.components().next() {
+            Some(Component::Prefix(p)) => match p.kind() {
+                Prefix::VerbatimDisk(_) => Some(PathBuf::from(&text[4..])),
+                Prefix::VerbatimUNC(..) => Some(PathBuf::from(format!(r"\\{}", &text[8..]))),
+                _ => None,
+            },
+            _ => None,
+        };
+        // Only where the plain path names the same file: no reserved names, trailing dots or
+        // spaces, and not too long.
+        if let Some(plain) = plain
+            && plain.as_os_str().len() < 260
+            && fs::canonicalize(&plain).is_ok_and(|again| again == path)
+        {
+            return plain;
+        }
+    }
+    path
+}
+
 /// The absolute `path` resolved one component at a time, as os.path.realpath does: `..` leaves the
 /// folder resolved so far, each step that exists is resolved, links and all, and a link whose target
 /// is missing is still followed to that target. `depth` counts the links followed, to stop a loop.
@@ -119,7 +147,7 @@ fn realpath(path: &Path, depth: u32) -> PathBuf {
             other => {
                 out.push(other.as_os_str());
                 if let Ok(real) = fs::canonicalize(&out) {
-                    out = real;
+                    out = plain(real);
                 } else if depth < 40
                     && let Ok(target) = fs::read_link(&out)
                 {
@@ -140,7 +168,7 @@ pub fn ensure_outside_repo(path: &Path, root: Option<&Path>) -> Result<PathBuf, 
     let mut root = root.map(Path::to_path_buf).or_else(project_root);
     if !root
         .as_deref()
-        .is_some_and(|root| resolved.starts_with(root))
+        .is_some_and(|root| resolved.starts_with(resolve(root)))
     {
         root = checkout_around(&resolved);
     }
