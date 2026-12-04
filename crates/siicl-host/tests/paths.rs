@@ -228,6 +228,23 @@ fn a_root_holds_its_folders_whatever_their_length() {
     assert!(paths::ensure_outside_repo(&deep, Some(&root)).is_err());
 }
 
+#[cfg(windows)]
+#[test]
+fn a_verbatim_path_keeps_a_name_only_it_can_hold() {
+    // \\?\...\frames. names a folder "frames." that a plain path can't: Windows drops the dot.
+    let tmp = TempDir::new();
+    fs::create_dir(tmp.path().join("frames")).unwrap();
+    let base = paths::resolve(tmp.path());
+    let verbatim = PathBuf::from(format!(r"\\?\{}\frames.", base.display()));
+    let resolved = paths::resolve(&verbatim);
+    assert_ne!(resolved, base.join("frames"));
+    assert!(
+        resolved.to_string_lossy().ends_with("frames."),
+        "{}",
+        resolved.display()
+    );
+}
+
 #[test]
 fn an_empty_path_is_the_current_folder() {
     // As Python's Path(""), which is ".".

@@ -102,12 +102,14 @@ pub fn resolve(path: &Path) -> PathBuf {
         _ => path.to_path_buf(),
     };
     let absolute = std::path::absolute(&expanded).unwrap_or(expanded);
-    realpath(&absolute, 0)
+    plain(realpath(&absolute, 0))
 }
 
 /// `path` without the verbatim prefix (`\\\\?\\`) that canonicalizing gives it on Windows, as Python's
 /// resolve writes it, so that a folder as a user writes it is a prefix of the paths in it. A path
-/// that only the prefix can name keeps it.
+/// that only the prefix can name keeps it: one with a name that ends in a dot or a space, or that
+/// is a device's, such as NUL. A long one is fine: the standard library adds the prefix back when
+/// it opens one.
 fn plain(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
@@ -115,17 +117,33 @@ fn plain(path: PathBuf) -> PathBuf {
         let text = path.to_string_lossy();
         let plain = match path.components().next() {
             Some(Component::Prefix(p)) => match p.kind() {
-                Prefix::VerbatimDisk(_) => Some(PathBuf::from(&text[4..])),
-                Prefix::VerbatimUNC(..) => Some(PathBuf::from(format!(r"\\{}", &text[8..]))),
-                _ => None,
+                Prefix::VerbatimDisk(_) => PathBuf::from(&text[4..]),
+                Prefix::VerbatimUNC(..) => PathBuf::from(format!(r"\\{}", &text[8..])),
+                _ => return path,
             },
-            _ => None,
+            _ => return path,
         };
-        // Only where the plain path names the same file: no reserved names, trailing dots or
-        // spaces. A long one is fine: the standard library adds the prefix back when it opens one.
-        if let Some(plain) = plain
-            && fs::canonicalize(&plain).is_ok_and(|again| again == path)
-        {
+        const DEVICES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+        let safe = path.components().all(|part| match part {
+            Component::Normal(name) => {
+                let name = name.to_string_lossy();
+                let stem = name
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end()
+                    .to_ascii_uppercase();
+                let numbered = (stem.starts_with("COM") || stem.starts_with("LPT"))
+                    && stem.len() == 4
+                    && stem.as_bytes()[3].is_ascii_digit();
+                !name.ends_with(['.', ' '])
+                    && !name.contains('/')
+                    && !DEVICES.contains(&stem.as_str())
+                    && !numbered
+            }
+            _ => true,
+        });
+        if safe {
             return plain;
         }
     }
@@ -146,7 +164,7 @@ fn realpath(path: &Path, depth: u32) -> PathBuf {
             other => {
                 out.push(other.as_os_str());
                 if let Ok(real) = fs::canonicalize(&out) {
-                    out = plain(real);
+                    out = real;
                 } else if depth < 40
                     && let Ok(target) = fs::read_link(&out)
                 {

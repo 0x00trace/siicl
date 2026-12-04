@@ -90,52 +90,78 @@ pub fn compress_linked(data: &[u8], block_size: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Decode only the first `n` bytes of an LZ4 block (fewer if the block holds fewer), as liblz4's
-/// `LZ4_decompress_safe_partial` does. The block's matches may not reach before its start.
+/// Decode only the first `n` bytes of an LZ4 block, as liblz4's `LZ4_decompress_safe_partial` does:
+/// fewer if the block holds fewer, and what the block's first bytes hold if it is cut short. The
+/// block's matches may not reach before its start.
 pub fn decompress_head(block: &[u8], n: usize) -> Result<Vec<u8>, Lz4Error> {
     let damaged = || Lz4Error("LZ4 block is damaged".into());
-    let mut out = Vec::with_capacity(n);
-    let mut pos = 0;
-    // A length: the 4 bits of the token, and while those are 15, the bytes that follow, added up
-    // to the first that is not 255.
-    let length = |nibble: usize, pos: &mut usize| -> Result<usize, Lz4Error> {
-        let mut len = nibble;
-        if nibble == 15 {
-            loop {
-                let byte = *block.get(*pos).ok_or_else(damaged)?;
-                *pos += 1;
-                len += usize::from(byte);
-                if byte != 255 {
-                    break;
-                }
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if block.is_empty() {
+        return Err(damaged());
+    }
+    // liblz4's limits, which can lie before the start of a short block or output, so signed.
+    let iend = block.len() as isize;
+    let oend = n as isize;
+    let byte = |pos: usize| block.get(pos).copied().ok_or_else(damaged);
+    // A length's extra bytes, added up to the first that is not 255, read no further than `limit`.
+    let extra = |pos: &mut usize, limit: isize, first_check: bool| -> Result<usize, Lz4Error> {
+        if first_check && *pos as isize >= limit {
+            return Err(damaged());
+        }
+        let mut len = 0;
+        loop {
+            let s = byte(*pos)?;
+            *pos += 1;
+            len += usize::from(s);
+            if *pos as isize > limit {
+                return Err(damaged());
+            }
+            if s != 255 {
+                return Ok(len);
             }
         }
-        Ok(len)
     };
-    while out.len() < n {
-        let token = *block.get(pos).ok_or_else(damaged)?;
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    let mut pos = 0usize;
+    loop {
+        let token = byte(pos)?;
         pos += 1;
-        let literals = length(usize::from(token >> 4), &mut pos)?;
-        let take = literals.min(n - out.len());
-        out.extend_from_slice(block.get(pos..pos + take).ok_or_else(damaged)?);
-        pos += literals;
-        if out.len() >= n || pos == block.len() {
-            break; // the last sequence has only literals
+        let mut literals = usize::from(token >> 4);
+        if literals == 15 {
+            literals += extra(&mut pos, iend - 15, true)?;
         }
-        let offset = usize::from(u16::from_le_bytes(
-            block
-                .get(pos..pos + 2)
-                .ok_or_else(damaged)?
-                .try_into()
-                .unwrap(),
-        ));
+        let op = out.len();
+        if (op + literals) as isize > oend - 12 || (pos + literals) as isize > iend - 8 {
+            // Near the end of the block or of the output: the literals stop at either.
+            let literals = literals.min(block.len() - pos).min(n - op);
+            out.extend_from_slice(&block[pos..pos + literals]);
+            pos += literals;
+            if out.len() == n || pos as isize >= iend - 2 {
+                break;
+            }
+        } else {
+            out.extend_from_slice(&block[pos..pos + literals]);
+            pos += literals;
+        }
+        let offset = usize::from(u16::from_le_bytes([byte(pos)?, byte(pos + 1)?]));
         pos += 2;
+        let mut matched = usize::from(token & 15);
+        if matched == 15 {
+            // liblz4 1.11 stops a match length 6 bytes before the end of the block.
+            matched += extra(&mut pos, iend - 6, false)?;
+        }
+        matched += 4;
         if offset == 0 || offset > out.len() {
             return Err(damaged());
         }
-        let matched = length(usize::from(token & 15), &mut pos)? + 4;
-        for _ in 0..matched.min(n - out.len()) {
+        let take = matched.min(n - out.len());
+        for _ in 0..take {
             out.push(out[out.len() - offset]);
+        }
+        if out.len() == n {
+            break;
         }
     }
     Ok(out)
