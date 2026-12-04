@@ -194,11 +194,15 @@ def _parse(header: bytes, toc: bytes) -> Nup:
         return [f for _, f in sorted(found, key=lambda x: x[0])]  # in the order of the file entries
 
     contents = []
+    reached = 0
     for i in range(content_count):
         o = CONTENTS_OFFSET + i * CONTENT_RECORD_SIZE
         program_id, root, _exefs, _romfs, version, kind = struct.unpack_from("<QIIIII", toc, o)
         meta_off, meta_size = struct.unpack_from("<QQ", toc, o + 0x20)
         contents.append(NupContent(program_id, version, meta_off, meta_size, tree(i, root), kind))
+        reached += len(contents[-1].files)
+    if reached < file_count:
+        raise NupError("a file entry is in no content's tree")
 
     return Nup(
         version=header[3],

@@ -62,8 +62,9 @@ def cmd_info(args: argparse.Namespace) -> int:
         print(f"Unknown fields: {', '.join(f'{k}={v:#x}' for k, v in i.unknown.items())}")
         print()
         print("Contents:")
+        current = i.current
         for c in i.contents:
-            runs = ", runs" if c is i.current else ""
+            runs = ", runs" if c is current else ""
             print(
                 f"  program {c.program_id:016X}, version {c.version:#x}, kind {c.kind:#x}, {len(c.files):,} files{runs}"
             )
@@ -83,13 +84,14 @@ def cmd_info(args: argparse.Namespace) -> int:
             for c in i.contents:
                 label = f"version {c.version:#x}: " if len(i.contents) > 1 else ""
                 for e in c.files:
-                    if (e.offset, e.stored_size, e.sha256) in checked:
+                    key = (e.offset, e.stored_size, e.size, e.compression, e.sha256)
+                    if key in checked:
                         continue
-                    checked.add((e.offset, e.stored_size, e.sha256))
                     if e.size > args.verify_limit:
                         print(f"  skipped {label}{e.path} ({e.size:,} bytes, over --verify-limit)")
                         continue
                     r.read(e, max_size=args.verify_limit)
+                    checked.add(key)
                     print(f"  {label}{e.path}: hash matches")
     return 0
 

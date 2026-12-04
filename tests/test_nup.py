@@ -136,6 +136,16 @@ def test_rejects_a_directory_in_two_contents(tmp_path):
         nup.NupReader(p)
 
 
+def test_rejects_a_file_entry_that_no_directory_holds(tmp_path):
+    raw = bytearray(build_nup(FILES))
+    struct.pack_into("<I", raw, 0x80 + 0x70 + 2 * 0x18 + 0x0C, 0)  # the romfs directory loses its file
+    raw[0x18:0x38] = hashlib.sha256(raw[0x80 : 0x80 + struct.unpack_from("<Q", raw, 0x10)[0]]).digest()
+    p = tmp_path / "bad.nup"
+    p.write_bytes(bytes(raw))
+    with pytest.raises(nup.NupError, match="no content's tree"):
+        nup.NupReader(p)
+
+
 def test_declares_its_own_size(tmp_path):
     p = tmp_path / "small.nup"
     p.write_bytes(build_nup([("romfs/one", b"1", False)]))
