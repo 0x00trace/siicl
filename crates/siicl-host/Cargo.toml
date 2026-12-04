@@ -1,0 +1,24 @@
+[package]
+name = "siicl-host"
+description = "What every part of siicl shares with the host: the cache folder, the guard that keeps output out of the repository, files written whole, PNG files and Python's number formatting."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Helpers that tests in other crates share, such as temporary folders.
+testkit = []
+
+[lints]
+workspace = true
+
+[dependencies]
+crc32fast = "1"
+miniz_oxide = "0.8"
+
+[dev-dependencies]
+crc32fast = "1"
+miniz_oxide = "0.8"
+siicl-host = { path = ".", features = ["testkit"] }
