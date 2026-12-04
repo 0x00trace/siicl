@@ -105,49 +105,62 @@ pub fn resolve(path: &Path) -> PathBuf {
     plain(realpath(&absolute, 0))
 }
 
-/// `path` without the verbatim prefix (`\\\\?\\`) that canonicalizing gives it on Windows, as Python's
-/// resolve writes it, so that a folder as a user writes it is a prefix of the paths in it. A path
-/// that only the prefix can name keeps it: one with a name that ends in a dot or a space, or that
-/// is a device's, such as NUL. A long one is fine: the standard library adds the prefix back when
-/// it opens one.
+/// `path` without its verbatim prefix (`\\\\?\\` or `\\\\?\\UNC\\`) on Windows, as written by hand, or
+/// `None` when it has none. The names stay as they are, Unicode or not.
+#[cfg(windows)]
+fn strip_verbatim(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::Prefix;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let plain: Vec<u16> = match path.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::VerbatimDisk(_) => wide[4..].to_vec(),
+            Prefix::VerbatimUNC(..) => [92, 92]
+                .into_iter()
+                .chain(wide[8..].iter().copied())
+                .collect(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&plain)))
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim(_path: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// `path` without the verbatim prefix that canonicalizing gives it on Windows, as Python's resolve
+/// writes it, so that a folder as a user writes it is a prefix of the paths in it. A path that only
+/// the prefix can name keeps it: one with a name that ends in a dot or a space, or that is a
+/// device's, such as NUL. A long one is fine: the standard library adds the prefix back when it
+/// opens one.
 fn plain(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        use std::path::Prefix;
-        let text = path.to_string_lossy();
-        let plain = match path.components().next() {
-            Some(Component::Prefix(p)) => match p.kind() {
-                Prefix::VerbatimDisk(_) => PathBuf::from(&text[4..]),
-                Prefix::VerbatimUNC(..) => PathBuf::from(format!(r"\\{}", &text[8..])),
-                _ => return path,
-            },
-            _ => return path,
-        };
-        const DEVICES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
-        let safe = path.components().all(|part| match part {
-            Component::Normal(name) => {
-                let name = name.to_string_lossy();
-                let stem = name
-                    .split('.')
-                    .next()
-                    .unwrap_or("")
-                    .trim_end()
-                    .to_ascii_uppercase();
-                let numbered = (stem.starts_with("COM") || stem.starts_with("LPT"))
-                    && stem.len() == 4
-                    && stem.as_bytes()[3].is_ascii_digit();
-                !name.ends_with(['.', ' '])
-                    && !name.contains('/')
-                    && !DEVICES.contains(&stem.as_str())
-                    && !numbered
-            }
-            _ => true,
-        });
-        if safe {
-            return plain;
+    let Some(plain) = strip_verbatim(&path) else {
+        return path;
+    };
+    const DEVICES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+    let safe = path.components().all(|part| match part {
+        Component::Normal(name) => {
+            let name = name.to_string_lossy();
+            let stem = name
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .trim_end()
+                .to_ascii_uppercase();
+            let numbered = (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.len() == 4
+                && stem.as_bytes()[3].is_ascii_digit();
+            !name.ends_with(['.', ' '])
+                && !name.contains('/')
+                && !DEVICES.contains(&stem.as_str())
+                && !numbered
         }
-    }
-    path
+        _ => true,
+    });
+    if safe { plain } else { path }
 }
 
 /// The absolute `path` resolved one component at a time, as os.path.realpath does: `..` leaves the
@@ -177,6 +190,12 @@ fn realpath(path: &Path, depth: u32) -> PathBuf {
     out
 }
 
+/// `path` in the form two paths compare in: without a verbatim prefix, which one may keep and the
+/// other not.
+fn comparable(path: &Path) -> PathBuf {
+    strip_verbatim(path).unwrap_or_else(|| path.to_path_buf())
+}
+
 /// Refuse an output folder inside the SIICL repository (see CLAUDE.md): the checkout siicl runs
 /// from (`root`, or [`project_root`] when `None`), or any other, such as the main checkout around a
 /// worktree. Returns the folder resolved.
@@ -185,7 +204,7 @@ pub fn ensure_outside_repo(path: &Path, root: Option<&Path>) -> Result<PathBuf, 
     let mut root = root.map(Path::to_path_buf).or_else(project_root);
     if !root
         .as_deref()
-        .is_some_and(|root| resolved.starts_with(resolve(root)))
+        .is_some_and(|root| comparable(&resolved).starts_with(comparable(&resolve(root))))
     {
         root = checkout_around(&resolved);
     }

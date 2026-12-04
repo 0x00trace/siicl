@@ -245,6 +245,32 @@ fn a_verbatim_path_keeps_a_name_only_it_can_hold() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn a_root_holds_a_verbatim_folder_in_it() {
+    let tmp = TempDir::new();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let verbatim = PathBuf::from(format!(r"\\?\{}\frames.", paths::resolve(&root).display()));
+    assert!(paths::ensure_outside_repo(&verbatim, Some(&root)).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_plain_path_keeps_a_name_that_is_not_unicode() {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let tmp = TempDir::new();
+    let base = paths::resolve(tmp.path());
+    let mut wide: Vec<u16> = std::ffi::OsString::from(format!(r"\\?\{}\", base.display()))
+        .encode_wide()
+        .collect();
+    wide.extend([0x61, 0xD800, 0x62]); // a lone surrogate between two letters
+    let odd = PathBuf::from(std::ffi::OsString::from_wide(&wide));
+    let resolved = paths::resolve(&odd);
+    let name: Vec<u16> = resolved.file_name().unwrap().encode_wide().collect();
+    assert_eq!(name, [0x61, 0xD800, 0x62]);
+}
+
 #[test]
 fn an_empty_path_is_the_current_folder() {
     // As Python's Path(""), which is ".".
