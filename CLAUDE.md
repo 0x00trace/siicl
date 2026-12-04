@@ -23,7 +23,7 @@ Never commit game files or anything taken from them. This covers dumps, extracte
 - Rust tests, lint and format: `cargo test`, `cargo clippy --all-targets` and `cargo fmt`. Build for Windows in WSL: `cargo build --release --target x86_64-pc-windows-gnu`
 - Tests: `uv run --offline pytest`. The system `pytest` does not work: it can't import `unicorn` from the project's environment.
 - Lint and format: `uvx ruff check` and `uvx ruff format`
-- Describe a dump: `uv run siicl info <file.nup>`, or with the Rust `siicl`: `cargo build --release`, then `target/release/siicl info <file.nup>`. The crates of the rewrite so far: `siicl-host` (paths, PNG, Python's number formatting), `siicl-dump` (NUP, LZ4) and `siicl` (the program); `testkit` features build synthetic dumps for tests
+- Describe a dump: `uv run siicl info <file.nup>`, or with the Rust `siicl`: `cargo build --release`, then `target/release/siicl info <file.nup>`. The crates of the rewrite so far: `siicl-host` (paths, PNG, Python's number formatting), `siicl-dump` (NUP, LZ4, NSO, ZBIC, NPDM, romfs, symbols) and `siicl` (the program); `testkit` features build synthetic dumps for tests
 - Scan a dump: `uv run siicl scan <file.nup>`
 - Boot a dump until it stops, and write `boot.log`: `uv run siicl boot <file.nup>`. It runs on dynarmic when the library below is built, and on Unicorn otherwise; `--cpu unicorn` or `--cpu dynarmic` chooses
 - Read the game data archive: `uv run siicl vzip stats|list|paths|extract|verify|grep|shaders|disasm|buffers|check-decoder <file.nup>`
