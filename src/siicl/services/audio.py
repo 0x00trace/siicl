@@ -371,6 +371,50 @@ class HardwareAudioCodecClient(Service):
         return 0
 
 
+def opus_samples(packet: bytes, rate: int) -> int:
+    """The samples per channel an Opus packet holds, at `rate`: the frame length its TOC byte's
+    configuration gives, times its frame count (RFC 6716, section 3.1)."""
+    if not packet:
+        return 0
+    toc = packet[0]
+    config = toc >> 3
+    if config < 12:  # SILK
+        length = (100, 200, 400, 600)[config % 4]  # tenths of a millisecond
+    elif config < 16:  # hybrid
+        length = (100, 200)[config % 2]
+    else:  # CELT
+        length = (25, 50, 100, 200)[config % 4]
+    code = toc & 3
+    frames = 1 if code == 0 else 2 if code < 3 else (packet[1] & 0x3F if len(packet) > 1 else 0)
+    return frames * length * rate // 10000
+
+
+class HardwareOpusDecoder(Service):
+    """A decoder hwopus command 4 opens."""
+
+    name = "hwopus decoder"
+
+    def __init__(self, process, rate: int, channels: int) -> None:
+        super().__init__(process)
+        self.rate, self.channels = rate, channels
+
+    @command(8)
+    def DecodeInterleaved(self, call: Call) -> int:
+        """Decodes one packet in the hardware decoder's framing (its size and final range as big-endian
+        u32s, then the packet) into interleaved 16-bit samples in a B buffer. The request's byte resets
+        the decoder first. The reply is the bytes consumed, the samples per channel and the time taken (a
+        u64). siicl decodes no Opus yet: it writes silence as long as the packet."""
+        reset = call.arg("B")
+        data = call.in_buffer(0)
+        size = struct.unpack_from(">I", data)[0] if len(data) >= 8 else 0
+        samples = opus_samples(data[8 : 8 + size], self.rate)
+        out = call.out_buffer(0)
+        call.write(out, bytes(min(out.size, samples * self.channels * 2)))
+        call.note(f"{size:#x} bytes: {samples} samples" + (", reset" if reset else ""))
+        call.push("IIQ", 8 + size, samples, 0)
+        return 0
+
+
 @service("hwopus")
 class HardwareAudioCodec(Service):
     """The hardware audio decoder manager (Opus on the Switch 1; the Switch 2's SDK reaches it through its
@@ -388,6 +432,19 @@ class HardwareAudioCodec(Service):
         size = self.DECODER_WORK_BUFFER * max(channels, 1)
         call.note(f"{rate} Hz, {channels} channels, flags {flags:#x}: {size:#x}")
         call.push("I", size)
+        return 0
+
+    @command(4)
+    def OpenHardwareOpusDecoderEx(self, call: Call) -> int:
+        """A decoder (nn::codec::InitializeHardwareOpusDecoder): the parameter of command 8 (the sample
+        rate, the channel count and two words), the work buffer's size, and the work buffer as a copied
+        transfer memory. The reply is the decoder's object."""
+        rate, channels, flags, _, size = call.args("IIIII")
+        memory = self.process.handles.get(call.in_handle())
+        if memory is not None:
+            memory.kept = True
+        call.note(f"{rate} Hz, {channels} channels, flags {flags:#x}, work buffer {size:#x}")
+        call.push_object(HardwareOpusDecoder(self.process, rate, channels))
         return 0
 
     @command(100)

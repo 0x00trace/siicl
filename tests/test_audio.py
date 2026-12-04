@@ -279,3 +279,35 @@ def test_the_codec_sizes_a_decoders_work_buffer_by_its_channels():
     mono = word(msg)
     _, msg = send(p, codec, cmif(8, struct.pack("<IIII", 48000, 2, 0, 0)))
     assert 0 < mono < word(msg)
+
+
+def test_the_codec_opens_a_decoder_that_decodes_a_packet_to_silence_of_its_length():
+    from siicl.kernel import TransferMemory
+
+    p = process()
+    packet, out = p.main_thread.stack_top - 0x1000, p.main_thread.stack_top - 0x800
+    p.space.map(0x1000_0000, 0x4000, 3, 5, "lent")
+    work = TransferMemory(0x1000_0000, 0x4000, 0)
+    codec = services.Session(audio.HardwareAudioCodec(p))
+    request = cmif(4, struct.pack("<5I", 48000, 1, 0, 0, 0x4000), copy_handles=[p.handles.add(work)])
+    text, msg = send(p, codec, request)
+    assert text.startswith("hwopus OpenHardwareOpusDecoderEx(48000 Hz, 1 channels") and work.kept
+    decoder = opened(p, msg)
+    # A packet in the hardware decoder's framing, its size and final range as big-endian u32s first. Its
+    # TOC byte asks for one 20 ms CELT frame (configuration 31): 960 samples at 48 kHz.
+    body = bytes([31 << 3]) + b"\x55" * 9
+    p.cpu.write(packet, struct.pack(">II", len(body), 0) + body)
+    p.cpu.write(out, b"\xaa" * 0x800)
+    sends, receives = [ipc.Buffer(packet, 8 + len(body), 0)], [ipc.Buffer(out, 0x780, 0)]
+    _, msg = send(p, decoder, cmif(8, b"\x01", sends=sends, receives=receives))
+    result, payload, _ = response(msg)
+    assert (result, struct.unpack_from("<IIQ", payload)) == (0, (8 + len(body), 960, 0))
+    assert p.cpu.read(out, 0x800) == bytes(0x780) + b"\xaa" * 0x80
+
+
+def test_opus_packets_hold_the_samples_their_toc_byte_gives():
+    assert audio.opus_samples(bytes([3 << 3]), 48000) == 2880  # one 60 ms SILK frame
+    assert audio.opus_samples(bytes([13 << 3 | 1]), 48000) == 1920  # two 20 ms hybrid frames
+    assert audio.opus_samples(bytes([16 << 3 | 3, 5]), 48000) == 600  # five 2.5 ms CELT frames
+    assert audio.opus_samples(bytes([31 << 3 | 2]), 24000) == 960  # two 20 ms frames at 24 kHz
+    assert audio.opus_samples(b"", 48000) == 0

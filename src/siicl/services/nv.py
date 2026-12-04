@@ -199,8 +199,10 @@ CHARACTERISTICS = dict(
     # class list. Bit 34 (SUPPORT_MAPPING_MODIFY) lets NvRmGpu change the memory kind of a mapping: without
     # it NVN can't initialize a texture in a compressible pool whose kind isn't the device's default (a
     # render target), and the texture's GPU address stays 0. Bit 22 (SUPPORT_TSG_SUBCONTEXTS) makes
-    # NvRmGpu read max_subctx_count; see there.
-    flags=0x55 | (1 << 8) | (1 << 22) | (1 << 26) | (1 << 34) | (0xF << 40),
+    # NvRmGpu read max_subctx_count; see there. Bit 35 (SUPPORT_REMAP) gives NvRmGpu's device information
+    # a batch of 256 remap operations: without it the batch is 0, and NVN's nvnMemoryPoolMapVirtual maps
+    # nothing, so a virtual pool (a sparse region) never has memory behind it.
+    flags=0x55 | (1 << 8) | (1 << 22) | (1 << 26) | (1 << 34) | (1 << 35) | (0xF << 40),
     twod_class=0x902D,
     threed_class=0xC797,  # AMPERE_B
     compute_class=0xC7C0,  # AMPERE_COMPUTE_B

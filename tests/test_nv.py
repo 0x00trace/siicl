@@ -70,6 +70,7 @@ def test_characteristics_describe_the_switch_2_gpu(driver):
     assert flags & (1 << 8)  # SUPPORT_TSG enables timeslice groups
     assert flags & (1 << 26)  # SUPPORT_SYNCPOINT_ADDRESS makes NvRmGpu ask for the syncpoint shim
     assert flags & (1 << 34)  # SUPPORT_MAPPING_MODIFY lets NVN give a render target its memory kind
+    assert flags & (1 << 35)  # SUPPORT_REMAP: without it NVN's virtual memory pools never get memory
     assert (flags >> 40) & 0xF == 0xF  # 2D, 3D, Compute and I2M engine classes enabled
     assert struct.unpack_from("<IIII", out2, 0x58)[1:] == (0xC797, 0xC7C0, 0xC76F)
     # SUPPORT_TSG_SUBCONTEXTS and the subcontexts a group has: NvRmGpu gives a group one subcontext
@@ -250,6 +251,42 @@ def test_a_sparse_region_maps_nothing_and_signals_its_sync_event():
     assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
     assert sync.signaled
     assert gfx.gpu_memory(p).cpu_address(1, 0x81_0000_0000) is None
+
+
+def test_sparse_map_requests_put_memory_behind_a_sparse_region_and_take_it_away():
+    p = process()
+    tls = p.main_thread.tls
+    spaces = gfx.Session497(p)
+    _, msg = send(p, services.Session(spaces), tipc(12, struct.pack("<I", 2)))
+    sync = p.handles.get(msg.move_handles[0])
+    manager = services.Session(gfx.GpuMemoryManager(p, spaces))
+    send(p, manager, tipc(101, struct.pack("<QQ", 0x105_0000_0000, 0x105_0000_3FFF) + bytes(8)))
+    handle = struct.unpack_from("<I", p.cpu.read(tls, 16), 12)[0]
+    send(p, manager, tipc(214, struct.pack("<IQQB3xB3xB3xB3xI", 1, 0x81_0000_0000, 0x81_000F_FFFF, 12, 1, 0, 1, 2)))
+    assert gfx.gpu_memory(p).cpu_address(1, 0x81_0000_0000) is None
+    sync.event.clear()
+
+    # Two requests: map two pages of the memory from its second page, then unmap the second of them. The
+    # client fills the bytes and words siicl doesn't read; the test puts junk there.
+    requests = struct.pack("<QQBBBBIIIQ", 0x81_0000_0000, 0x2000, 0, 1, 0, 6, 0xAAAA, handle, 0xBBBB, 0x1000)
+    requests += struct.pack("<QQBBBBIIIQ", 0x81_0000_1000, 0x1000, 0, 1, 0, 6, 0xAAAA, 0, 0xBBBB, 0)
+    buffer, results = tls + 0x400, tls + 0x500
+    p.cpu.write(buffer, requests)
+    p.cpu.write(results, b"\xff\xff")
+    request = tipc(
+        216,
+        struct.pack("<QIQB3xI", 1, 1, 0x28, 1, 2),
+        sends=[ipc.Buffer(buffer, len(requests), 0)],
+        receives=[ipc.Buffer(results, 2, 0)],
+    )
+    text, _ = send(p, manager, request)
+    assert "0x8100000000+0x2000 to handle 1 + 0x1000, kind 6" in text
+    assert struct.unpack_from("<IQ", p.cpu.read(tls, 20), 8) == (0, 2)
+    assert p.cpu.read(results, 2) == b"\0\0"
+    memory = gfx.gpu_memory(p)
+    assert memory.cpu_address(1, 0x81_0000_0010) == 0x105_0000_1010
+    assert memory.cpu_address(1, 0x81_0000_1010) is None
+    assert sync.signaled
 
 
 def test_gpu_memory_kind_change_answers_the_incompressible_kind_and_signals():

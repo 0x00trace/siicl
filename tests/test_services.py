@@ -323,6 +323,107 @@ def test_the_supervisor_makes_a_window_image_in_native_memory():
     assert struct.unpack_from("<I", p.cpu.read(tls, 12), 8) == (0,)
 
 
+def test_the_supervisor_hands_the_video_codec_library_its_sessions():
+    from siicl.services import gfx
+
+    p = process()
+    tls = p.main_thread.tls
+    supervisor = services.Session(gfx.GraphicsSupervisor(p))
+    send(p, supervisor, tipc(901))
+    assert struct.unpack_from("<I", p.cpu.read(tls, 12), 8) == (0,)
+    _, msg = send(p, supervisor, tipc(906, bytes(16)))
+    decoder = p.handles.get(msg.move_handles[0]).obj
+    assert isinstance(decoder, gfx.VideoDecoderSession)
+    _, msg = send(p, services.Session(decoder), tipc(1))
+    assert isinstance(p.handles.get(msg.move_handles[0]).obj, gfx.VideoDecService)
+    send(p, supervisor, tipc(1001))
+    assert struct.unpack_from("<I", p.cpu.read(tls, 12), 8) == (0,)
+    _, msg = send(p, supervisor, tipc(1002))
+    assert isinstance(p.handles.get(msg.move_handles[0]).obj, gfx.Session1002)
+
+
+def test_the_supervisor_sizes_and_numbers_the_buffers_of_a_video_decoder():
+    from siicl.services import gfx
+
+    p = process()
+    tls = p.main_thread.tls
+    supervisor = services.Session(gfx.GraphicsSupervisor(p))
+    description = struct.pack("<QQ", 0, (1920 - 1) | (1080 - 1) << 16).ljust(64, b"\0")
+    text, _ = send(p, supervisor, tipc(991, description + bytes(16)))
+    assert "1920x1080" in text
+    # Four frames of 1920x1088 (rows rounded up to 64) at 12 bits a pixel, rounded up to 64 KiB.
+    assert struct.unpack_from("<IQQ", p.cpu.read(tls, 28), 8) == (0, 0xC0_0000, 0x1000)
+    for number in (1, 2):
+        send(p, supervisor, tipc(911, description + struct.pack("<II", 0, 5)))
+        assert struct.unpack_from("<II", p.cpu.read(tls, 16), 8) == (0, number)
+
+
+def test_the_supervisor_binds_native_memory_to_the_process_memory_it_names():
+    from siicl.services import gfx
+
+    p = process()
+    supervisor = gfx.GraphicsSupervisor(p)
+    session = services.Session(supervisor)
+    send(p, session, tipc(111, struct.pack("<B3xQ", 3, 0x40000)))
+    text, _ = send(p, session, tipc(114, struct.pack("<IQQQQ", 1, 0x5000_0000, 0x40000, 2, 0)))
+    assert "1: 0x50000000 + 0x40000, 2" in text
+    assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
+    assert supervisor.native_memory[1] == (3, 0x40000, (0x5000_0000, None, 0))
+
+
+def test_the_video_decoder_service_takes_its_input_and_signals_its_event():
+    from siicl.kernel import ReadableEvent, TransferMemory
+    from siicl.services import gfx
+
+    p = process()
+    tls = p.main_thread.tls
+    p.space.map(0x1000_0000, 0x2000, 3, 5, "lent")
+    work = TransferMemory(0x1000_0000, 0x1000, 0)
+    service = services.Session(gfx.VideoDecService(p))
+    send(p, service, tipc(201, struct.pack("<Q4I", 0x1000, 3, 3, 3, 1), copy_handles=[p.handles.add(work)]))
+    assert work.kept and struct.unpack_from("<I", p.cpu.read(tls, 12), 8) == (0,)
+    text, _ = send(p, service, tipc(101, struct.pack("<3I", 1920, 1080, 60) + bytes(20)))
+    assert "1920x1080, 60 frames a second" in text
+    _, msg = send(p, service, tipc(3))
+    event = p.handles.get(msg.copy_handles[0])
+    assert isinstance(event, ReadableEvent) and not event.signaled
+    send(p, service, tipc(6))
+    send(p, service, tipc(311, struct.pack("<QQ", 1, 0)))
+    assert struct.unpack_from("<IQQ", p.cpu.read(tls, 28), 8) == (0, 1, 0)
+    send(p, service, tipc(314, struct.pack("<IIQQQ", 1, 0, 1, 0, 0)))
+    assert struct.unpack_from("<IQQ", p.cpu.read(tls, 28), 8) == (0, 1, 0)
+    p.cpu.write(0x1000_1000, b"\x12\x00\x0a")
+    for number in (1, 2):
+        stamp = 16_667 * number
+        request = tipc(109, struct.pack("<IQQB", 0, 0, stamp, 0), sends=[ipc.Buffer(0x1000_1000, 3, 0)])
+        text, _ = send(p, service, request)
+        assert f"0x3 bytes at {stamp} us" in text
+        assert struct.unpack_from("<IQ", p.cpu.read(tls, 20), 8) == (0, number)
+        assert event.signaled
+
+
+def test_session_202_signals_a_sync_point_request_and_cancels_it():
+    from siicl.kernel import ReadableEvent
+    from siicl.services import gfx, nv
+
+    p = process()
+    tls = p.main_thread.tls
+    nv.allocate_syncpoint(p)
+    nv.state(p)["syncpoints"][1] = 7
+    session = services.Session(gfx.Session202(p))
+    _, msg = send(p, session, tipc(22, struct.pack("<I", 3)))
+    event = p.handles.get(msg.copy_handles[0])
+    assert isinstance(event, ReadableEvent) and not event.signaled
+    _, msg = send(p, session, tipc(22, struct.pack("<I", 4)))
+    other = p.handles.get(msg.copy_handles[0])
+    send(p, session, tipc(201, struct.pack("<IIQB", 3, 1, 8, 0)))
+    assert event.signaled and not other.signaled
+    send(p, session, tipc(202, struct.pack("<I", 3)))
+    assert not event.signaled
+    send(p, session, tipc(103, struct.pack("<I", 1)))
+    assert struct.unpack_from("<IQB", p.cpu.read(tls, 21), 8) == (0, 7, 0)
+
+
 def test_the_supervisor_hands_the_chat_library_a_session_with_an_event():
     from siicl.kernel import ReadableEvent
     from siicl.services import gfx
