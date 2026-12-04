@@ -127,6 +127,17 @@ def test_rejects_a_content_whose_root_does_not_exist(tmp_path):
         nup.NupReader(p)
 
 
+def test_rejects_contents_whose_roots_are_swapped(tmp_path):
+    raw = bytearray(build_nup(BASE, version=0, updates=[(0x0400_0000_0000_1800, 0x20000, UPDATE, [])]))
+    first, second = struct.unpack_from("<I", raw, 0x80 + 0x38)[0], struct.unpack_from("<I", raw, 0x80 + 0x78)[0]
+    struct.pack_into("<I", raw, 0x80 + 0x38, second)  # the game's record names the update's tree
+    struct.pack_into("<I", raw, 0x80 + 0x78, first)  # and the update's the game's
+    raw[0x18:0x38] = hashlib.sha256(raw[0x80 : 0x80 + struct.unpack_from("<Q", raw, 0x10)[0]]).digest()
+    p = _write(tmp_path / "bad.nup", raw)
+    with pytest.raises(nup.NupError, match="not in its tree"):
+        nup.NupReader(p)
+
+
 def test_rejects_a_directory_in_two_contents(tmp_path):
     raw = bytearray(build_nup(BASE, updates=[(0x0400_0000_0000_1800, 0x20000, UPDATE, [])]))
     struct.pack_into("<I", raw, 0x80 + 0x70 + 0x08, 0)  # the second content's root is the first's

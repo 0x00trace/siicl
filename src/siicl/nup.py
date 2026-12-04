@@ -208,9 +208,11 @@ def _parse(header: bytes, toc: bytes) -> Nup:
     contents = []
     for i in range(content_count):
         o = CONTENTS_OFFSET + i * CONTENT_RECORD_SIZE
-        program_id, root, _exefs, _romfs, version, kind = struct.unpack_from("<QIIIII", toc, o)
+        program_id, root, exefs, romfs, version, kind = struct.unpack_from("<QIIIII", toc, o)
         meta_off, meta_size = struct.unpack_from("<QQ", toc, o + 0x20)
         contents.append(NupContent(program_id, version, meta_off, meta_size, tree(i, root), kind))
+        if any(0 < d < dir_count and owner.get(d) != i for d in (exefs, romfs)):
+            raise NupError("a content's exefs or romfs directory is not in its tree")
     if len(placed) < file_count:
         raise NupError("a file entry is in no content's tree")
 
