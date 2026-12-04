@@ -84,7 +84,7 @@ fn test_files_are_found_through_the_hash_tables_and_read_back() {
         ("dir/sub/deep.bin", &deep),
         ("dir/top.txt", b"top"),
     ];
-    let image = RomFsImage::new(files.iter().map(|(p, d)| file(p, d)).collect());
+    let image = RomFsImage::new(files.iter().map(|(p, d)| file(p, d)).collect()).unwrap();
     for (path, data) in files {
         let (offset, size) = lookup(&image, path).unwrap();
         assert_eq!(
@@ -98,7 +98,7 @@ fn test_files_are_found_through_the_hash_tables_and_read_back() {
 
 #[test]
 fn test_a_read_can_span_files_padding_and_the_end_of_the_image() {
-    let image = RomFsImage::new(vec![file("a", b"AAAAA"), file("b", b"BBB")]);
+    let image = RomFsImage::new(vec![file("a", b"AAAAA"), file("b", b"BBB")]).unwrap();
     let (a, _) = lookup(&image, "a").unwrap();
     let (b, _) = lookup(&image, "b").unwrap();
     assert_eq!(b - a, 16); // each file starts on a 16-byte boundary
@@ -125,11 +125,40 @@ fn empty_files_take_no_data_and_a_read_skips_them() {
         file("b", b"BB"),
         file("c", b""),
         file("d", b"D"),
-    ]);
+    ])
+    .unwrap();
     let (a, _) = lookup(&image, "a").unwrap();
     assert_eq!(lookup(&image, "b").unwrap(), (a, 2));
     assert_eq!(lookup(&image, "c").unwrap(), (a + 16, 0));
     assert_eq!(lookup(&image, "d").unwrap(), (a + 16, 1));
     assert_eq!(read(&image, a, 18), b"BB\0\0\0\0\0\0\0\0\0\0\0\0\0\0D\0");
     assert_eq!(image.size, a + 32); // the data ends on a 16-byte boundary
+}
+
+#[test]
+fn a_file_placed_past_2_64_bytes_is_refused() {
+    let huge = RomFile {
+        path: "big".to_string(),
+        size: u64::MAX - 7,
+        source: Vec::new(),
+    };
+    let err = RomFsImage::new(vec![huge, file("c", b"C")]).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "'Q' format requires 0 <= number <= 18446744073709551615"
+    );
+    // The last file may end past 2**64 bytes, as in the reference, and reads stop short of it.
+    let huge = RomFile {
+        path: "zbig".to_string(), /* sorted after "c" */
+        size: u64::MAX - 7,
+        source: Vec::new(),
+    };
+    let image = RomFsImage::new(vec![file("c", b"C"), huge]).unwrap();
+    assert_eq!(image.size, u64::MAX);
+}
+
+#[test]
+fn a_read_up_to_the_last_offset_is_whole() {
+    let image = RomFsImage::new(vec![file("a", b"A")]).unwrap();
+    assert_eq!(read(&image, u64::MAX, 1), [0]);
 }

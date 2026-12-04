@@ -514,7 +514,7 @@ pub fn decompress(data: &[u8], max_size: Option<usize>) -> Result<Vec<u8>> {
             .set_parameter(zstd_safe::DParameter::WindowLogMax(WINDOW_LOG_MAX))
             .map_err(damaged)?;
         // One byte past the limit, so that output over it shows.
-        let limit = max_size.map(|max| max + 1 - out.len());
+        let limit = max_size.map(|max| (max - out.len()).saturating_add(1));
         let mut input = zstd_safe::InBuffer::around(&frame);
         let mut produced = 0;
         let mut eof = false;

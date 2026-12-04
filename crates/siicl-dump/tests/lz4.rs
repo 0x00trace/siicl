@@ -3081,3 +3081,16 @@ fn linked_blocks_must_fill_the_output_exactly() {
     let err = lz4::decompress_linked([&b"\xf0"[..]], 16, 0x10000).unwrap_err();
     assert_eq!(err.to_string(), "LZ4 block at output offset 0 is damaged");
 }
+
+#[test]
+fn a_block_larger_than_liblz4_supports_is_refused() {
+    // As the Python reference, which decodes with liblz4 and its int sizes, refuses it.
+    let err = lz4::decompress_block(&[0], 0x8000_0000).unwrap_err();
+    assert_eq!(err.to_string(), "LZ4 block is larger than liblz4 supports");
+}
+
+#[test]
+fn linked_output_larger_than_liblz4_supports_is_refused() {
+    let err = lz4::decompress_linked([[0u8].as_slice()], 0x8000_0000, 0x10000).unwrap_err();
+    assert_eq!(err.to_string(), "output is larger than liblz4 supports");
+}

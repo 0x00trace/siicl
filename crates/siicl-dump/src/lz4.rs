@@ -18,8 +18,14 @@ impl fmt::Display for Lz4Error {
 
 impl std::error::Error for Lz4Error {}
 
+/// The largest size liblz4 takes, an int: the Python reference refuses anything larger.
+const INT_MAX: usize = 0x7FFF_FFFF;
+
 /// Decompress one raw LZ4 block that must decode to exactly `size` bytes.
 pub fn decompress_block(src: &[u8], size: usize) -> Result<Vec<u8>, Lz4Error> {
+    if size > INT_MAX || src.len() > INT_MAX {
+        return Err(Lz4Error("LZ4 block is larger than liblz4 supports".into()));
+    }
     let mut out = vec![0; size];
     let n = lz4_flex::block::decompress_into(src, &mut out)
         .map_err(|err| Lz4Error(format!("LZ4 block is damaged: {err}")))?;
@@ -45,6 +51,9 @@ pub fn decompress_linked<'a>(
     size: usize,
     block_size: usize,
 ) -> Result<Vec<u8>, Lz4Error> {
+    if size > INT_MAX {
+        return Err(Lz4Error("output is larger than liblz4 supports".into()));
+    }
     let mut out = vec![0; size];
     let mut pos = 0;
     for block in blocks {

@@ -17,10 +17,24 @@
 //! - hash tables: one entry offset per bucket, for the first entry in it
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 
 pub const HEADER_SIZE: u64 = 0x50;
 pub const NONE: u32 = 0xFFFF_FFFF;
 pub const DATA_ALIGN: u64 = 0x10;
+
+/// A file's data would start past 2**64 bytes into the image's data. The message is the one
+/// Python's struct gives when the reference writes that start into the file table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RomFsError;
+
+impl fmt::Display for RomFsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("'Q' format requires 0 <= number <= 18446744073709551615")
+    }
+}
+
+impl std::error::Error for RomFsError {}
 
 /// A file of the image: its path relative to the romfs root ("dir/name"), its size, and what the
 /// reader given to [`RomFsImage::read`] needs to read its data.
@@ -90,7 +104,7 @@ pub struct RomFsImage<T> {
 }
 
 impl<T> RomFsImage<T> {
-    pub fn new(files: Vec<RomFile<T>>) -> Self {
+    pub fn new(files: Vec<RomFile<T>>) -> Result<Self, RomFsError> {
         let mut dirs = vec![Dir {
             name: Vec::new(),
             parent: None,
@@ -147,12 +161,14 @@ impl<T> RomFsImage<T> {
         }
         let mut file_offsets = Vec::with_capacity(entries.len());
         let mut starts = Vec::with_capacity(entries.len());
-        let (mut offset, mut data_offset) = (0u32, 0u64);
+        // The end of the data so far, past 2**64 bytes when a damaged size says so.
+        let (mut offset, mut data_offset) = (0u32, 0u128);
         for &(_, name, f) in &entries {
             file_offsets.push(offset);
             offset += 0x20 + pad4(name).len() as u32;
-            starts.push(data_offset);
-            data_offset = (data_offset + files[f].size).next_multiple_of(DATA_ALIGN);
+            starts.push(u64::try_from(data_offset).map_err(|_| RomFsError)?);
+            data_offset =
+                (data_offset + u128::from(files[f].size)).next_multiple_of(DATA_ALIGN.into());
         }
 
         let parent_offset = |d: usize| dirs[d].parent.map_or(0, |p| dirs[p].offset);
@@ -243,12 +259,13 @@ impl<T> RomFsImage<T> {
             .zip(starts)
             .map(|(&(_, _, f), start)| (start, slots[f].take().unwrap()))
             .collect();
-        Self {
+        Ok(Self {
             meta,
             extents,
             data_offset: meta_size,
-            size: meta_size + data_offset,
-        }
+            // Past 2**64 bytes, the size the reference gives can't be held, nor any read reach it.
+            size: u64::try_from(u128::from(meta_size) + data_offset).unwrap_or(u64::MAX),
+        })
     }
 
     /// The files of the image, each with where its data starts from the start of the file data.
@@ -264,33 +281,39 @@ impl<T> RomFsImage<T> {
         size: u64,
         mut read_file: impl FnMut(&RomFile<T>, u64, u64) -> Result<Vec<u8>, E>,
     ) -> Result<Vec<u8>, E> {
+        // Offsets in 128 bits, as a read may end past 2**64 bytes.
         let mut out = Vec::new();
-        let mut offset = offset;
-        let end = offset.saturating_add(size);
-        if offset < self.data_offset {
-            let stop = end.min(self.data_offset);
+        let mut offset = u128::from(offset);
+        let end = offset + u128::from(size);
+        let data_offset = u128::from(self.data_offset);
+        if offset < data_offset {
+            let stop = end.min(data_offset);
             out.extend_from_slice(&self.meta[offset as usize..stop as usize]);
             offset = stop;
         }
         while offset < end {
-            let rel = offset - self.data_offset;
+            let rel = offset - data_offset;
             // The last file that starts at or before rel; a file of no bytes holds none.
-            let after = self.extents.partition_point(|(start, _)| *start <= rel);
+            let after = self
+                .extents
+                .partition_point(|(start, _)| u128::from(*start) <= rel);
             let holder = after
                 .checked_sub(1)
                 .map(|i| &self.extents[i])
-                .filter(|(start, f)| rel < start + f.size);
+                .filter(|(start, f)| rel < u128::from(*start) + u128::from(f.size));
             let Some((start, f)) = holder else {
                 let gap = match self.extents.get(after) {
-                    Some((next, _)) => (end - offset).min(next - rel),
+                    Some((next, _)) => (end - offset).min(u128::from(*next) - rel),
                     None => end - offset,
                 };
                 out.resize(out.len() + gap as usize, 0);
                 offset += gap;
                 continue;
             };
-            let n = (end - offset).min(start + f.size - rel);
-            out.extend_from_slice(&read_file(f, rel - start, n)?);
+            let within = rel - u128::from(*start);
+            let n = (end - offset).min(u128::from(f.size) - within);
+            // Both fit in 64 bits: within is below the file's size, and n no more than the read's.
+            out.extend_from_slice(&read_file(f, within as u64, n as u64)?);
             offset += n;
         }
         Ok(out)

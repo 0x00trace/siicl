@@ -447,3 +447,9 @@ fn a_damaged_frame_keeps_libzstd_message_as_python_words_it() {
         "{err}"
     );
 }
+
+#[test]
+fn the_largest_limit_holds_any_output() {
+    let frame = compress(b"abc");
+    assert_eq!(zbic::decompress(&frame, Some(usize::MAX)).unwrap(), b"abc");
+}
