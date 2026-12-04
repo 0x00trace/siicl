@@ -193,6 +193,23 @@ def test_refuses_a_repeated_directory_before_building_its_paths(tmp_path):
     assert peak < 8 << 20
 
 
+def test_builds_a_directory_path_only_when_it_visits_the_directory(tmp_path):
+    long = "d" * 100_000
+    raw = bytearray(build_nup([(f"{long}/c{i}/f", b"", False) for i in range(400)]))
+    for i in range(400):  # records 2 to 401 are the long directory's children: empty them
+        struct.pack_into("<I", raw, 0x80 + 0x70 + (2 + i) * 0x18 + 0x0C, 0)
+    raw[0x18:0x38] = hashlib.sha256(raw[0x80 : 0x80 + struct.unpack_from("<Q", raw, 0x10)[0]]).digest()
+    p = _write(tmp_path / "bad.nup", raw)
+    tracemalloc.start()
+    try:
+        with pytest.raises(nup.NupError, match="no content's tree"):
+            nup.NupReader(p)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 8 << 20
+
+
 def test_declares_its_own_size(tmp_path):
     p = tmp_path / "small.nup"
     p.write_bytes(build_nup([("romfs/one", b"1", False)]))

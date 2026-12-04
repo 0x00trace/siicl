@@ -184,16 +184,17 @@ def _parse(header: bytes, toc: bytes) -> Nup:
             raise NupError("content refers to a directory that does not exist")
         found: list[tuple[int, NupFile]] = []
         claim(root, content)
-        todo = [(root, "")]
+        todo: list[tuple[int, str | None]] = [(root, None)]  # a directory, and its parent's path
         while todo:
-            dir_index, prefix = todo.pop()
+            dir_index, parent = todo.pop()
+            prefix = "" if parent is None else f"{parent}{dirs[dir_index][0]}/"
             _, first, count = dirs[dir_index]
             if count and first + count > node_count:  # an empty directory's first child is unused
                 raise NupError("directory refers to a node that does not exist")
             for node in nodes[first : first + count]:
                 if node < dir_count:
                     claim(node, content)
-                    todo.append((node, f"{prefix}{dirs[node][0]}/"))
+                    todo.append((node, prefix))  # siblings share their parent's path until visited
                 elif node - dir_count < file_count:
                     if node - dir_count in placed:
                         raise NupError("a file entry is in two places")
