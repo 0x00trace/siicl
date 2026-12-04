@@ -182,7 +182,7 @@ def _parse(header: bytes, toc: bytes) -> Nup:
                 raise NupError("a directory is in the trees of two contents")
             owner[dir_index] = content
             _, first, count = dirs[dir_index]
-            if first + count > node_count:
+            if count and first + count > node_count:  # an empty directory's first child is unused
                 raise NupError("directory refers to a node that does not exist")
             for node in nodes[first : first + count]:
                 if node < dir_count:

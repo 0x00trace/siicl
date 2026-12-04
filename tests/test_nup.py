@@ -157,6 +157,16 @@ def test_rejects_a_file_entry_in_two_places(tmp_path):
         nup.NupReader(p)
 
 
+def test_reads_an_empty_directory_whatever_its_first_child(tmp_path):
+    raw = bytearray(build_nup(FILES))
+    exefs, romfs = 0x80 + 0x70 + 0x18, 0x80 + 0x70 + 2 * 0x18
+    struct.pack_into("<I", raw, exefs + 0x0C, 3)  # exefs takes romfs's file as its third child
+    struct.pack_into("<II", raw, romfs + 0x08, 0xFFFF_FFFF, 0)  # romfs is empty, its first child unused
+    raw[0x18:0x38] = hashlib.sha256(raw[0x80 : 0x80 + struct.unpack_from("<Q", raw, 0x10)[0]]).digest()
+    with nup.NupReader(_write(tmp_path / "empty.nup", raw)) as r:
+        assert [f.path for f in r.files] == ["exefs/main", "exefs/main.npdm", "exefs/data.bin"]
+
+
 def test_declares_its_own_size(tmp_path):
     p = tmp_path / "small.nup"
     p.write_bytes(build_nup([("romfs/one", b"1", False)]))

@@ -90,7 +90,10 @@ def cmd_info(args: argparse.Namespace) -> int:
                     if e.size > args.verify_limit:
                         print(f"  skipped {label}{e.path} ({e.size:,} bytes, over --verify-limit)")
                         continue
-                    r.read(e, max_size=args.verify_limit)
+                    try:
+                        r.read(e, max_size=args.verify_limit)
+                    except nup.NupError as err:
+                        raise nup.NupError(f"{label}{err}") from None
                     checked.add(key)
                     print(f"  {label}{e.path}: hash matches")
     return 0

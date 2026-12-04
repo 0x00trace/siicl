@@ -60,7 +60,7 @@ def test_info_verifies_every_content(tmp_path, capsys):
     raw[bytes(raw).index(b"only in the game")] ^= 0xFF
     src.write_bytes(bytes(raw))
     assert cli.main(["info", str(src), "--verify"]) == 1
-    assert "removed.bin does not match its SHA-256 hash" in capsys.readouterr().err
+    assert "version 0x0: romfs/removed.bin does not match its SHA-256 hash" in capsys.readouterr().err
 
 
 def test_info_verifies_entries_that_share_data_but_decode_it_differently(tmp_path, capsys):
