@@ -195,6 +195,19 @@ def test_the_graphics_supervisor_answers_with_the_handles_its_clients_read():
     assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8)[0] == 0 and not msg.move_handles
 
 
+def test_the_supervisor_boots_the_remote_memory_path():
+    from siicl.services import gfx
+
+    p = process()
+    session = services.Session(gfx.GraphicsSupervisor(p))
+    text, _ = send(p, session, tipc(126))
+    assert text == "gsv IGraphicsSupervisor command 126"
+    assert struct.unpack_from("<II", p.cpu.read(p.main_thread.tls, 16), 8) == (0, 1)
+    text, _ = send(p, session, tipc(120))
+    assert text == "gsv IGraphicsSupervisor command 120"
+    assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
+
+
 def test_the_supervisor_writes_its_queue_header_and_keeps_the_transfer_memories():
     from siicl.kernel import TransferMemory
     from siicl.services import gfx
@@ -398,10 +411,39 @@ def test_the_display_session_accepts_watches_of_display_properties():
 
     p = process()
     session = services.Session(gfx.DisplaySession(p))
-    for command in (269, 265, 267):
+    for command in (269, 265, 267, 271):
         text, _ = send(p, session, tipc(command, b"default\0" + struct.pack("<I", 4)))
         assert text == f"vi2 session command {command} (watch display)('default', id 4)"
         assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
+
+
+def test_the_display_session_hands_out_the_vsync_event_again():
+    from siicl.services import gfx
+
+    p = process()
+    session = services.Session(gfx.DisplaySession(p))
+    _, msg = send(p, session, tipc(31, struct.pack("<I", 0)))
+    event = msg.move_handles[0]
+    text, _ = send(p, session, tipc(261, b"default\0" + struct.pack("<I", 0)))
+    assert text == "vi2 session command 261 (watch vsync)('default', id 0)"
+    assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
+    # The client copies the event back and keeps the handle of the reply, after which it reads the result.
+    text, msg = send(p, session, tipc(32, struct.pack("<I", 0), copy_handles=[event]))
+    assert text == f"vi2 session command 32 (duplicate event)(0) -> handles {msg.move_handles[0]:#x}"
+    assert p.handles.get(msg.move_handles[0]) is p.handles.get(event)
+    assert struct.unpack_from("<II", p.cpu.read(p.main_thread.tls, 20), 12) == (msg.move_handles[0], 0)
+    _, msg = send(p, session, tipc(32, struct.pack("<I", 0), copy_handles=[0x1234]))
+    assert msg.move_handles == [] and struct.unpack_from("<I", msg.data)[0] != 0
+
+
+def test_the_display_session_takes_the_refresh_rate_capability():
+    from siicl.services import gfx
+
+    p = process()
+    session = services.Session(gfx.DisplaySession(p))
+    text, _ = send(p, session, tipc(301, b"default\0" + struct.pack("<QQ", 0, 2)))
+    assert text == "vi2 session command 301 (refresh rate capability)('default', bits 0x0, mask 0x2)"
+    assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
 
 
 def test_the_display_session_takes_the_next_swap_interval():
@@ -608,6 +650,15 @@ def test_hid_accepts_vibration_and_the_mouse_sensor_of_a_controller():
     assert response(msg)[0] == 0 and text.startswith("hid command 213 (SendVibrationValue)")
     text, msg = send(p, session, cmif(3112, struct.pack("<IIQ", 0, 0, 0x51), pid=0))
     assert (response(msg)[0], text) == (0, "hid command 3112 (StartJcms)(0x0)")
+
+
+def test_hid_accepts_the_gyroscope_zero_drift_mode():
+    from siicl.services import hid
+
+    p = process()
+    session = services.Session(hid.Hid(p))
+    text, msg = send(p, session, cmif(79, struct.pack("<IIQ", 0x20003, 2, 0x51), pid=0))
+    assert (response(msg)[0], text) == (0, "hid SetGyroscopeZeroDriftMode(0x20003, 0x2)")
 
 
 def test_hid_accepts_the_setup_of_the_mouse_the_touch_screen_and_a_work_memory():

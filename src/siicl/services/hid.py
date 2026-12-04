@@ -315,6 +315,8 @@ class Hid(Service):
     ActivateXpad = stub(41, "ActivateXpad")
     StartSixAxisSensor = stub(66, "StartSixAxisSensor")
     StopSixAxisSensor = stub(67, "StopSixAxisSensor")
+    # The SixAxisSensorHandle, the mode and the applet resource user id; the client reads only the result.
+    SetGyroscopeZeroDriftMode = stub(79, "SetGyroscopeZeroDriftMode", "II")
 
     @command(100)
     def SetSupportedNpadStyleSet(self, call: Call) -> int:

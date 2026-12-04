@@ -21,6 +21,8 @@ number and by what the sample sends:
 - 111, 423: create a native memory object and bind it to a range of memory (for each window image)
 - 429: create an image in a native memory object; the response carries the image's number
 - 315: the image's number and a u32, after 429
+- 126: no arguments; the response carries a u32. `nn::gsv::BootWithRemoteMemory` sends 120 (no arguments)
+  next when it is 1, and skips 120 otherwise
 """
 
 from __future__ import annotations
@@ -45,6 +47,8 @@ SYNCPOINT_COUNT = 0x100
 SYNCPOINT_VALUES, ACK_SUMMARY, ACK_BITS = 0x40, 0x1000, 0x1100  # in the read-only memory
 REQUEST_SUMMARY, REQUEST_BITS = 0x0, 0x40  # in the read-write memory
 QUEUE_HEADER = (1, 0, SYNCPOINT_COUNT, SYNCPOINT_VALUES, REQUEST_SUMMARY, ACK_SUMMARY, REQUEST_BITS, ACK_BITS)
+
+INVALID_HANDLE = 0xE401  # the kernel's result for a handle its table doesn't hold
 
 # What command 1510 assumes of every window image until siicl knows the formats (see there).
 IMAGE_BYTES_PER_PIXEL = 4
@@ -405,6 +409,21 @@ class GpuMemoryManager(Service):
         self._signal(event)
         return 0
 
+    # From nn::gpu::sdk::CreateSparseRegion: the GPU address space's index, the first and last GPU address
+    # of the region, the log2 of its page size (12 or 16), a byte below 2 (the page table allocation mode),
+    # a byte of the address space's description, a byte below 2 (the sync flag) and the index of the sync
+    # event, which the client waits on after the result. A sparse region reserves addresses with no memory
+    # behind them; siicl has no page tables to allocate, and reads there find nothing mapped.
+    @command(214, "command 214 (create sparse region)")
+    def CreateSparseRegion(self, call: Call) -> int:
+        space, first, last, page_log, mode, kind, sync, event = call.args("IQQB3xB3xB3xB3xI")
+        call.note(
+            f"space {space}, {first:#x}-{last:#x}, pages of {1 << page_log:#x}, mode {mode}, {kind}, "
+            f"sync {sync}, event {event}"
+        )
+        self._signal(event)
+        return 0
+
     def _signal(self, index: int) -> None:
         """Signals the 497 session's event of this index, which the client waits on after the command."""
         event = self.spaces.events.get(index)
@@ -586,6 +605,40 @@ class DisplaySession(Service):
     def WatchDisplay269(self, call: Call) -> int:
         return self._watch(call)
 
+    # Sent by the SDK's `QueryDisplayVrrSupported`.
+    @command(271, "command 271 (watch display)")
+    def WatchDisplay271(self, call: Call) -> int:
+        return self._watch(call)
+
+    # The same arguments, sent by the SDK's `GetDisplayVsyncEvent`: the event of command 31 with the id
+    # is the display's vsync.
+    @command(261, "command 261 (watch vsync)")
+    def WatchVsync(self, call: Call) -> int:
+        return self._watch(call)
+
+    # A u32 (the id of command 261) and a copy of the readable event of command 31 with that id. The
+    # client reads one handle, then the result, and `GetDisplayVsyncEvent` gives the handle to the game
+    # as its vsync event. siicl answers with the same event.
+    @command(32, "command 32 (duplicate event)")
+    def DuplicateEvent(self, call: Call) -> int:
+        call.note(f"{call.arg('I')}")
+        try:
+            readable = self.process.handles.get(call.in_handle(0))
+        except IndexError, KeyError:
+            return INVALID_HANDLE
+        call.move(readable)
+        return 0
+
+    # A display name and two u64s. The SDK's `SetDisplay120HzRefreshRateCapability` sends it with 0 and 2
+    # to turn the capability off, so they look like capability bits and the mask of the bits it changes.
+    # The client reads only the result.
+    @command(301, "command 301 (refresh rate capability)")
+    def RefreshRateCapability(self, call: Call) -> int:
+        name = call.payload[:8].split(b"\0", 1)[0].decode("ascii", "replace")
+        bits, mask = call.args("QQ", 8)
+        call.note(f"{name!r}, bits {bits:#x}, mask {mask:#x}")
+        return 0
+
     # A display name ("default" in the sample) and a u32 (1); the client reads only the result.
     @command(101, "command 101 (open display)")
     def OpenDisplay(self, call: Call) -> int:
@@ -698,6 +751,18 @@ class GraphicsSupervisor(Service):
 
     @command(101, "command 101")
     def Command101(self, call: Call) -> int:
+        return 0
+
+    # No arguments; the client reads a u32 after the result, and sends command 120 next when it is 1.
+    # siicl answers 1 and accepts 120, the path on which `nn::gsv::BootWithRemoteMemory` boots.
+    @command(126, "command 126")
+    def Command126(self, call: Call) -> int:
+        call.push("I", 1)
+        return 0
+
+    # No arguments; the client reads only the result.
+    @command(120, "command 120")
+    def Command120(self, call: Call) -> int:
         return 0
 
     @command(1501, "command 1501 (image context)")

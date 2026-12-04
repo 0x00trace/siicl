@@ -157,3 +157,125 @@ def test_audsmx_u_opens_an_output_stream_whose_data_event_is_signaled():
     text, msg = send(p, stream, cmif(1))
     assert response(msg)[0] == 0
     assert text.endswith("CloseStream")
+
+
+def renderer_parameter(voices=4, effects=2, sinks=1, rate=48000, samples=240):
+    """The renderer parameter the SDK sends: rate, frame, mix buffers, sub-mixes, voices, sinks, effects,
+    performance frames, the voice drop flag and two bytes, splitters, splitter sends, a word, the revision."""
+    return struct.pack("<8IBBBB3I4s", rate, samples, 8, 2, voices, sinks, effects, 0, 1, 0, 0, 0, 2, 8, 0, b"REV@")
+
+
+def test_the_renderer_manager_answers_a_work_buffer_size():
+    p = process()
+    manager = services.Session(audio.AudioRendererManager(p))
+    text, msg = send(p, manager, cmif(1, renderer_parameter()))
+    result, payload, _ = response(msg)
+    size = struct.unpack_from("<Q", payload)[0]
+    assert result == 0 and size > 0 and size % 0x1000 == 0
+    assert text.startswith("aud IAudioRendererManager GetWorkBufferSize(48000 Hz, 240 samples, 4 voices, 2 effects")
+
+
+def open_renderer(p, **kw):
+    manager = services.Session(audio.AudioRendererManager(p))
+    request = renderer_parameter(**kw) + bytes(4) + struct.pack("<QQ", 0x10000, 0x51)
+    text, msg = send(p, manager, cmif(0, request, copy_handles=[0x1234, 0xFFFF8001], pid=0))
+    assert text.startswith("aud IAudioRendererManager OpenAudioRenderer(48000 Hz") and response(msg)[0] == 0
+    return opened(p, msg)
+
+
+def test_a_renderer_reports_its_parameter_and_state():
+    p = process()
+    renderer = open_renderer(p)
+    for command, value in ((0, 48000), (1, 240), (2, 8), (3, 1)):  # stopped at first
+        _, msg = send(p, renderer, cmif(command))
+        assert word(msg) == value
+    send(p, renderer, cmif(5))
+    _, msg = send(p, renderer, cmif(3))
+    assert word(msg) == 0
+    send(p, renderer, cmif(6))
+    _, msg = send(p, renderer, cmif(3))
+    assert word(msg) == 1
+
+
+def test_a_started_renderer_signals_its_event_each_frame():
+    p = process()
+    renderer = open_renderer(p)
+    _, msg = send(p, renderer, cmif(7))
+    event = p.handles.get(msg.copy_handles[0])
+    p.ticks += 19_200_000 // 100  # 10 ms
+    p._run_timers()
+    assert not event.signaled  # not started
+    send(p, renderer, cmif(5))
+    p.ticks += 19_200_000 // 100
+    p._run_timers()
+    assert event.signaled
+
+
+def update_input(pools):
+    """An update's input: the header, a behavior block of 0x20 bytes, then each memory pool's address,
+    size and state."""
+    pool_data = b"".join(struct.pack("<QQI12x", 0x1000 * (i + 1), 0x1000, state) for i, state in enumerate(pools))
+    header = struct.pack("<16I", 0x40564552, 0x20, len(pool_data), *[0] * 12, 0x40 + 0x20 + len(pool_data))
+    return header + bytes(0x20) + pool_data
+
+
+def test_an_update_answers_the_statuses_the_sdk_counts_and_attaches_memory_pools():
+    p = process()
+    renderer = open_renderer(p, voices=4, effects=2, sinks=1)
+    buffers = p.main_thread.stack_top - 0x4000
+    data = update_input([4, 2, 1])  # attach, detach, and a pool the game holds
+    p.cpu.write(buffers, data)
+    out_size = 0x40 + 3 * 0x10 + 4 * 0x10 + 2 * 0x90 + 1 * 0x20 + 0x10 + 0xB0 + 0x10
+    p.cpu.write(buffers + 0x1000, b"\xff" * 0x1000)
+    request = cmif(
+        4,
+        sends=[ipc.Buffer(buffers, len(data), 0)],
+        receives=[ipc.Buffer(buffers + 0x1000, out_size, 0), ipc.Buffer(buffers + 0x2000, 0x100, 0)],
+    )
+    _, msg = send(p, renderer, request)
+    assert response(msg)[0] == 0
+    out = p.cpu.read(buffers + 0x1000, out_size)
+    header = struct.unpack_from("<16I", out)
+    assert header[1:3] == (0xB0, 3 * 0x10) and header[3] == 4 * 0x10 and header[5] == 2 * 0x90
+    assert header[7:9] == (0x20, 0x10) and header[10] == 0x10 and header[15] == out_size
+    states = [struct.unpack_from("<I", out, 0x40 + 0x10 * i)[0] for i in range(3)]
+    assert states == [5, 3, 0]  # attached, detached, untouched
+    assert out[0x40 + 0x30 : out_size - 0x10] == bytes(out_size - 0x10 - 0x70)
+    frames = struct.unpack_from("<Q", out, out_size - 0x10)[0]
+    _, msg = send(p, renderer, request)
+    assert struct.unpack_from("<Q", p.cpu.read(buffers + 0x1000, out_size), out_size - 0x10)[0] == frames + 1
+
+
+def test_the_audio_device_lists_its_output_and_answers_its_volume_and_notification():
+    p = process()
+    device = services.Session(audio.AudioDevice(p))
+    out = p.main_thread.stack_top - 0x1000
+    p.cpu.write(out, b"\xff" * 0x300)
+    text, msg = send(p, device, cmif(14, struct.pack("<I", 0), receives=[ipc.Buffer(out, 0x300, 0)]))
+    assert word(msg) == 1 and text.startswith("aud IAudioDevice ListAudioOutputDeviceName(")
+    assert p.cpu.read(out, 0x300) == audio.AudioDevice.OUTPUT.ljust(0x300, b"\0")
+    _, msg = send(p, device, cmif(17, struct.pack("<Q", 0x51)))
+    event = p.handles.get(msg.copy_handles[0])
+    assert isinstance(event, ReadableEvent) and not event.signaled
+    p.cpu.write(out, audio.AudioDevice.OUTPUT.ljust(0x100, b"\0"))
+    _, msg = send(p, device, cmif(8, statics=[ipc.Buffer(out, 0x100, 0)]))
+    result, payload, _ = response(msg)
+    assert result == 0 and struct.unpack_from("<f", payload)[0] == 1.0
+
+
+def test_a_renderer_keeps_its_voice_drop_parameter():
+    p = process()
+    renderer = open_renderer(p)
+    text, msg = send(p, renderer, cmif(12, struct.pack("<f", 0.5)))
+    assert response(msg)[0] == 0 and text == "aud IAudioRenderer SetVoiceDropParameter(0.5)"
+    _, msg = send(p, renderer, cmif(13))
+    assert struct.unpack_from("<f", response(msg)[1])[0] == 0.5
+
+
+def test_the_codec_sizes_a_decoders_work_buffer_by_its_channels():
+    p = process()
+    codec = services.Session(audio.HardwareAudioCodec(p))
+    _, msg = send(p, codec, cmif(8, struct.pack("<IIII", 48000, 1, 0, 0)))
+    mono = word(msg)
+    _, msg = send(p, codec, cmif(8, struct.pack("<IIII", 48000, 2, 0, 0)))
+    assert 0 < mono < word(msg)

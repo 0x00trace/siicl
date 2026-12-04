@@ -298,6 +298,44 @@ def test_threads_share_a_mutex_and_the_kernel_hands_it_over(tmp_path):
     assert "CreateThread(entry=rtld+" in log and "-> ok, thread 1, handle" in log
 
 
+def test_each_thread_finds_its_handle_in_its_thread_local_region(tmp_path):
+    source = (
+        """
+    mrs x9, tpidrro_el0
+    ldr w21, [x9, #0x110]
+"""
+        + HEAP_SETUP
+        + """
+    adr x1, worker
+    mov x2, x19
+    add x3, x19, #0x10000
+    mov w4, #44
+    mov w5, #-2
+    svc #0x08
+    mov w22, w1
+    str w1, [x19, #16]
+    mov w0, w1
+    svc #0x09
+    add x1, x19, #16
+    mov w2, #1
+    mov x3, #-1
+    svc #0x18
+    ldr w23, [x19]
+    svc #0x07
+
+worker:
+    mrs x9, tpidrro_el0
+    ldr w10, [x9, #0x110]
+    str w10, [x0]
+    svc #0x0a
+"""
+    )
+    p, end, _ = run(tmp_path, source)
+    assert end.reason == "exit", end.message
+    assert p.cpu.x(21) == p.main_thread.handle
+    assert p.cpu.x(22) == p.cpu.x(23) == p.threads[1].handle != 0
+
+
 def test_runs_are_repeatable(tmp_path):
     logs = {run(tmp_path, THREADS)[2] for _ in range(2)}
     assert len(logs) == 1

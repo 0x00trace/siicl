@@ -30,6 +30,7 @@ from siicl.cpu import PAGE, READ, WRITE, Cpu, GuestMemoryError, Stop
 from siicl.npdm import Npdm
 
 TLS_SIZE = 0x200  # each thread's thread-local region; a page holds eight
+TLS_THREAD_HANDLE = 0x110  # where the kernel leaves each thread its own handle, for the SDK's mutexes
 ADDRESS_SPACE_39BIT = 3  # the NPDM's address space type for a 64-bit process with a 39-bit address space
 DEFAULT_STACK_SIZE = 0x100000
 DEFAULT_PRIORITY = 44
@@ -321,6 +322,7 @@ class Process:
             self, entry=entry, arg=arg, stack_top=stack_top, priority=priority, core=core, tls=self.new_tls()
         )
         thread.handle = self.handles.add(thread)
+        self.cpu.write_u32(thread.tls + TLS_THREAD_HANDLE, thread.handle)
         self.threads.append(thread)
         return thread
 
