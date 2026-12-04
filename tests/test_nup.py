@@ -146,6 +146,17 @@ def test_rejects_a_file_entry_that_no_directory_holds(tmp_path):
         nup.NupReader(p)
 
 
+def test_rejects_a_file_entry_in_two_places(tmp_path):
+    raw = bytearray(build_nup(FILES))
+    nodes_off = 0x80 + 0x70 + 3 * 0x18 + len(FILES) * 0x50
+    struct.pack_into("<I", raw, nodes_off + 4 * 4, 4)  # romfs holds main.npdm again, and not data.bin
+    raw[0x18:0x38] = hashlib.sha256(raw[0x80 : 0x80 + struct.unpack_from("<Q", raw, 0x10)[0]]).digest()
+    p = tmp_path / "bad.nup"
+    p.write_bytes(bytes(raw))
+    with pytest.raises(nup.NupError, match="two places"):
+        nup.NupReader(p)
+
+
 def test_declares_its_own_size(tmp_path):
     p = tmp_path / "small.nup"
     p.write_bytes(build_nup([("romfs/one", b"1", False)]))

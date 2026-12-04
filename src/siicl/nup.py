@@ -166,6 +166,7 @@ def _parse(header: bytes, toc: bytes) -> Nup:
         raw_files.append((name_at(noff, nlen), size, offset, stored, digest, compression))
 
     owner: dict[int, int] = {}  # directory record -> the content whose tree holds it
+    placed: set[int] = set()  # file entries found in a tree
 
     def tree(content: int, root: int) -> list[NupFile]:
         """The files under a content's root directory, with paths from that root."""
@@ -187,6 +188,9 @@ def _parse(header: bytes, toc: bytes) -> Nup:
                 if node < dir_count:
                     todo.append((node, f"{prefix}{dirs[node][0]}/"))
                 elif node - dir_count < file_count:
+                    if node - dir_count in placed:
+                        raise NupError("a file entry is in two places")
+                    placed.add(node - dir_count)
                     name, size, offset, stored, digest, comp = raw_files[node - dir_count]
                     found.append((node, NupFile(prefix + name, size, offset, stored, digest, comp)))
                 else:
@@ -194,14 +198,12 @@ def _parse(header: bytes, toc: bytes) -> Nup:
         return [f for _, f in sorted(found, key=lambda x: x[0])]  # in the order of the file entries
 
     contents = []
-    reached = 0
     for i in range(content_count):
         o = CONTENTS_OFFSET + i * CONTENT_RECORD_SIZE
         program_id, root, _exefs, _romfs, version, kind = struct.unpack_from("<QIIIII", toc, o)
         meta_off, meta_size = struct.unpack_from("<QQ", toc, o + 0x20)
         contents.append(NupContent(program_id, version, meta_off, meta_size, tree(i, root), kind))
-        reached += len(contents[-1].files)
-    if reached < file_count:
+    if len(placed) < file_count:
         raise NupError("a file entry is in no content's tree")
 
     return Nup(
