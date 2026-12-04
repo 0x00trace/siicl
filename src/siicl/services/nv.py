@@ -414,7 +414,9 @@ class NvHostTsgGpu(Device):
         super().__init__(process)
         self.channels: list[int] = []  # the fds of the bound channels
         # The channels of a group share its graphics context, macros included: a game can upload its
-        # macros on its 3D channel and call them from a compute channel of the same group.
+        # macros on its 3D channel and call them from a compute channel of the same group. Each channel
+        # has a macro data RAM of its own (see `MacroRam.sharing_code`): a game keeps the state of each
+        # of its queues there, such as where the queue's ring of QMDs has got to.
         self.macro_ram = mme.MacroRam()
         self.timeslice_us = self.TIMESLICE_US
         self.interleave = 0
@@ -671,7 +673,7 @@ class NvHostGpu(Device):
             backend = gpuvk.process_backend(self.process)
             options = {"backend": backend} if backend is not None else {}
             if self.tsg is not None:
-                options["ram"] = self.tsg.macro_ram
+                options["ram"] = self.tsg.macro_ram.sharing_code()
             self.executor = gpu.Executor(self.decoder, self.semaphores, read=read, write=write, **options)
         if self.executor is not None:
             self.executor.read, self.executor.write = read, write

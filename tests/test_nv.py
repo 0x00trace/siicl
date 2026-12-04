@@ -484,8 +484,43 @@ def test_channels_in_a_scheduling_group_share_its_macros(driver):
     submit_words(p, session, fds[2], w(0, gpu.THREE_D))
     channels = [nv.state(p)["fds"][fd] for fd in fds]
     assert channels[1].executor.engine(gpu.THREE_D).state(0x1A08) == 7
-    assert channels[1].executor.ram is channels[0].executor.ram is not channels[2].executor.ram
+    assert channels[1].executor.ram.words is channels[0].executor.ram.words is not channels[2].executor.ram.words
     assert channels[2].executor.ram.starts[5] == 0
+
+
+def test_channels_in_a_scheduling_group_keep_their_own_macro_data(driver):
+    """The channels of a group share its macros but not the macro data RAM: a game keeps the state of
+    each of its queues there, such as where the queue's ring of QMDs has got to."""
+    from siicl import gpu, mme
+    from siicl.gpfifo import INCREASING, NON_INCREASING, header
+    from siicl.mme import LOAD0, OUT_ALU0, OUT_IMM1, ZERO, Out
+    from tests.test_mme import alu, emit_method, inst, program
+
+    p, session = driver
+    memory = gfx.gpu_memory(p)
+    memory.map(1, 0x10_0000_0000, 0x1000, memory.create(0x4800_2000, 0x1000), 0)
+    _, (tsg_fd, _) = open_device(p, session, "/dev/nvhost-tsg-gpu")
+    fds = []
+    for subcontext in range(2):
+        _, (fd, _) = open_device(p, session, "/dev/nvhost-gpu")
+        call_ioctl(p, session, fd, request(3, "H", 26, 0x20), struct.pack("<III", 64, 2, 0) + bytes(20))
+        call_ioctl(p, session, tsg_fd, request(3, "T", 11, 0x18), struct.pack("<iI", fd, subcontext) + bytes(16))
+        fds.append(fd)
+
+    def w(method, *values):
+        return [header(INCREASING, 0, method, len(values)), *values]
+
+    store = program(inst(alu(mme.DWRITE, ZERO, ZERO, LOAD0)))  # data word 0 = the parameter
+    emit = alu(mme.ADD, imm=emit_method(0x1A08))
+    show = program(inst(alu(mme.DREAD, ZERO, ZERO, ZERO), emit, Out(OUT_IMM1, OUT_ALU0)))  # 0x1A08 = word 0
+    words = store + show
+    upload = [*w(0x114, 0), header(NON_INCREASING, 0, 0x118, len(words)), *words]
+    upload += [*w(0x11C, 5), header(NON_INCREASING, 0, 0x120, 2), 0, len(store) // 3]  # slots 5 and 6
+    submit_words(p, session, fds[0], w(0, gpu.THREE_D) + upload + w(mme.CALL_MACRO + 8 * 5, 7))
+    submit_words(p, session, fds[1], w(0, gpu.THREE_D) + w(mme.CALL_MACRO + 8 * 5, 9))
+    for fd, stored in zip(fds, (7, 9), strict=True):
+        submit_words(p, session, fd, w(mme.CALL_MACRO + 8 * 6, 0))
+        assert nv.state(p)["fds"][fd].executor.engine(gpu.THREE_D).state(0x1A08) == stored
 
 
 def test_gpu_memory_writes_across_mappings_or_not_at_all(driver):

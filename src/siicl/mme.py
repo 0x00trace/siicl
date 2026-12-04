@@ -178,6 +178,13 @@ class MacroRam:
         self.slot = 0
         self._decoded: dict[int, Instruction] = {}
 
+    def sharing_code(self) -> MacroRam:
+        """A RAM with this one's instructions and start addresses, which an upload through either
+        changes for both, and with a data RAM and upload pointers of its own."""
+        ram = MacroRam()
+        ram.words, ram.starts, ram._decoded = self.words, self.starts, self._decoded
+        return ram
+
     def load_pointer(self, value: int) -> None:
         self.pointer = value * 3 % len(self.words)
 
