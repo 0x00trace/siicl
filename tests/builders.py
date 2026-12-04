@@ -143,6 +143,7 @@ def build_nup(files, *, title_id=0x0400_0000_0000_1000, metadata=(), version=0x2
         if block:
             out.extend(b"\0" * (meta_off - len(out)))
             out.extend(block)
+    out.extend(b"\0" * (total - len(out)))
     return bytes(out)
 
 

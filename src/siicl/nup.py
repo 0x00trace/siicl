@@ -165,18 +165,21 @@ def _parse(header: bytes, toc: bytes) -> Nup:
         compression = _u32(toc, o + 0x40)
         raw_files.append((name_at(noff, nlen), size, offset, stored, digest, compression))
 
-    def tree(root: int) -> list[NupFile]:
+    owner: dict[int, int] = {}  # directory record -> the content whose tree holds it
+
+    def tree(content: int, root: int) -> list[NupFile]:
         """The files under a content's root directory, with paths from that root."""
         if root >= dir_count:
             raise NupError("content refers to a directory that does not exist")
         found: list[tuple[int, NupFile]] = []
-        seen: set[int] = set()
         todo = [(root, "")]
         while todo:
             dir_index, prefix = todo.pop()
-            if dir_index in seen:
-                raise NupError("directory tree has a cycle")
-            seen.add(dir_index)
+            if dir_index in owner:
+                if owner[dir_index] == content:
+                    raise NupError("directory tree has a cycle")
+                raise NupError("a directory is in the trees of two contents")
+            owner[dir_index] = content
             _, first, count = dirs[dir_index]
             if first + count > node_count:
                 raise NupError("directory refers to a node that does not exist")
@@ -195,7 +198,7 @@ def _parse(header: bytes, toc: bytes) -> Nup:
         o = CONTENTS_OFFSET + i * CONTENT_RECORD_SIZE
         program_id, root, _exefs, _romfs, version, kind = struct.unpack_from("<QIIIII", toc, o)
         meta_off, meta_size = struct.unpack_from("<QQ", toc, o + 0x20)
-        contents.append(NupContent(program_id, version, meta_off, meta_size, tree(root), kind))
+        contents.append(NupContent(program_id, version, meta_off, meta_size, tree(i, root), kind))
 
     return Nup(
         version=header[3],

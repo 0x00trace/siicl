@@ -79,12 +79,18 @@ def cmd_info(args: argparse.Namespace) -> int:
             print(f"  kind {rec.kind} ({rec.description}): {len(rec.data):,} bytes")
         if args.verify:
             print()
-            for e in r.files:
-                if e.size > args.verify_limit:
-                    print(f"  skipped {e.path} ({e.size:,} bytes, over --verify-limit)")
-                    continue
-                r.read(e, max_size=args.verify_limit)
-                print(f"  {e.path}: hash matches")
+            checked = set()  # contents share the stored data of files they have in common
+            for c in i.contents:
+                label = f"version {c.version:#x}: " if len(i.contents) > 1 else ""
+                for e in c.files:
+                    if (e.offset, e.stored_size, e.sha256) in checked:
+                        continue
+                    checked.add((e.offset, e.stored_size, e.sha256))
+                    if e.size > args.verify_limit:
+                        print(f"  skipped {label}{e.path} ({e.size:,} bytes, over --verify-limit)")
+                        continue
+                    r.read(e, max_size=args.verify_limit)
+                    print(f"  {label}{e.path}: hash matches")
     return 0
 
 
@@ -752,7 +758,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     info = sub.add_parser("info", help="list the files and metadata in a NUP container")
     info.add_argument("file")
-    info.add_argument("--verify", action="store_true", help="also check every file against its hash")
+    info.add_argument("--verify", action="store_true", help="also check every file of every content against its hash")
     info.add_argument(
         "--verify-limit",
         type=int,

@@ -126,6 +126,23 @@ def test_rejects_a_content_whose_root_does_not_exist(tmp_path):
         nup.NupReader(p)
 
 
+def test_rejects_a_directory_in_two_contents(tmp_path):
+    raw = bytearray(build_nup(BASE, updates=[(0x0400_0000_0000_1800, 0x20000, UPDATE, [])]))
+    struct.pack_into("<I", raw, 0x80 + 0x70 + 0x08, 0)  # the second content's root is the first's
+    raw[0x18:0x38] = hashlib.sha256(raw[0x80 : 0x80 + struct.unpack_from("<Q", raw, 0x10)[0]]).digest()
+    p = tmp_path / "bad.nup"
+    p.write_bytes(bytes(raw))
+    with pytest.raises(nup.NupError, match="two contents"):
+        nup.NupReader(p)
+
+
+def test_declares_its_own_size(tmp_path):
+    p = tmp_path / "small.nup"
+    p.write_bytes(build_nup([("romfs/one", b"1", False)]))
+    with nup.NupReader(p) as r:
+        assert r.info.file_size == p.stat().st_size
+
+
 def _write(p, raw):
     p.write_bytes(bytes(raw))
     return p
