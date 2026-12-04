@@ -234,6 +234,7 @@ class VideoDecService(Service):
     def Initialize(self, call: Call) -> int:
         size, *values = call.args("Q4I")
         memory = self.process.handles.get(call.in_handle())
+        self.close()  # a decoder initialized again lets go of its first work buffer
         if memory is not None:
             memory.kept = True
         self.memory = memory
@@ -610,8 +611,8 @@ class GpuMemoryManager(Service):
         failed = bytearray(count)
         for i in range(count):
             address, length, kind, handle, offset = SPARSE_MAP_REQUEST.unpack_from(data, i * size)
-            if handle and handle not in memory.handles:  # memory that is gone: the page stays as it was
-                failed[i] = SPARSE_MAP_FAILED
+            if handle and (handle not in memory.handles or offset + length > memory.handles[handle][1]):
+                failed[i] = SPARSE_MAP_FAILED  # memory that is gone, or too small: the pages stay as they were
             elif handle:
                 memory.map(space, address, length, handle, offset)
             else:
@@ -820,8 +821,15 @@ class DisplaySession(Service):
         if index not in watched:  # the display's vsync, at 60 Hz of guest time
             watched.add(index)
             event = self.events.setdefault(1000 + index, Event(f"vi2 event 31/{index}"))
-            self.process.every(1 / VSYNC_HZ, lambda: event.signal(self.process))
+            self.__dict__.setdefault("timers", []).append(
+                self.process.every(1 / VSYNC_HZ, lambda: event.signal(self.process))
+            )
         return self._watch(call)
+
+    def close(self) -> None:
+        for timer in self.__dict__.pop("timers", ()):
+            self.process.stop_timer(timer)
+        self.__dict__.pop("vsyncs", None)
 
     # A u32 (the id of command 261) and a copy of the readable event of command 31 with that id. The
     # client reads one handle, then the result, and `GetDisplayVsyncEvent` gives the handle to the game

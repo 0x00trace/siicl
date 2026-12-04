@@ -429,6 +429,8 @@ class NvHostTsgGpu(Device):
         if not isinstance(channel, NvHostGpu):
             call.note(f"fd {fd} is not a channel")
             return NV_BAD_PARAMETER
+        if channel.tsg is not None and channel.tsg is not self and fd in channel.tsg.channels:
+            channel.tsg.channels.remove(fd)  # a channel is in one group at a time
         if fd not in self.channels:
             self.channels.append(fd)
         channel.tsg = self

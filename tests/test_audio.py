@@ -13,7 +13,7 @@ pytestmark = pytest.mark.usefixtures("cpu_backend")  # each test runs on Unicorn
 
 
 def opened(p, msg):
-    return services.Session(p.handles.get(msg.move_handles[0]).obj)
+    return p.handles.get(msg.move_handles[0])
 
 
 def word(msg):
@@ -223,6 +223,39 @@ def test_a_closed_renderer_stops_its_frame_timer():
     p.ticks += 19_200_000 // 100
     p._run_timers()
     assert not event.signaled
+
+
+def test_a_renderer_with_another_open_session_keeps_its_timer_and_closes_with_the_last():
+    from siicl import svcs
+
+    p = process()
+    timers = len(p.timers)
+    renderer = open_renderer(p)
+    _, msg = send(p, renderer, ipc.build(type=ipc.TYPE_CONTROL, data=struct.pack("<IIII", ipc.CMIF_IN, 0, 2, 0)))
+    clone = msg.move_handles[0]
+    send(p, renderer, ipc.build(type=ipc.TYPE_CLOSE))
+    assert len(p.timers) == timers + 1  # the clone still leads to the renderer
+    p.cpu.set_x(0, clone)
+    svcs.close_handle(p, p.main_thread)  # the clone's last handle, closed with no close message
+    assert len(p.timers) == timers
+
+
+def test_a_renderer_holds_its_work_buffer_until_it_is_closed():
+    from siicl import svcs
+    from siicl.kernel import TransferMemory
+
+    p = process()
+    p.space.map(0x1000_0000, 0x10000, 0, 5, "lent")
+    work = TransferMemory(0x1000_0000, 0x10000, 0)
+    handle = p.handles.add(work)
+    manager = services.Session(audio.AudioRendererManager(p))
+    request = renderer_parameter() + bytes(4) + struct.pack("<QQ", 0x10000, 0x51)
+    renderer = opened(p, send(p, manager, cmif(0, request, copy_handles=[handle, 0xFFFF8001], pid=0))[1])
+    p.cpu.set_x(0, handle)
+    svcs.close_handle(p, p.main_thread)
+    assert p.space.query(0x1000_0000).perm == 0
+    send(p, renderer, ipc.build(type=ipc.TYPE_CLOSE))
+    assert p.space.query(0x1000_0000).perm == svcs.RW
 
 
 def update_input(pools):

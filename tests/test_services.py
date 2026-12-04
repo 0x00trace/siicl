@@ -404,6 +404,18 @@ def test_the_video_decoder_service_takes_its_input_and_signals_its_event():
     assert not work.kept  # closing the game's handle now gives the pages back
 
 
+def test_initializing_a_video_decoder_again_lets_go_of_its_first_work_buffer():
+    from siicl.kernel import TransferMemory
+    from siicl.services import gfx
+
+    p = process()
+    service = services.Session(gfx.VideoDecService(p))
+    first, second = TransferMemory(0x1000_0000, 0x1000, 0), TransferMemory(0x1000_1000, 0x1000, 0)
+    for work in (first, second):
+        send(p, service, tipc(201, struct.pack("<Q4I", 0x1000, 3, 3, 3, 1), copy_handles=[p.handles.add(work)]))
+    assert not first.kept and second.kept
+
+
 def test_session_202_signals_a_sync_point_request_and_cancels_it():
     from siicl.kernel import ReadableEvent
     from siicl.services import gfx, nv
@@ -577,6 +589,8 @@ def test_the_vsync_event_is_signaled_at_each_vsync():
     p.ticks += 19_200_000 // 60 + 1  # one display frame at 60 Hz
     p._run_timers()
     assert event.signaled
+    send(p, session, ipc.build(type=ipc.TYPE_TIPC_CLOSE))
+    assert p.timers == []
 
 
 def test_the_display_session_takes_the_refresh_rate_capability():

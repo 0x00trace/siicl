@@ -720,9 +720,9 @@ def test_a_timer_wakes_a_waiting_thread_before_its_timeout(tmp_path):
     assert end.reason == "exit" and p.cpu.x(20) == 0  # signaled, not timed out
 
 
-def test_a_timer_due_with_a_timeout_runs_first_while_another_thread_runs(tmp_path):
-    """Another thread keeps running, so time moves in its slices: a timer due by the end of the slice
-    in which a wait times out runs first, and what it signals ends the wait."""
+def _wait_while_another_thread_runs(tmp_path, timers):
+    """The main thread waits up to 1 ms for an event while another thread keeps running, so time moves in
+    that thread's slices. timers(p, event) sets the timers. Returns the wait's result."""
     from siicl.kernel import Event
 
     def build(source):
@@ -755,17 +755,39 @@ def test_a_timer_due_with_a_timeout_runs_first_while_another_thread_runs(tmp_pat
     spin:
         b spin
         """
-    )  # waits up to 1 ms
+    )
     assert p.handles.add(event.readable) == handle
-
-    def tick():  # signals the event once the wait's time is up, as a timer due then would
-        t = p.main_thread
-        if t.state == "waiting" and t.deadline is not None and p.ticks >= t.deadline:
-            event.signal(p)
-
-    p.every(1e-9, tick)
+    timers(p, event)
     end = p.run(io.StringIO(), max_seconds=1.0)
-    assert end.reason == "exit" and p.cpu.x(20) == 0
+    assert end.reason == "exit"
+    return p.cpu.x(20)
+
+
+def test_a_timer_due_before_a_waits_timeout_ends_the_wait_while_another_thread_runs(tmp_path):
+    def timers(p, event):
+        def tick():  # due every tick, so due before the wait's deadline: it signals once the time is up
+            t = p.main_thread
+            if t.state == "waiting" and t.deadline is not None and p.ticks >= t.deadline:
+                event.signal(p)
+
+        p.every(1e-9, tick)
+
+    assert _wait_while_another_thread_runs(tmp_path, timers) == 0
+
+
+def test_a_timer_due_after_a_waits_timeout_comes_too_late_while_another_thread_runs(tmp_path):
+    def timers(p, event):
+        late = []
+
+        def arm():  # once the main thread waits, a timer due one tick after its deadline signals the event
+            t = p.main_thread
+            if not late and t.state == "waiting" and t.deadline is not None:
+                late.append(p.every(1, lambda: event.signal(p)))
+                late[0][0] = t.deadline + 1
+
+        p.every(1e-9, arm)
+
+    assert _wait_while_another_thread_runs(tmp_path, timers) == svcs.TIMED_OUT
 
 
 def test_waiting_for_what_no_timer_signals_is_still_a_deadlock(tmp_path):

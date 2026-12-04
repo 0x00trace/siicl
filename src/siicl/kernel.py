@@ -233,6 +233,9 @@ class HandleTable:
         self.get(handle)
         del self._slots[handle & 0x7FFF]
 
+    def objects(self) -> list[object]:
+        return [obj for _, obj in self._slots.values()]
+
 
 class Process:
     def __init__(
@@ -449,6 +452,27 @@ class Process:
     def stop_timer(self, timer: list) -> None:
         self.timers[:] = [t for t in self.timers if t is not timer]
 
+    def _catch_up(self) -> None:
+        """Runs the timers and times out the waits that fell due by now, in the order they fell due: a
+        timer due before a wait's deadline may end the wait, and one due after it comes too late."""
+        from siicl import svcs  # here, because siicl.svcs imports this module
+
+        while True:
+            timer = min((t for t in self.timers if t[0] <= self.ticks), key=lambda t: t[0], default=None)
+            late = [t for t in self.threads if t.state == "waiting" and t.deadline is not None]
+            late = [t for t in late if t.deadline <= self.ticks]
+            deadline = min((t.deadline for t in late), default=None)
+            if timer is None and deadline is None:
+                return
+            if timer is not None and (deadline is None or timer[0] <= deadline):
+                due, period, callback = timer
+                timer[0] = due + period * ((self.ticks - due) // period + 1)  # once, however far behind
+                callback()
+            else:
+                for t in late:
+                    if t.deadline == deadline:
+                        svcs.time_out(self, t)
+
     def _run_timers(self) -> None:
         # A timer that fell behind (when time jumped to a thread's deadline) runs once, not once per period.
         for timer in self.timers:
@@ -512,12 +536,10 @@ class Process:
                     if not self.timers or self.ticks >= idle_from + max(timer[1] for timer in self.timers):
                         return End("deadlock", "every thread is waiting, and none has a timeout")
                     self.ticks = max(self.ticks, min(timer[0] for timer in self.timers))
-                    self._run_timers()
+                    self._catch_up()
                     continue
-                # A timer due first runs first: what it signals may end a wait before the wait times out.
                 self.ticks = max(self.ticks, min(deadlines + [timer[0] for timer in self.timers]))
-                self._run_timers()
-                self._time_out()
+                self._catch_up()
                 continue
             idle_from = None
             self.switch_to(thread)
@@ -545,8 +567,7 @@ class Process:
             else:
                 return End("crash", f"the game crashed: {stop.describe()}", thread, stop)
             thread.context = self.cpu.save_context()
-            self._run_timers()  # first, as when every thread waits: a timer due by now may end a wait
-            self._time_out()
+            self._catch_up()
 
     # Logs
 

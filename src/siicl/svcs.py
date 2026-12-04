@@ -477,6 +477,10 @@ def close_handle(p: Process, t: Thread) -> str:
         p.handles.close(handle)
     except KeyError:
         return f"(handle={handle:#x})" + _result(p, INVALID_HANDLE)
+    if isinstance(obj, services.Session) and obj not in p.handles.objects():  # its last handle
+        from siicl.services.base import close_session
+
+        close_session(p, obj)
     if isinstance(obj, TransferMemory):
         obj.closed = True
         if not obj.kept:  # the lent pages come back; a service that holds them gives them back later

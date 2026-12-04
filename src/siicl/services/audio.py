@@ -5,7 +5,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 
-from siicl.kernel import Event
+from siicl.kernel import Event, TransferMemory
 from siicl.services.base import Call, Service, command, service, stub
 
 
@@ -142,7 +142,16 @@ class AudioRendererManager(Service):
         parameter = RendererParameter.parse(call.payload[: RendererParameter.SIZE])
         size, applet_resource_user = call.args("QQ", 0x38)
         call.note(f"{parameter}, work buffer {size:#x}, applet resource user {applet_resource_user:#x}")
-        call.push_object(AudioRenderer(self.process, parameter))
+        renderer = AudioRenderer(self.process, parameter)
+        try:
+            renderer.memory = self.process.handles.get(call.in_handle(0))
+        except IndexError, KeyError:
+            pass
+        if isinstance(renderer.memory, TransferMemory):  # the renderer holds it until it is closed
+            renderer.memory.kept = True
+        else:
+            renderer.memory = None
+        call.push_object(renderer)
         return 0
 
     # The renderer's parameter; the answer is the size of the work buffer, a u64.
@@ -190,9 +199,13 @@ class AudioRenderer(Service):
         self.time_limit = 100
         self.voice_drop = 1.0
         self.timer = process.every(parameter.sample_count / parameter.sample_rate, self._frame)
+        self.memory = None  # the work buffer
 
     def close(self) -> None:
         self.process.stop_timer(self.timer)
+        if self.memory is not None:
+            self.memory.release(self.process)
+            self.memory = None
 
     def _frame(self) -> None:
         if self.state == RENDERER_STARTED:

@@ -92,12 +92,33 @@ class Session:
         self.obj = obj
         self.domain: dict[int, Service] | None = None
         self.next_id = 1
+        self.closed = False
+
+    def objects(self) -> list[Service]:
+        return [self.obj, *(self.domain or {}).values()]
 
     def add(self, obj: Service) -> int:
         object_id = self.next_id
         self.next_id += 1
         self.domain[object_id] = obj
         return object_id
+
+
+def close_session(p: Process, session: Session) -> None:
+    """The client closed a session, by a close message or by closing its last handle: each object it
+    leads to lets go of what it holds, unless another open session (a clone, or a copy from a domain)
+    still leads to it."""
+    if session.closed:
+        return
+    session.closed = True
+    for obj in session.objects():
+        _close_unless_held(p, obj)
+
+
+def _close_unless_held(p: Process, obj: Service) -> None:
+    sessions = [s for s in p.handles.objects() if isinstance(s, Session) and not s.closed]
+    if not any(obj is held for s in sessions for held in s.objects()):
+        obj.close()
 
 
 class Call:
@@ -198,8 +219,7 @@ def handle_request(p: Process, t: Thread, session: Session, address: int, size: 
             result, bytes(call.out), copy_handles=call.copy_handles, move_handles=call.move_handles
         )
     elif msg.type in (ipc.TYPE_CLOSE, ipc.TYPE_TIPC_CLOSE):
-        for obj in [session.obj, *(session.domain or {}).values()]:
-            obj.close()
+        close_session(p, session)
         return f"{session.obj.name} close"
     elif msg.type in (ipc.TYPE_CONTROL, ipc.TYPE_CONTROL_WITH_CONTEXT):
         text, response = _control(p, t, session, msg)
@@ -211,7 +231,7 @@ def handle_request(p: Process, t: Thread, session: Session, address: int, size: 
                 raise Unimplemented(f"a request for object {req.object_id}, which the domain does not have")
             if req.domain_command == ipc.DOMAIN_CLOSE:
                 del session.domain[req.object_id]
-                target.close()
+                _close_unless_held(p, target)
                 response = ipc.build_cmif_response(0, domain_objects=[])
                 p.cpu.write(address, response)
                 return f"{target.name} close object {req.object_id}"

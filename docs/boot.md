@@ -94,7 +94,9 @@ Time is virtual. The system counter runs at 19.2 MHz, as on the console. It adva
 - by 0.4 nanoseconds for each instruction of a full 200,000-instruction turn, so 80 microseconds a turn. The figure estimates the console's speed (cores of about 1 GHz that finish two to three instructions per cycle) and is not measured. Work that the console spreads over several cores still takes its turns on the one CPU, so a game's CPU-bound loading takes more guest time than it takes on the console
 - by one microsecond for each SVC
 - by one tick for each read of the counter, so two reads never return the same value (on Unicorn a read is also an SVC, so it costs the microsecond too)
-- to the next timeout, when every thread is waiting
+- to the next timeout or timer, when every thread is waiting. Timers stand for the console's periodic sources, such as the audio renderer's frames and the display's vsync. When every thread waits with no timeout, time goes on until each timer has run once; if none wakes a thread, the boot ends in a deadlock
+
+After each turn, the timers and the timeouts that fell due during it run in the order they fell due, so a timer that signals before a wait's deadline ends the wait, and one after it comes too late.
 
 A thread that is switched out between an exclusive load and its exclusive store keeps its exclusive monitor, which the console's kernel would clear. Games rarely use exclusive loads and stores (the LSE atomics replace them), so siicl does not handle this yet.
 
@@ -115,7 +117,7 @@ GetInfo reports 9 GiB as the process's total memory. siicl chose this value. An 
 
 ## IPC and services
 
-siicl answers the game's service requests itself, in Python (`siicl.services`). `siicl.ipc` reads and writes the messages: the HIPC layout, with CMIF inside for most services and TIPC for the service manager. The game connects to the "sm:" port, asks the service manager for services by name, and sends requests on the sessions it gets back. A session can become a domain, which holds several objects by ID. The control commands (converting to a domain, cloning a session, the pointer buffer size) are handled too.
+siicl answers the game's service requests itself, in Python (`siicl.services`). `siicl.ipc` reads and writes the messages: the HIPC layout, with CMIF inside for most services and TIPC for the service manager. The game connects to the "sm:" port, asks the service manager for services by name, and sends requests on the sessions it gets back. A session can become a domain, which holds several objects by ID. The control commands (converting to a domain, cloning a session, the pointer buffer size) are handled too. When the game closes a session, by a close message or by closing its last handle, or closes a domain object, each object it led to lets go of what it holds (a timer, lent transfer memory, a watch on sync points), unless another open session, such as a clone, still leads to it.
 
 The service manager does not check the NPDM's list of services. The sample uses services the list does not name, such as "bsd:s", and stops if the service manager refuses them. The list also does not name the graphics services the SDK uses.
 

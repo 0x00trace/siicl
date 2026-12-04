@@ -300,6 +300,11 @@ def test_sparse_map_requests_put_memory_behind_a_sparse_region_and_take_it_away(
     )
     send(p, manager, request)
     assert p.cpu.read(results, 1) != b"\0" and memory.cpu_address(1, 0x81_0000_0010) == 0x105_0000_1010
+    # So does one that runs past the end of the memory: two pages from its last.
+    p.cpu.write(buffer, struct.pack("<QQBBBBIIIQ", 0x81_0000_0000, 0x2000, 0, 1, 0, 6, 0, handle, 0, 0x3000))
+    p.cpu.write(results, b"\0")
+    send(p, manager, request)
+    assert p.cpu.read(results, 1) != b"\0" and memory.cpu_address(1, 0x81_0000_0010) == 0x105_0000_1010
 
 
 def test_gpu_memory_kind_change_answers_the_incompressible_kind_and_signals():
@@ -600,6 +605,9 @@ def test_a_channel_bound_to_another_group_uses_that_groups_macros(driver):
     submit_words(p, session, channels[0], bind)
     assert moved.executor.ram.words is other.executor.ram.words
     assert moved.executor.engine(gpu.THREE_D).state(0x1A08) == 5
+    # Bound straight to the first group again, it is no longer the second's to unbind.
+    call_ioctl(p, session, groups[0], request(1, "T", 1, 4), struct.pack("<i", channels[0]))
+    assert channels[0] not in fds[groups[1]].channels
 
 
 def test_gpu_memory_writes_across_mappings_or_not_at_all(driver):
