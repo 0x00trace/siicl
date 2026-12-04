@@ -15,7 +15,7 @@ import struct
 from collections.abc import Callable
 from typing import ClassVar
 
-from siicl import gpfifo, gpu, gpuvk
+from siicl import gpfifo, gpu, gpuvk, mme
 from siicl.kernel import Event, Unimplemented
 from siicl.services.base import Call, Service, command, stub
 
@@ -198,8 +198,11 @@ CHARACTERISTICS = dict(
     # GPU address and aborts; bits 40..43 enable the 2D, 3D, Compute and I2M engine classes in NvRmGpu's
     # class list. Bit 34 (SUPPORT_MAPPING_MODIFY) lets NvRmGpu change the memory kind of a mapping: without
     # it NVN can't initialize a texture in a compressible pool whose kind isn't the device's default (a
-    # render target), and the texture's GPU address stays 0.
-    flags=0x55 | (1 << 8) | (1 << 26) | (1 << 34) | (0xF << 40),
+    # render target), and the texture's GPU address stays 0. Bit 22 (SUPPORT_TSG_SUBCONTEXTS) makes
+    # NvRmGpu read max_subctx_count; see there. Bit 35 (SUPPORT_REMAP) gives NvRmGpu's device information
+    # a batch of 256 remap operations: without it the batch is 0, and NVN's nvnMemoryPoolMapVirtual maps
+    # nothing, so a virtual pool (a sparse region) never has memory behind it.
+    flags=0x55 | (1 << 8) | (1 << 22) | (1 << 26) | (1 << 34) | (1 << 35) | (0xF << 40),
     twod_class=0x902D,
     threed_class=0xC797,  # AMPERE_B
     compute_class=0xC7C0,  # AMPERE_COMPUTE_B
@@ -213,6 +216,11 @@ CHARACTERISTICS = dict(
     max_gpc_count=1,
     rop_l2_en_mask=0x21D70,
     chipname=b"ga10f",
+    # At 0xB4: the subcontexts (VEIDs) of a timeslice group, which NvRmGpu reads when bit 22 of the flags
+    # is set. Without it a group has one subcontext, and NVN can make one compute queue: the
+    # initialization of the next fails, and a game that ignores the failure submits to a queue that was
+    # never set up. Ampere GPUs have 64.
+    max_subctx_count=64,
 )
 CHARACTERISTICS_SIZE = 0xD0
 
@@ -220,7 +228,7 @@ CHARACTERISTICS_SIZE = 0xD0
 def characteristics() -> bytes:
     c = CHARACTERISTICS
     raw = struct.pack(
-        "<IIIIQQIIIIIIIIIIIIQIIIIII9hxxIIIIIIII8sQ",
+        "<IIIIQQIIIIIIIIIIIIQIIIIII9hxxIIIIIIII8sQI",
         c["arch"], c["impl"], c["rev"], c["num_gpc"],
         c["l2_cache_size"], c["video_memory_size"],
         c["num_tpc_per_gpc"], c["bus_type"], c["big_page_size"], c["compression_page_size"],
@@ -232,7 +240,7 @@ def characteristics() -> bytes:
         *c["interface_levels"],
         c["max_fbps_count"], 0, c["max_ltc_per_fbp"], c["max_lts_per_ltc"], 0, c["max_gpc_count"],
         c["rop_l2_en_mask"], 0,
-        c["chipname"], 0,
+        c["chipname"], 0, c["max_subctx_count"],
     )  # fmt: skip
     assert len(raw) <= CHARACTERISTICS_SIZE
     return raw.ljust(CHARACTERISTICS_SIZE, b"\0")
@@ -407,6 +415,11 @@ class NvHostTsgGpu(Device):
     def __init__(self, process) -> None:
         super().__init__(process)
         self.channels: list[int] = []  # the fds of the bound channels
+        # The channels of a group share its graphics context, macros included: a game can upload its
+        # macros on its 3D channel and call them from a compute channel of the same group. Each channel
+        # has a macro data RAM of its own (see `MacroRam.sharing_code`): a game keeps the state of each
+        # of its queues there, such as where the queue's ring of QMDs has got to.
+        self.macro_ram = mme.MacroRam()
         self.timeslice_us = self.TIMESLICE_US
         self.interleave = 0
         self.l2_max_ways = 0
@@ -416,9 +429,13 @@ class NvHostTsgGpu(Device):
         if not isinstance(channel, NvHostGpu):
             call.note(f"fd {fd} is not a channel")
             return NV_BAD_PARAMETER
+        if channel.tsg is not None and channel.tsg is not self and fd in channel.tsg.channels:
+            channel.tsg.channels.remove(fd)  # a channel is in one group at a time
         if fd not in self.channels:
             self.channels.append(fd)
         channel.tsg = self
+        if channel.executor is not None and channel.executor.ram.words is not self.macro_ram.words:
+            channel.executor.use_macros(self.macro_ram.sharing_code())  # from another group, or none
         if subcontext is not None:
             channel.subcontext = subcontext
         call.note(f"channel fd {fd}" + ("" if subcontext is None else f", subcontext {subcontext}"))
@@ -439,6 +456,8 @@ class NvHostTsgGpu(Device):
         channel = device_at(self.process, fd)
         if isinstance(channel, NvHostGpu):
             channel.tsg = None
+            if channel.executor is not None:  # macros of its own from now on
+                channel.executor.use_macros(mme.MacroRam())
         call.note(f"channel fd {fd}")
         return NV_OK, data, None
 
@@ -661,6 +680,8 @@ class NvHostGpu(Device):
         if self.executor is None and getattr(self.process, "gpu", "null") != "off":
             backend = gpuvk.process_backend(self.process)
             options = {"backend": backend} if backend is not None else {}
+            if self.tsg is not None:
+                options["ram"] = self.tsg.macro_ram.sharing_code()
             self.executor = gpu.Executor(self.decoder, self.semaphores, read=read, write=write, **options)
         if self.executor is not None:
             self.executor.read, self.executor.write = read, write

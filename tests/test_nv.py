@@ -70,8 +70,12 @@ def test_characteristics_describe_the_switch_2_gpu(driver):
     assert flags & (1 << 8)  # SUPPORT_TSG enables timeslice groups
     assert flags & (1 << 26)  # SUPPORT_SYNCPOINT_ADDRESS makes NvRmGpu ask for the syncpoint shim
     assert flags & (1 << 34)  # SUPPORT_MAPPING_MODIFY lets NVN give a render target its memory kind
+    assert flags & (1 << 35)  # SUPPORT_REMAP: without it NVN's virtual memory pools never get memory
     assert (flags >> 40) & 0xF == 0xF  # 2D, 3D, Compute and I2M engine classes enabled
     assert struct.unpack_from("<IIII", out2, 0x58)[1:] == (0xC797, 0xC7C0, 0xC76F)
+    # SUPPORT_TSG_SUBCONTEXTS and the subcontexts a group has: NvRmGpu gives a group one subcontext
+    # without them, and NVN then can't make more than one compute queue.
+    assert flags & (1 << 22) and struct.unpack_from("<I", out2, 0xB4)[0] >= 4
 
 
 def test_gpu_time_is_the_guest_time_in_nanoseconds(driver):
@@ -227,6 +231,80 @@ def test_gpu_memory_unmap_and_destroy_remove_mappings_and_signal():
     assert sync.signaled
     assert memory.cpu_address(1, 0x105_0000_0010) is None
     assert handle not in memory.handles
+
+
+def test_a_sparse_region_maps_nothing_and_signals_its_sync_event():
+    p = process()
+    spaces = gfx.Session497(p)
+    _, msg = send(p, services.Session(spaces), tipc(12, struct.pack("<I", 3)))
+    sync = p.handles.get(msg.move_handles[0])
+    manager = services.Session(gfx.GpuMemoryManager(p, spaces))
+    # The client leaves the padding after each byte as it found it, so the test fills it with junk.
+    arguments = struct.pack(
+        "<IQQB3sB3sB3sB3sI", 1, 0x81_0000_0000, 0x81_000F_FFFF, 12, b"abc", 1, b"def", 0, b"ghi", 1, b"jkl", 3
+    )
+    text, _ = send(p, manager, tipc(214, arguments))
+    assert text == (
+        "gsv GPU memory command 214 (create sparse region)"
+        "(space 1, 0x8100000000-0x81000fffff, pages of 0x1000, mode 1, 0, sync 1, event 3)"
+    )
+    assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
+    assert sync.signaled
+    assert gfx.gpu_memory(p).cpu_address(1, 0x81_0000_0000) is None
+
+
+def test_sparse_map_requests_put_memory_behind_a_sparse_region_and_take_it_away():
+    p = process()
+    tls = p.main_thread.tls
+    spaces = gfx.Session497(p)
+    _, msg = send(p, services.Session(spaces), tipc(12, struct.pack("<I", 2)))
+    sync = p.handles.get(msg.move_handles[0])
+    manager = services.Session(gfx.GpuMemoryManager(p, spaces))
+    send(p, manager, tipc(101, struct.pack("<QQ", 0x105_0000_0000, 0x105_0000_3FFF) + bytes(8)))
+    handle = struct.unpack_from("<I", p.cpu.read(tls, 16), 12)[0]
+    send(p, manager, tipc(214, struct.pack("<IQQB3xB3xB3xB3xI", 1, 0x81_0000_0000, 0x81_000F_FFFF, 12, 1, 0, 1, 2)))
+    assert gfx.gpu_memory(p).cpu_address(1, 0x81_0000_0000) is None
+    sync.event.clear()
+
+    # Two requests: map two pages of the memory from its second page, then unmap the second of them. The
+    # client fills the bytes and words siicl doesn't read; the test puts junk there.
+    requests = struct.pack("<QQBBBBIIIQ", 0x81_0000_0000, 0x2000, 0, 1, 0, 6, 0xAAAA, handle, 0xBBBB, 0x1000)
+    requests += struct.pack("<QQBBBBIIIQ", 0x81_0000_1000, 0x1000, 0, 1, 0, 6, 0xAAAA, 0, 0xBBBB, 0)
+    buffer, results = tls + 0x400, tls + 0x500
+    p.cpu.write(buffer, requests)
+    p.cpu.write(results, b"\xff\xff")
+    request = tipc(
+        216,
+        struct.pack("<QIQB3xI", 1, 1, 0x28, 1, 2),
+        sends=[ipc.Buffer(buffer, len(requests), 0)],
+        receives=[ipc.Buffer(results, 2, 0)],
+    )
+    text, _ = send(p, manager, request)
+    assert "0x8100000000+0x2000 to handle 1 + 0x1000, kind 6" in text
+    assert struct.unpack_from("<IQ", p.cpu.read(tls, 20), 8) == (0, 2)
+    assert p.cpu.read(results, 2) == b"\0\0"
+    memory = gfx.gpu_memory(p)
+    assert memory.cpu_address(1, 0x81_0000_0010) == 0x105_0000_1010
+    assert memory.cpu_address(1, 0x81_0000_1010) is None
+    assert sync.signaled
+
+    # A request naming memory that is gone fails, and leaves the page as it was.
+    gone = memory.create(0x106_0000_0000, 0x1000)
+    memory.destroy(gone)
+    p.cpu.write(buffer, struct.pack("<QQBBBBIIIQ", 0x81_0000_0000, 0x1000, 0, 1, 0, 6, 0, gone, 0, 0))
+    request = tipc(
+        216,
+        struct.pack("<QIQB3xI", 1, 1, 0x28, 1, 2),
+        sends=[ipc.Buffer(buffer, 0x28, 0)],
+        receives=[ipc.Buffer(results, 1, 0)],
+    )
+    send(p, manager, request)
+    assert p.cpu.read(results, 1) != b"\0" and memory.cpu_address(1, 0x81_0000_0010) == 0x105_0000_1010
+    # So does one that runs past the end of the memory: two pages from its last.
+    p.cpu.write(buffer, struct.pack("<QQBBBBIIIQ", 0x81_0000_0000, 0x2000, 0, 1, 0, 6, 0, handle, 0, 0x3000))
+    p.cpu.write(results, b"\0")
+    send(p, manager, request)
+    assert p.cpu.read(results, 1) != b"\0" and memory.cpu_address(1, 0x81_0000_0010) == 0x105_0000_1010
 
 
 def test_gpu_memory_kind_change_answers_the_incompressible_kind_and_signals():
@@ -411,6 +489,125 @@ def test_a_submit_writes_the_semaphores_its_work_releases(driver):
     text, _ = send(p, session, msg)
     assert struct.unpack("<I", p.cpu.read(0x4800_2800, 4))[0] == 2
     assert "releases 3D 0x1000000800 <- 0x2, host 0x1000002000 <- 0x1 (not mapped)" in text
+
+
+def submit_words(p, session, fd, words):
+    """Submit one pushbuffer entry of words, which the test keeps at GPU 0x10_0000_0000."""
+    from siicl.gpfifo import Entry
+
+    p.cpu.write(0x4800_2000, struct.pack(f"<{len(words)}I", *words))
+    entries = Entry(0x10_0000_0000, len(words), False, False).pack().to_bytes(8, "little")
+    arg = struct.pack("<QIIII", 0, 1, 0x6, 0, 0)
+    p.cpu.write(0x4800_0000, arg)
+    p.cpu.write(0x4800_0100, entries)
+    msg = ipc.build(
+        type=4,
+        data=struct.pack("<IIII", ipc.CMIF_IN, 0, 11, 0) + struct.pack("<II", fd, request(3, "H", 27, 0x18)),
+        statics=[ipc.Buffer(0x4800_0000, len(arg), 0), ipc.Buffer(0x4800_0100, len(entries), 1)],
+        receive_list=[ipc.Buffer(0x4800_1000, 0x18)],
+    )
+    return send(p, session, msg)[0]
+
+
+def test_channels_in_a_scheduling_group_share_its_macros(driver):
+    from siicl import gpu, mme
+    from siicl.gpfifo import INCREASING, NON_INCREASING, header
+    from siicl.mme import LOAD0, OUT_ALU0, OUT_IMM1, ZERO, Out
+    from tests.test_mme import alu, emit_method, inst, program
+
+    p, session = driver
+    memory = gfx.gpu_memory(p)
+    memory.map(1, 0x10_0000_0000, 0x1000, memory.create(0x4800_2000, 0x1000), 0)
+    _, (tsg_fd, _) = open_device(p, session, "/dev/nvhost-tsg-gpu")
+    fds = []
+    for _ in range(3):
+        _, (fd, _) = open_device(p, session, "/dev/nvhost-gpu")
+        call_ioctl(p, session, fd, request(3, "H", 26, 0x20), struct.pack("<III", 64, 2, 0) + bytes(20))
+        fds.append(fd)
+    for fd in fds[:2]:  # the third channel stays out of the group
+        call_ioctl(p, session, tsg_fd, request(3, "T", 11, 0x18), struct.pack("<iI", fd, 0) + bytes(16))
+
+    def w(method, *values):
+        return [header(INCREASING, 0, method, len(values)), *values]
+
+    # A macro that writes its parameter to 0x1A08. One channel uploads it, the other calls it.
+    emit = alu(mme.ADD, imm=emit_method(0x1A08))
+    macro = program(inst(alu(mme.ADD, ZERO, ZERO, LOAD0), emit, Out(OUT_IMM1, OUT_ALU0)))
+    upload = [*w(0x114, 0), header(NON_INCREASING, 0, 0x118, len(macro)), *macro, *w(0x11C, 5), *w(0x120, 0)]
+    submit_words(p, session, fds[0], w(0, gpu.THREE_D) + upload)
+    submit_words(p, session, fds[1], w(0, gpu.THREE_D) + w(mme.CALL_MACRO + 8 * 5, 7))
+    submit_words(p, session, fds[2], w(0, gpu.THREE_D))
+    channels = [nv.state(p)["fds"][fd] for fd in fds]
+    assert channels[1].executor.engine(gpu.THREE_D).state(0x1A08) == 7
+    assert channels[1].executor.ram.words is channels[0].executor.ram.words is not channels[2].executor.ram.words
+    assert channels[2].executor.ram.starts[5] == 0
+
+
+def test_channels_in_a_scheduling_group_keep_their_own_macro_data(driver):
+    """The channels of a group share its macros but not the macro data RAM: a game keeps the state of
+    each of its queues there, such as where the queue's ring of QMDs has got to."""
+    from siicl import gpu, mme
+    from siicl.gpfifo import INCREASING, NON_INCREASING, header
+    from siicl.mme import LOAD0, OUT_ALU0, OUT_IMM1, ZERO, Out
+    from tests.test_mme import alu, emit_method, inst, program
+
+    p, session = driver
+    memory = gfx.gpu_memory(p)
+    memory.map(1, 0x10_0000_0000, 0x1000, memory.create(0x4800_2000, 0x1000), 0)
+    _, (tsg_fd, _) = open_device(p, session, "/dev/nvhost-tsg-gpu")
+    fds = []
+    for subcontext in range(2):
+        _, (fd, _) = open_device(p, session, "/dev/nvhost-gpu")
+        call_ioctl(p, session, fd, request(3, "H", 26, 0x20), struct.pack("<III", 64, 2, 0) + bytes(20))
+        call_ioctl(p, session, tsg_fd, request(3, "T", 11, 0x18), struct.pack("<iI", fd, subcontext) + bytes(16))
+        fds.append(fd)
+
+    def w(method, *values):
+        return [header(INCREASING, 0, method, len(values)), *values]
+
+    store = program(inst(alu(mme.DWRITE, ZERO, ZERO, LOAD0)))  # data word 0 = the parameter
+    emit = alu(mme.ADD, imm=emit_method(0x1A08))
+    show = program(inst(alu(mme.DREAD, ZERO, ZERO, ZERO), emit, Out(OUT_IMM1, OUT_ALU0)))  # 0x1A08 = word 0
+    words = store + show
+    upload = [*w(0x114, 0), header(NON_INCREASING, 0, 0x118, len(words)), *words]
+    upload += [*w(0x11C, 5), header(NON_INCREASING, 0, 0x120, 2), 0, len(store) // 3]  # slots 5 and 6
+    submit_words(p, session, fds[0], w(0, gpu.THREE_D) + upload + w(mme.CALL_MACRO + 8 * 5, 7))
+    submit_words(p, session, fds[1], w(0, gpu.THREE_D) + w(mme.CALL_MACRO + 8 * 5, 9))
+    for fd, stored in zip(fds, (7, 9), strict=True):
+        submit_words(p, session, fd, w(mme.CALL_MACRO + 8 * 6, 0))
+        assert nv.state(p)["fds"][fd].executor.engine(gpu.THREE_D).state(0x1A08) == stored
+
+
+def test_a_channel_bound_to_another_group_uses_that_groups_macros(driver):
+    from siicl import gpu
+    from siicl.gpfifo import INCREASING, header
+
+    p, session = driver
+    memory = gfx.gpu_memory(p)
+    memory.map(1, 0x10_0000_0000, 0x1000, memory.create(0x4800_2000, 0x1000), 0)
+    groups = [open_device(p, session, "/dev/nvhost-tsg-gpu")[1][0] for _ in range(2)]
+    channels = []
+    for group in groups:
+        _, (fd, _) = open_device(p, session, "/dev/nvhost-gpu")
+        call_ioctl(p, session, fd, request(3, "H", 26, 0x20), struct.pack("<III", 64, 2, 0) + bytes(20))
+        call_ioctl(p, session, group, request(1, "T", 1, 4), struct.pack("<i", fd))
+        channels.append(fd)
+    bind = [header(INCREASING, 0, 0, 1), gpu.THREE_D]
+    for fd in channels:
+        submit_words(p, session, fd, bind)
+    submit_words(p, session, channels[0], [header(INCREASING, 0, 0x1A08, 1), 5])  # state the channel keeps
+    fds = nv.state(p)["fds"]
+    moved, other = fds[channels[0]], fds[channels[1]]
+    call_ioctl(p, session, groups[0], request(1, "T", 2, 4), struct.pack("<i", channels[0]))
+    submit_words(p, session, channels[0], bind)  # unbound: macros of its own
+    assert moved.executor.ram.words is not fds[groups[0]].macro_ram.words
+    call_ioctl(p, session, groups[1], request(1, "T", 1, 4), struct.pack("<i", channels[0]))
+    submit_words(p, session, channels[0], bind)
+    assert moved.executor.ram.words is other.executor.ram.words
+    assert moved.executor.engine(gpu.THREE_D).state(0x1A08) == 5
+    # Bound straight to the first group again, it is no longer the second's to unbind.
+    call_ioctl(p, session, groups[0], request(1, "T", 1, 4), struct.pack("<i", channels[0]))
+    assert channels[0] not in fds[groups[1]].channels
 
 
 def test_gpu_memory_writes_across_mappings_or_not_at_all(driver):

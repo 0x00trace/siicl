@@ -195,6 +195,19 @@ def test_the_graphics_supervisor_answers_with_the_handles_its_clients_read():
     assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8)[0] == 0 and not msg.move_handles
 
 
+def test_the_supervisor_boots_the_remote_memory_path():
+    from siicl.services import gfx
+
+    p = process()
+    session = services.Session(gfx.GraphicsSupervisor(p))
+    text, _ = send(p, session, tipc(126))
+    assert text == "gsv IGraphicsSupervisor command 126"
+    assert struct.unpack_from("<II", p.cpu.read(p.main_thread.tls, 16), 8) == (0, 1)
+    text, _ = send(p, session, tipc(120))
+    assert text == "gsv IGraphicsSupervisor command 120"
+    assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
+
+
 def test_the_supervisor_writes_its_queue_header_and_keeps_the_transfer_memories():
     from siicl.kernel import TransferMemory
     from siicl.services import gfx
@@ -310,6 +323,147 @@ def test_the_supervisor_makes_a_window_image_in_native_memory():
     assert struct.unpack_from("<I", p.cpu.read(tls, 12), 8) == (0,)
 
 
+def test_the_supervisor_hands_the_video_codec_library_its_sessions():
+    from siicl.services import gfx
+
+    p = process()
+    tls = p.main_thread.tls
+    supervisor = services.Session(gfx.GraphicsSupervisor(p))
+    send(p, supervisor, tipc(901))
+    assert struct.unpack_from("<I", p.cpu.read(tls, 12), 8) == (0,)
+    _, msg = send(p, supervisor, tipc(906, bytes(16)))
+    decoder = p.handles.get(msg.move_handles[0]).obj
+    assert isinstance(decoder, gfx.VideoDecoderSession)
+    _, msg = send(p, services.Session(decoder), tipc(1))
+    assert isinstance(p.handles.get(msg.move_handles[0]).obj, gfx.VideoDecService)
+    send(p, supervisor, tipc(1001))
+    assert struct.unpack_from("<I", p.cpu.read(tls, 12), 8) == (0,)
+    _, msg = send(p, supervisor, tipc(1002))
+    assert isinstance(p.handles.get(msg.move_handles[0]).obj, gfx.Session1002)
+
+
+def test_the_supervisor_sizes_and_numbers_the_buffers_of_a_video_decoder():
+    from siicl.services import gfx
+
+    p = process()
+    tls = p.main_thread.tls
+    supervisor = services.Session(gfx.GraphicsSupervisor(p))
+    description = struct.pack("<QQ", 0, (1920 - 1) | (1080 - 1) << 16).ljust(64, b"\0")
+    text, _ = send(p, supervisor, tipc(991, description + bytes(16)))
+    assert "1920x1080" in text
+    # Four frames of 1920x1088 (rows rounded up to 64) at 12 bits a pixel, rounded up to 64 KiB.
+    assert struct.unpack_from("<IQQ", p.cpu.read(tls, 28), 8) == (0, 0xC0_0000, 0x1000)
+    for number in (1, 2):
+        send(p, supervisor, tipc(911, description + struct.pack("<II", 0, 5)))
+        assert struct.unpack_from("<II", p.cpu.read(tls, 16), 8) == (0, number)
+
+
+def test_the_supervisor_binds_native_memory_to_the_process_memory_it_names():
+    from siicl.services import gfx
+
+    p = process()
+    supervisor = gfx.GraphicsSupervisor(p)
+    session = services.Session(supervisor)
+    send(p, session, tipc(111, struct.pack("<B3xQ", 3, 0x40000)))
+    text, _ = send(p, session, tipc(114, struct.pack("<IQQQQ", 1, 0x5000_0000, 0x40000, 2, 0)))
+    assert "1: 0x50000000 + 0x40000, 2" in text
+    assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
+    assert supervisor.native_memory[1] == (3, 0x40000, (0x5000_0000, None, 0))
+
+
+def test_the_video_decoder_service_takes_its_input_and_signals_its_event():
+    from siicl.kernel import ReadableEvent, TransferMemory
+    from siicl.services import gfx
+
+    p = process()
+    tls = p.main_thread.tls
+    p.space.map(0x1000_0000, 0x2000, 3, 5, "lent")
+    work = TransferMemory(0x1000_0000, 0x1000, 0)
+    service = services.Session(gfx.VideoDecService(p))
+    send(p, service, tipc(201, struct.pack("<Q4I", 0x1000, 3, 3, 3, 1), copy_handles=[p.handles.add(work)]))
+    assert work.kept and struct.unpack_from("<I", p.cpu.read(tls, 12), 8) == (0,)
+    text, _ = send(p, service, tipc(101, struct.pack("<3I", 1920, 1080, 60) + bytes(20)))
+    assert "1920x1080, 60 frames a second" in text
+    _, msg = send(p, service, tipc(3))
+    event = p.handles.get(msg.copy_handles[0])
+    assert isinstance(event, ReadableEvent) and not event.signaled
+    send(p, service, tipc(6))
+    send(p, service, tipc(311, struct.pack("<QQ", 1, 0)))
+    assert struct.unpack_from("<IQQ", p.cpu.read(tls, 28), 8) == (0, 1, 0)
+    send(p, service, tipc(314, struct.pack("<IIQQQ", 1, 0, 1, 0, 0)))
+    assert struct.unpack_from("<IQQ", p.cpu.read(tls, 28), 8) == (0, 1, 0)
+    p.cpu.write(0x1000_1000, b"\x12\x00\x0a")
+    for number in (1, 2):
+        stamp = 16_667 * number
+        request = tipc(109, struct.pack("<IQQB", 0, 0, stamp, 0), sends=[ipc.Buffer(0x1000_1000, 3, 0)])
+        text, _ = send(p, service, request)
+        assert f"0x3 bytes at {stamp} us" in text
+        assert struct.unpack_from("<IQ", p.cpu.read(tls, 20), 8) == (0, number)
+        assert event.signaled
+    send(p, service, ipc.build(type=ipc.TYPE_TIPC_CLOSE))
+    assert not work.kept  # closing the game's handle now gives the pages back
+
+
+def test_initializing_a_video_decoder_again_lets_go_of_its_first_work_buffer():
+    from siicl.kernel import TransferMemory
+    from siicl.services import gfx
+
+    p = process()
+    service = services.Session(gfx.VideoDecService(p))
+    first, second = TransferMemory(0x1000_0000, 0x1000, 0), TransferMemory(0x1000_1000, 0x1000, 0)
+    for work in (first, second):
+        send(p, service, tipc(201, struct.pack("<Q4I", 0x1000, 3, 3, 3, 1), copy_handles=[p.handles.add(work)]))
+    assert not first.kept and second.kept
+
+
+def test_session_202_signals_a_sync_point_request_and_cancels_it():
+    from siicl.kernel import ReadableEvent
+    from siicl.services import gfx, nv
+
+    p = process()
+    tls = p.main_thread.tls
+    nv.allocate_syncpoint(p)
+    nv.state(p)["syncpoints"][1] = 7
+    session = services.Session(gfx.Session202(p))
+    _, msg = send(p, session, tipc(22, struct.pack("<I", 3)))
+    event = p.handles.get(msg.copy_handles[0])
+    assert isinstance(event, ReadableEvent) and not event.signaled
+    _, msg = send(p, session, tipc(22, struct.pack("<I", 4)))
+    other = p.handles.get(msg.copy_handles[0])
+    send(p, session, tipc(201, struct.pack("<IIQB", 3, 1, 7, 0)))  # a value the sync point has reached
+    assert event.signaled and not other.signaled
+    send(p, session, tipc(202, struct.pack("<I", 3)))
+    assert not event.signaled
+    send(p, session, tipc(103, struct.pack("<I", 1)))
+    assert struct.unpack_from("<IQB", p.cpu.read(tls, 21), 8) == (0, 7, 0)
+
+
+def test_session_202_signals_a_sync_point_event_once_the_gpu_reaches_its_value():
+    from siicl.services import gfx, nv
+
+    p = process()
+    nv.allocate_syncpoint(p)
+    nv.state(p)["syncpoints"][1] = 7
+    session = services.Session(gfx.Session202(p))
+    events = [p.handles.get(send(p, session, tipc(22, struct.pack("<I", slot)))[1].copy_handles[0]) for slot in (0, 1)]
+    send(p, session, tipc(201, struct.pack("<IIQB", 0, 1, 8, 0)))
+    send(p, session, tipc(201, struct.pack("<IIQB", 1, 1, 9, 0)))
+    send(p, session, tipc(202, struct.pack("<I", 1)))  # cancelled before the GPU gets there
+    assert not events[0].signaled
+
+    def submit(value):  # what a channel's submit does: advance the sync point, then run the watchers
+        nv.state(p)["syncpoints"][1] = value
+        for watch in nv.state(p)["watchers"]:
+            watch()
+
+    submit(8)
+    assert events[0].signaled
+    submit(9)
+    assert not events[1].signaled
+    send(p, session, ipc.build(type=ipc.TYPE_TIPC_CLOSE))
+    assert nv.state(p)["watchers"] == []  # a closed session isn't asked again
+
+
 def test_the_supervisor_hands_the_chat_library_a_session_with_an_event():
     from siicl.kernel import ReadableEvent
     from siicl.services import gfx
@@ -398,10 +552,55 @@ def test_the_display_session_accepts_watches_of_display_properties():
 
     p = process()
     session = services.Session(gfx.DisplaySession(p))
-    for command in (269, 265, 267):
+    for command in (269, 265, 267, 271):
         text, _ = send(p, session, tipc(command, b"default\0" + struct.pack("<I", 4)))
         assert text == f"vi2 session command {command} (watch display)('default', id 4)"
         assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
+
+
+def test_the_display_session_hands_out_the_vsync_event_again():
+    from siicl.services import gfx
+
+    p = process()
+    session = services.Session(gfx.DisplaySession(p))
+    _, msg = send(p, session, tipc(31, struct.pack("<I", 0)))
+    event = msg.move_handles[0]
+    text, _ = send(p, session, tipc(261, b"default\0" + struct.pack("<I", 0)))
+    assert text == "vi2 session command 261 (watch vsync)('default', id 0)"
+    assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
+    # The client copies the event back and keeps the handle of the reply, after which it reads the result.
+    text, msg = send(p, session, tipc(32, struct.pack("<I", 0), copy_handles=[event]))
+    assert text == f"vi2 session command 32 (duplicate event)(0) -> handles {msg.move_handles[0]:#x}"
+    assert p.handles.get(msg.move_handles[0]) is p.handles.get(event)
+    assert struct.unpack_from("<II", p.cpu.read(p.main_thread.tls, 20), 12) == (msg.move_handles[0], 0)
+    _, msg = send(p, session, tipc(32, struct.pack("<I", 0), copy_handles=[0x1234]))
+    assert msg.move_handles == [] and struct.unpack_from("<I", msg.data)[0] != 0
+
+
+def test_the_vsync_event_is_signaled_at_each_vsync():
+    from siicl.services import gfx
+
+    p = process()
+    session = services.Session(gfx.DisplaySession(p))
+    event = p.handles.get(send(p, session, tipc(31, struct.pack("<I", 0)))[1].move_handles[0])
+    for _ in range(2):  # watching it twice doesn't double the timer
+        send(p, session, tipc(261, b"default\0" + struct.pack("<I", 0)))
+    assert len(p.timers) == 1 and not event.signaled
+    p.ticks += 19_200_000 // 60 + 1  # one display frame at 60 Hz
+    p._run_timers()
+    assert event.signaled
+    send(p, session, ipc.build(type=ipc.TYPE_TIPC_CLOSE))
+    assert p.timers == []
+
+
+def test_the_display_session_takes_the_refresh_rate_capability():
+    from siicl.services import gfx
+
+    p = process()
+    session = services.Session(gfx.DisplaySession(p))
+    text, _ = send(p, session, tipc(301, b"default\0" + struct.pack("<QQ", 0, 2)))
+    assert text == "vi2 session command 301 (refresh rate capability)('default', bits 0x0, mask 0x2)"
+    assert struct.unpack_from("<I", p.cpu.read(p.main_thread.tls, 12), 8) == (0,)
 
 
 def test_the_display_session_takes_the_next_swap_interval():
@@ -608,6 +807,30 @@ def test_hid_accepts_vibration_and_the_mouse_sensor_of_a_controller():
     assert response(msg)[0] == 0 and text.startswith("hid command 213 (SendVibrationValue)")
     text, msg = send(p, session, cmif(3112, struct.pack("<IIQ", 0, 0, 0x51), pid=0))
     assert (response(msg)[0], text) == (0, "hid command 3112 (StartJcms)(0x0)")
+
+
+def test_hid_takes_vibration_values_by_the_switch_2_command():
+    from siicl.services import hid
+
+    p = process()
+    values = p.main_thread.stack_top - 0x100
+    request = cmif(
+        214,
+        struct.pack("<IIQQ", 2, 0, 0x51, 0),
+        pid=0,
+        statics=[ipc.Buffer(values, 8, 0), ipc.Buffer(values + 0x10, 0x20, 1)],
+    )
+    text, msg = send(p, services.Session(hid.Hid(p)), request)
+    assert (response(msg)[0], text) == (0, "hid command 214 (SendVibrationValues)(0x2)")
+
+
+def test_hid_accepts_the_gyroscope_zero_drift_mode():
+    from siicl.services import hid
+
+    p = process()
+    session = services.Session(hid.Hid(p))
+    text, msg = send(p, session, cmif(79, struct.pack("<IIQ", 0x20003, 2, 0x51), pid=0))
+    assert (response(msg)[0], text) == (0, "hid SetGyroscopeZeroDriftMode(0x20003, 0x2)")
 
 
 def test_hid_accepts_the_setup_of_the_mouse_the_touch_screen_and_a_work_memory():
@@ -951,3 +1174,91 @@ def test_play_report_discards_a_saved_report_and_answers_success():
     text, msg = send(p, session, cmif(10107, bytes(range(16)), pid=0))
     assert text.startswith("prepo SaveReportWithUser(")
     assert response(msg)[0] == 0
+
+
+def test_nsd_answers_the_environment_of_retail_consoles():
+    from siicl.services import net
+
+    p = process()
+    out = p.main_thread.stack_top - 0x100
+    p.cpu.write(out, b"\xff" * 8)
+    text, msg = send(
+        p, services.Session(net.NetworkServiceDiscovery(p)), cmif(11, bytes(4), receives=[ipc.Buffer(out, 8, 0)])
+    )
+    assert response(msg)[0] == 0 and text == "nsd GetEnvironmentIdentifier(lp1)"
+    assert p.cpu.read(out, 8) == b"lp1".ljust(8, b"\0")
+
+
+def test_bsd_event_fds_poll_by_their_counter_and_close():
+    from siicl.services import net
+
+    p = process()
+    session = services.Session(net.Sockets(p))
+    buffer = p.main_thread.stack_top - 0x100
+
+    def poll(fd):
+        p.cpu.write(buffer, struct.pack("<ihh", fd, net.POLLIN | net.POLLOUT, 0))
+        request = cmif(
+            6, struct.pack("<Ii", 1, 0), statics=[ipc.Buffer(buffer, 8)], receive_list=[ipc.Buffer(buffer + 0x40, 8)]
+        )
+        send(p, session, request)
+        return struct.unpack_from("<h", p.cpu.read(buffer + 0x46, 2))[0]
+
+    def rw(command, fd, value=None):
+        if value is None:
+            kw = {"receives": [ipc.Buffer(buffer + 0x80, 8, 0)]}
+        else:
+            p.cpu.write(buffer + 0x80, struct.pack("<Q", value))
+            kw = {"sends": [ipc.Buffer(buffer + 0x80, 8, 0)]}
+        _, msg = send(p, session, cmif(command, struct.pack("<i", fd), **kw))
+        return struct.unpack_from("<ii", response(msg)[1])
+
+    # The flags (bit 2: non-blocking), then the counter's first value.
+    text, msg = send(p, session, cmif(31, struct.pack("<IIQ", 4, 0, 0)))
+    fd, errno = struct.unpack_from("<ii", response(msg)[1])
+    assert fd >= 0 and errno == 0 and text == f"bsd EventFd(0, flags 0x4: fd {fd})"
+    assert poll(fd) == net.POLLOUT
+    assert rw(25, fd) == (-1, net.BSD_EAGAIN)
+    assert rw(24, fd, 3) == (8, 0) and rw(24, fd, 2) == (8, 0)
+    assert poll(fd) == net.POLLIN | net.POLLOUT
+    assert rw(25, fd) == (8, 0) and struct.unpack("<Q", p.cpu.read(buffer + 0x80, 8))[0] == 5
+    assert poll(fd) == net.POLLOUT
+    _, msg = send(p, session, cmif(31, struct.pack("<IIQ", 1, 0, 2)))  # a semaphore that starts at 2
+    counted = struct.unpack_from("<i", response(msg)[1])[0]
+    assert counted not in (-1, fd) and poll(counted) == net.POLLIN | net.POLLOUT
+    assert rw(25, counted) == (8, 0) and struct.unpack("<Q", p.cpu.read(buffer + 0x80, 8))[0] == 1
+    assert rw(25, counted) == (8, 0) and poll(counted) == net.POLLOUT
+    # The counter holds at most 2^64 - 2: a write past it would block, so a non-blocking one fails.
+    assert rw(24, counted, 0xFFFF_FFFF_FFFF_FFFE) == (8, 0) and rw(24, counted, 1) == (-1, net.BSD_EAGAIN)
+    assert rw(24, counted, 0xFFFF_FFFF_FFFF_FFFF) == (-1, net.BSD_EINVAL)
+    assert rw(25, 99) == (-1, net.BSD_EBADF)
+    _, msg = send(p, session, cmif(26, struct.pack("<i", fd)))
+    assert struct.unpack_from("<ii", response(msg)[1]) == (0, 0)
+    assert poll(fd) == net.POLLNVAL
+
+
+def test_nifm_has_no_network_profile_by_its_newer_command():
+    from siicl.services import net
+
+    p = process()
+    out = p.main_thread.stack_top - 0x400
+    _, msg = send(p, services.Session(net.GeneralService(p)), cmif(101, receive_list=[ipc.Buffer(out, 0x1B4)]))
+    assert response(msg)[0] == net.RESULT_NO_NETWORK
+
+
+def test_nfp_opens_a_user_interface_that_initializes():
+    from siicl.services import net
+
+    p = process()
+    text, msg = send(p, services.Session(net.NfcUser(p)), cmif(0))
+    assert response(msg)[0] == 0 and text == "nfp:user CreateUserInterface -> nfp IUser"
+    user = p.handles.get(msg.move_handles[0])
+    _, msg = send(p, user, cmif(19))
+    assert struct.unpack_from("<I", response(msg)[1])[0] == 0  # not initialized
+    text, msg = send(p, user, cmif(0, struct.pack("<QQ", 0x51, 0), pid=0))
+    assert response(msg)[0] == 0 and text.startswith("nfp IUser Initialize")
+    _, msg = send(p, user, cmif(19))
+    assert struct.unpack_from("<I", response(msg)[1])[0] == 1
+    _, msg = send(p, user, cmif(23))
+    event = p.handles.get(msg.copy_handles[0])
+    assert isinstance(event, kernel.ReadableEvent) and not event.signaled

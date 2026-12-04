@@ -2,7 +2,7 @@
 
 import struct
 
-from siicl import gpu, gpucopy, mme
+from siicl import gpfifo, gpu, gpucopy, mme
 from siicl.gpfifo import INCREASING, NON_INCREASING, header
 from siicl.mme import IMM, IMMPAIR, LOAD0, OUT_ALU0, OUT_IMM0, OUT_IMM1, ZERO, Out
 from tests.test_mme import alu, emit_method, emit_reg, inst, program
@@ -210,12 +210,15 @@ def test_compute_schedules_dispatch_and_dependence_actions_are_counted():
         write(COMPUTE, gpu.LOAD_INLINE_QMD_DATA, 0xA, 0xB, 0xC),
         write(COMPUTE, gpu.SEND_PCAS_A, 0x1234),
         write(COMPUTE, gpu.SEND_SIGNALING_PCAS2_B, 3),
-        write(COMPUTE, gpu.SEND_SIGNALING_PCAS2_B, 0xC),
+        write(COMPUTE, gpu.SEND_SIGNALING_PCAS2_B, 0xD),
     )
     (event,) = executor.backend.events
     assert event.qmd_address == 0x12_3400 and event.qmd[:4] == (0xA, 0xB, 0xC, 0)
     assert len(event.qmd) == gpu.QMD_WORDS
-    assert executor.stats() == "gpu: 0 clears, 0 draws, 1 dispatches, PCAS action 0xc x1"
+    assert executor.stats() == (
+        "gpu: 0 clears, 0 draws, 1 dispatches, PCAS action 0xd x1, "
+        "the QMD at 0x123400 is not mapped: its semaphores are not released"
+    )
 
 
 def qmd_words(program, grid, block, shared, registers, cbufs):
@@ -231,6 +234,96 @@ def qmd_words(program, grid, block, shared, registers, cbufs):
         words[33 + 2 * slot] = (size >> 4) << 15 | address >> 32
     words[48], words[49] = program & 0xFFFF_FFFF, program >> 32
     return words
+
+
+def with_releases(words):
+    """QMD words with release 0 (one word, payload 2), release 1 (four words with a timestamp, payload
+    7) and release 2 (a reduction, which siicl doesn't perform), after the grid has run."""
+    words = list(words)
+    words[24], words[25], words[26] = 0x2B010, 0x20 | 1 << 23 | 1 << 30, 2
+    words[28], words[29], words[30] = 0x6000, 1 << 23, 7
+    words[52], words[53], words[54] = 0x7000, 1 << 23 | 1 << 26 | 1 << 30, 1
+    return words
+
+
+RELEASED = [
+    gpfifo.Release(0x20_0002_B010, struct.pack("<I", 2), "compute"),
+    gpfifo.Release(0x6000, struct.pack("<IIQ", 7, 0, 0), "compute"),
+]
+
+
+def test_a_launch_from_memory_releases_the_semaphores_of_its_qmd():
+    words = with_releases([0] * gpu.QMD_WORDS)
+    memory = {0x5000_0100: struct.pack(f"<{gpu.QMD_WORDS}I", *words)}
+    executor, releases = run(
+        write(COMPUTE, gpu.SEND_PCAS_A, 0x50_0001),
+        write(COMPUTE, gpu.SEND_SIGNALING_PCAS2_B, 3),
+        write(COMPUTE, gpu.SEND_SIGNALING_PCAS2_B, 7),  # a dependence action: no second launch
+        read=lambda address, size: memory.get(address),
+    )
+    assert releases == RELEASED
+    assert executor.semaphores.skipped == {"QMD release reduction": 1}
+
+
+def test_a_launch_from_an_unmapped_qmd_releases_nothing_and_says_so():
+    executor, releases = run(write(COMPUTE, gpu.SEND_PCAS_A, 0x50_0001), write(COMPUTE, gpu.SEND_SIGNALING_PCAS2_B, 3))
+    assert releases == [] and "the QMD at 0x50000100 is not mapped" in "; ".join(executor.notes)
+
+
+def test_an_inline_launch_releases_the_semaphores_of_its_qmd():
+    words = with_releases(qmd_words(0x12_3456_7800, (1, 1, 1), (32, 1, 1), 0, 16, {}))
+    executor, releases = run(write(COMPUTE, gpu.LOAD_INLINE_QMD_DATA, *words))
+    assert releases == RELEASED
+
+
+def pcas(address, action):
+    return write(COMPUTE, gpu.SEND_PCAS_A, address >> 8) + write(COMPUTE, gpu.SEND_SIGNALING_PCAS2_B, action)
+
+
+def chained_qmd(dependent, payload, count=2, action=4):
+    """A QMD in memory that waits for `count` decrements, releases `payload` at 0x6000 and then does
+    `action` (4 decrements the dependence count, 1 schedules) to the QMD at `dependent`."""
+    words = [0] * gpu.QMD_WORDS
+    words[4] = count << 14
+    words[15], words[16] = dependent >> 8, 1 | action << 1
+    words[24], words[25], words[26] = 0x6000, 1 << 23 | 1 << 30, payload
+    return struct.pack(f"<{gpu.QMD_WORDS}I", *words)
+
+
+def test_a_launch_waits_for_its_dependence_count_and_counts_down_its_dependent():
+    a, b, c = 0x5000_0000, 0x5000_0100, 0x5000_0200
+    memory = {a: chained_qmd(b, 0), b: chained_qmd(c, 0), c: chained_qmd(a, 0)}
+    executor, releases = run(pcas(a, 3), pcas(a, 7), read=lambda address, size: memory.get(address))
+    assert releases == [] and executor.backend.events == []  # one decrement of two
+    # The release is read when the QMD runs, so a payload written after the schedule counts.
+    memory[a] = chained_qmd(b, 1)
+    assert executor.run(pcas(b, 3) + pcas(a, 7)) == [gpfifo.Release(0x6000, struct.pack("<I", 1), "compute")]
+    memory[b] = chained_qmd(c, 2)
+    assert executor.run(pcas(c, 3) + pcas(b, 7)) == [gpfifo.Release(0x6000, struct.pack("<I", 2), "compute")]
+    assert [event.qmd_address for event in executor.backend.events] == [a, b]
+
+
+def test_an_increment_holds_a_scheduled_qmd_until_a_decrement():
+    a = 0x5000_0000
+    memory = {a: chained_qmd(0x5000_0100, 5, count=0)}
+    executor, releases = run(pcas(a, 0xC), pcas(a, 3), read=lambda address, size: memory.get(address))
+    assert releases == [] and executor.backend.events == []
+    assert executor.run(pcas(a, 7)) == [gpfifo.Release(0x6000, struct.pack("<I", 5), "compute")]
+
+
+def test_a_two_word_release_writes_its_64_bit_payload():
+    words = qmd_words(0x12_3456_7800, (1, 1, 1), (32, 1, 1), 0, 16, {})
+    words[24], words[25], words[26], words[27] = 0x6000, 1 << 23 | 1 << 29 | 2 << 30, 0x89AB_CDEF, 0x0123_4567
+    _, releases = run(write(COMPUTE, gpu.LOAD_INLINE_QMD_DATA, *words))
+    assert releases == [gpfifo.Release(0x6000, struct.pack("<Q", 0x0123_4567_89AB_CDEF), "compute")]
+
+
+def test_qmds_that_schedule_each_other_in_a_ring_stop_at_the_launch_limit():
+    a, b = 0x5000_0000, 0x5000_0100
+    memory = {a: chained_qmd(b, 1, count=0, action=1), b: chained_qmd(a, 2, count=0, action=1)}
+    executor, releases = run(pcas(a, 3), read=lambda address, size: memory.get(address))
+    assert len(executor.backend.events) == len(releases) == gpu.QMD_LAUNCH_LIMIT
+    assert f"QMDs launched each other {gpu.QMD_LAUNCH_LIMIT} times" in "; ".join(executor.notes)
 
 
 def test_loading_the_last_inline_qmd_word_launches_it():

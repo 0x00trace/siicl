@@ -1,6 +1,7 @@
 """Tests for starting a process and writing the boot log, on synthetic modules."""
 
 import io
+import struct
 
 import pytest
 
@@ -53,7 +54,10 @@ def test_main_thread_starts_at_rtld_with_the_registers_the_system_gives_it(tmp_p
     assert (stack.size, stack.state) == (0x100000, MemoryState.STACK) and LAYOUT.stack.contains(stack.start)
     assert (t.priority, t.core) == (44, 0)
     assert p.space.query(t.tls).state == MemoryState.THREAD_LOCAL
-    assert p.cpu.read(t.tls, kernel.TLS_SIZE) == bytes(kernel.TLS_SIZE)
+    # Zero but for the thread's handle, where the SDK's GetCurrentThread finds it.
+    expected = bytearray(kernel.TLS_SIZE)
+    struct.pack_into("<I", expected, kernel.TLS_THREAD_HANDLE, t.handle)
+    assert p.cpu.read(t.tls, kernel.TLS_SIZE) == bytes(expected)
 
 
 def test_refuses_a_process_without_a_39_bit_address_space(tmp_path):

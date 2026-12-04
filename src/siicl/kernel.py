@@ -30,6 +30,7 @@ from siicl.cpu import PAGE, READ, WRITE, Cpu, GuestMemoryError, Stop
 from siicl.npdm import Npdm
 
 TLS_SIZE = 0x200  # each thread's thread-local region; a page holds eight
+TLS_THREAD_HANDLE = 0x110  # where the kernel leaves each thread its own handle, for the SDK's mutexes
 ADDRESS_SPACE_39BIT = 3  # the NPDM's address space type for a 64-bit process with a 39-bit address space
 DEFAULT_STACK_SIZE = 0x100000
 DEFAULT_PRIORITY = 44
@@ -197,6 +198,13 @@ class TransferMemory:
     def __init__(self, address: int, size: int, perm: int) -> None:
         self.address, self.size, self.perm = address, size, perm
         self.kept = False  # a service holds it, so closing the game's handle does not give the pages back
+        self.closed = False  # the game has closed its handle
+
+    def release(self, process: Process) -> None:
+        """The service that held the memory let it go: the pages come back if the game's handle is closed."""
+        self.kept = False
+        if self.closed:
+            process.space.update(self.address, self.size, perm=READ | WRITE, attribute=0)
 
 
 class HandleTable:
@@ -224,6 +232,9 @@ class HandleTable:
     def close(self, handle: int) -> None:
         self.get(handle)
         del self._slots[handle & 0x7FFF]
+
+    def objects(self) -> list[object]:
+        return [obj for _, obj in self._slots.values()]
 
 
 class Process:
@@ -321,6 +332,7 @@ class Process:
             self, entry=entry, arg=arg, stack_top=stack_top, priority=priority, core=core, tls=self.new_tls()
         )
         thread.handle = self.handles.add(thread)
+        self.cpu.write_u32(thread.tls + TLS_THREAD_HANDLE, thread.handle)
         self.threads.append(thread)
         return thread
 
@@ -429,10 +441,37 @@ class Process:
 
                 svcs.time_out(self, t)
 
-    def every(self, seconds: float, callback) -> None:
-        """Call callback() each time the given guest time has passed, as a timer of the console would."""
+    def every(self, seconds: float, callback) -> list:
+        """Call callback() each time the given guest time has passed, as a timer of the console would.
+        Returns the timer, which stop_timer takes."""
         period = max(1, round(seconds * TICK_HZ))
-        self.timers.append([self.ticks + period, period, callback])
+        timer = [self.ticks + period, period, callback]
+        self.timers.append(timer)
+        return timer
+
+    def stop_timer(self, timer: list) -> None:
+        self.timers[:] = [t for t in self.timers if t is not timer]
+
+    def _catch_up(self) -> None:
+        """Runs the timers and times out the waits that fell due by now, in the order they fell due: a
+        timer due before a wait's deadline may end the wait, and one due after it comes too late."""
+        from siicl import svcs  # here, because siicl.svcs imports this module
+
+        while True:
+            timer = min((t for t in self.timers if t[0] <= self.ticks), key=lambda t: t[0], default=None)
+            late = [t for t in self.threads if t.state == "waiting" and t.deadline is not None]
+            late = [t for t in late if t.deadline <= self.ticks]
+            deadline = min((t.deadline for t in late), default=None)
+            if timer is None and deadline is None:
+                return
+            if timer is not None and (deadline is None or timer[0] <= deadline):
+                due, period, callback = timer
+                timer[0] = due + period * ((self.ticks - due) // period + 1)  # once, however far behind
+                callback()
+            else:
+                for t in late:
+                    if t.deadline == deadline:
+                        svcs.time_out(self, t)
 
     def _run_timers(self) -> None:
         # A timer that fell behind (when time jumped to a thread's deadline) runs once, not once per period.
@@ -478,6 +517,7 @@ class Process:
 
         max_ticks = int(max_seconds * TICK_HZ)
         poll_at = 0.0
+        idle_from = None  # the tick at which every thread was waiting with no timeout, while they are
         while True:
             window = self.window
             if window is not None and not window.closed and (now := time.monotonic()) >= poll_at:
@@ -490,11 +530,18 @@ class Process:
             if thread is None:
                 deadlines = [t.deadline for t in self.threads if t.state == "waiting" and t.deadline is not None]
                 if not deadlines:
-                    return End("deadlock", "every thread is waiting, and none has a timeout")
-                self.ticks = max(self.ticks, min(deadlines))
-                self._time_out()
-                self._run_timers()
+                    # A timer may signal what a thread waits for, such as the audio renderer's frame event:
+                    # time goes on to the next timer, until each timer has run once with no thread woken.
+                    idle_from = self.ticks if idle_from is None else idle_from
+                    if not self.timers or self.ticks >= idle_from + max(timer[1] for timer in self.timers):
+                        return End("deadlock", "every thread is waiting, and none has a timeout")
+                    self.ticks = max(self.ticks, min(timer[0] for timer in self.timers))
+                    self._catch_up()
+                    continue
+                self.ticks = max(self.ticks, min(deadlines + [timer[0] for timer in self.timers]))
+                self._catch_up()
                 continue
+            idle_from = None
             self.switch_to(thread)
             if self.cpu.native_counter:
                 # The CPU answers counter reads from its own counter, which advances with each read.
@@ -520,8 +567,7 @@ class Process:
             else:
                 return End("crash", f"the game crashed: {stop.describe()}", thread, stop)
             thread.context = self.cpu.save_context()
-            self._time_out()
-            self._run_timers()
+            self._catch_up()
 
     # Logs
 

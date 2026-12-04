@@ -21,6 +21,8 @@ number and by what the sample sends:
 - 111, 423: create a native memory object and bind it to a range of memory (for each window image)
 - 429: create an image in a native memory object; the response carries the image's number
 - 315: the image's number and a u32, after 429
+- 126: no arguments; the response carries a u32. `nn::gsv::BootWithRemoteMemory` sends 120 (no arguments)
+  next when it is 1, and skips 120 otherwise
 """
 
 from __future__ import annotations
@@ -45,6 +47,8 @@ SYNCPOINT_COUNT = 0x100
 SYNCPOINT_VALUES, ACK_SUMMARY, ACK_BITS = 0x40, 0x1000, 0x1100  # in the read-only memory
 REQUEST_SUMMARY, REQUEST_BITS = 0x0, 0x40  # in the read-write memory
 QUEUE_HEADER = (1, 0, SYNCPOINT_COUNT, SYNCPOINT_VALUES, REQUEST_SUMMARY, ACK_SUMMARY, REQUEST_BITS, ACK_BITS)
+
+INVALID_HANDLE = 0xE401  # the kernel's result for a handle its table doesn't hold
 
 # What command 1510 assumes of every window image until siicl knows the formats (see there).
 IMAGE_BYTES_PER_PIXEL = 4
@@ -138,6 +142,172 @@ class Session202(Service):
         call.note(f"{call.arg('I')}")
         return 0
 
+    # Sent by the movie library's `VideoDecoderEventManager::RegisterImpl` with a slot number below 16; the
+    # client reads one handle, the event of the slot, and then the result. Nothing signals them yet.
+    @command(22, "command 22 (event)")
+    def Event22(self, call: Call) -> int:
+        slot = call.arg("I")
+        call.note(f"slot {slot}")
+        call.copy(self._event(slot).readable)
+        return 0
+
+    def _event(self, slot: int) -> Event:
+        events = self.__dict__.setdefault("events", {})
+        return events.setdefault(slot, Event(f"gsv session 202 event {slot}"))
+
+    # `nn::syncpt::sdk::TryWaitSyncPoint`: a sync point's number (a u32). The client reads its value (a
+    # u64) and a byte after the result; with the byte 0 it compares the low 32 bits with the value it
+    # waits for. siicl answers the GPU channels' value of the sync point.
+    @command(103, "command 103 (sync point value)")
+    def SyncPointValue(self, call: Call) -> int:
+        syncpoint = call.arg("I")
+        values = nv_state(self.process)["syncpoints"]
+        value = values[syncpoint] if syncpoint < len(values) else 0
+        call.note(f"sync point {syncpoint}: {value:#x}")
+        call.push("QB", value, 0)
+        return 0
+
+    # `nn::syncpt::sdk::RequestSyncPointEvent`: the slot of command 22 (a u32), then a sync point as a
+    # u32 and its value as a u64, and a byte. The slot's event is to be signaled when the sync point
+    # reaches the value. The client reads only the result. siicl's GPU work has finished by the time it is
+    # submitted, so a value the sync point has reached signals the event at once; a later one waits for
+    # the submit that reaches it.
+    @command(201, "command 201 (sync point event)")
+    def SyncPointEvent(self, call: Call) -> int:
+        slot, syncpoint, value, flag = call.args("IIQB")
+        call.note(f"slot {slot}, sync point {syncpoint}, {value:#x}, {flag}")
+        requests = self.__dict__.setdefault("requests", {})
+        if not requests and not self.__dict__.get("watching"):
+            nv_state(self.process).setdefault("watchers", []).append(self._check_requests)
+            self.watching = True
+        requests[slot] = (syncpoint, value)
+        self._check_requests()
+        return 0
+
+    def close(self) -> None:
+        if self.__dict__.pop("watching", False):
+            nv_state(self.process)["watchers"].remove(self._check_requests)
+
+    def _check_requests(self) -> None:
+        """Signals the events of the requests whose sync point has reached its value (compared as u32s,
+        so that a value that wrapped around counts as later)."""
+        values = nv_state(self.process)["syncpoints"]
+        requests = self.__dict__.get("requests", {})
+        for slot, (syncpoint, value) in list(requests.items()):
+            current = values[syncpoint] if syncpoint < len(values) else 0
+            if (current - value) & 0xFFFF_FFFF < 0x8000_0000:
+                del requests[slot]
+                self._event(slot).signal(self.process)
+
+    # The slot of command 22 (a u32): it cancels the slot's request, before `SetFence` makes a new one. The
+    # client reads only the result. siicl forgets the request and clears the slot's event.
+    @command(202, "command 202 (cancel sync point event)")
+    def CancelSyncPointEvent(self, call: Call) -> int:
+        slot = call.arg("I")
+        call.note(f"slot {slot}")
+        self.__dict__.get("requests", {}).pop(slot, None)
+        self._event(slot).clear()
+        return 0
+
+
+class VideoDecoderSession(Service):
+    """The session supervisor command 906 hands out to the video codec library (`nn::codec::video`)."""
+
+    name = "gsv video decoder"
+
+    # Sent by `nn::codec::video::detail::CreateVideoDecoderService` with no arguments; the client reads one
+    # handle, the session of a decoder, and then the result.
+    @command(1, "command 1 (decoder service)")
+    def DecoderService(self, call: Call) -> int:
+        call.move(Session(VideoDecService(self.process)))
+        return 0
+
+
+class VideoDecService(Service):
+    """A decoder's session (`nn::codec::video::ipc::VideoDecService`)."""
+
+    name = "gsv video decoder service"
+
+    # Sent by `nn::codec::InitializeAv1DecoderByTransferMemory`: the decoder's work memory as a copied
+    # transfer memory, its size as a u64, then four u32s. The client reads only the result.
+    @command(201, "command 201 (initialize with transfer memory)")
+    def Initialize(self, call: Call) -> int:
+        size, *values = call.args("Q4I")
+        memory = self.process.handles.get(call.in_handle())
+        self.close()  # a decoder initialized again lets go of its first work buffer
+        if memory is not None:
+            memory.kept = True
+        self.memory = memory
+        call.note(f"{size:#x} bytes, {values}")
+        return 0
+
+    def close(self) -> None:
+        if self.__dict__.get("memory") is not None:
+            self.memory.release(self.process)
+            self.memory = None
+
+    # Sent next by the same function: the width and height of the video as u32s, the frame rate, more
+    # settings, and an A buffer of 10 bytes. The client reads only the result.
+    @command(101, "command 101 (configure)")
+    def Configure(self, call: Call) -> int:
+        width, height, rate = call.args("3I")
+        call.note(f"{width}x{height}, {rate} frames a second")
+        return 0
+
+    # Sent by `nn::codec::RegisterAv1DecoderBuffer` with the number supervisor command 911 gave the buffer
+    # (a u64) and a zero u64. The client keeps the two u64s after the result with the buffer; what they
+    # are is not known yet. siicl answers the buffer's number and 0.
+    @command(311, "command 311 (register buffer)")
+    def RegisterBuffer(self, call: Call) -> int:
+        number = call.arg("Q")
+        call.note(f"buffer {number}")
+        call.push("QQ", number, 0)
+        return 0
+
+    # A buffer given back to the decoder: its number (a u32), a zero u32, the two u64s of command 311 and a
+    # zero u64. The client keeps the two u64s after the result with the buffer again, as for 311. siicl
+    # answers the two it was sent.
+    @command(314, "command 314 (return buffer)")
+    def ReturnBuffer(self, call: Call) -> int:
+        number, _, first, second = call.args("IIQQ")
+        call.note(f"buffer {number}, {first:#x}, {second:#x}")
+        call.push("QQ", first, second)
+        return 0
+
+    # `nn::codec::SubmitAv1DecoderInputBuffer`: a u64 at the message's fourth byte, the time stamp in
+    # microseconds as an unaligned u64 at its twelfth, a byte, and the input in an A buffer. The client
+    # reads a u64 after the result, which it hands back to its caller. siicl numbers the inputs from 1,
+    # decodes nothing yet, and signals the decoder's event.
+    @command(109, "command 109 (submit input)")
+    def SubmitInput(self, call: Call) -> int:
+        stamp = call.arg("Q", 12)
+        data = call.in_buffer(0)
+        self.inputs = self.__dict__.get("inputs", 0) + 1
+        call.note(f"{len(data):#x} bytes at {stamp} us -> {self.inputs}")
+        if self.__dict__.get("event") is not None:
+            self.event.signal(self.process)
+        call.push("Q", self.inputs)
+        return 0
+
+    # `nn::codec::StartAv1Decoder`, with no arguments; the client reads only the result.
+    @command(6, "command 6 (start)")
+    def Start(self, call: Call) -> int:
+        self.started = True
+        return 0
+
+    # No arguments; the client reads one handle, which it attaches to a system event, and then the result.
+    @command(3, "command 3 (event)")
+    def GetEvent(self, call: Call) -> int:
+        self.event = self.__dict__.get("event") or Event("gsv video decoder service")
+        call.copy(self.event.readable)
+        return 0
+
+
+class Session1002(Service):
+    """The session supervisor command 1002 hands out to the video codec library, after the decoder's."""
+
+    name = "gsv session 1002"
+
 
 class ChatSession(Service):
     """The session supervisor command 1202 hands out for the chat library (`nn::chat::gsv`). It speaks
@@ -223,6 +393,11 @@ class CameraUserInterface(Service):
         request, client = call.args("40sQ")
         call.note(f"client {client}, request {request.hex()}")
         return RESULT_NO_CAMERA_DEVICE
+
+
+SPARSE_MAP_REQUEST = struct.Struct("<QQ3xB4xI4xQ")  # address, size, memory kind, handle, offset
+SPARSE_MAP_FAILED = 1  # the result byte of a request siicl can't carry out (the value is a guess)
+VSYNC_HZ = 60  # the display's refresh rate
 
 
 class GpuMemory:
@@ -402,6 +577,52 @@ class GpuMemoryManager(Service):
         gpu_memory(self.process).unmap(space, first, size)
         call.note(f"space {space}, {first:#x}-{last:#x}, flag {flag}, event {event}")
         call.push("Q", size)
+        self._signal(event)
+        return 0
+
+    # From nn::gpu::sdk::CreateSparseRegion: the GPU address space's index, the first and last GPU address
+    # of the region, the log2 of its page size (12 or 16), a byte below 2 (the page table allocation mode),
+    # a byte of the address space's description, a byte below 2 (the sync flag) and the index of the sync
+    # event, which the client waits on after the result. A sparse region reserves addresses with no memory
+    # behind them; siicl has no page tables to allocate, and reads there find nothing mapped.
+    @command(214, "command 214 (create sparse region)")
+    def CreateSparseRegion(self, call: Call) -> int:
+        space, first, last, page_log, mode, kind, sync, event = call.args("IQQB3xB3xB3xB3xI")
+        call.note(
+            f"space {space}, {first:#x}-{last:#x}, pages of {1 << page_log:#x}, mode {mode}, {kind}, "
+            f"sync {sync}, event {event}"
+        )
+        self._signal(event)
+        return 0
+
+    # From nn::gpu::sdk::ExecuteSparseMapRequests, which maps memory into sparse regions (NVN's
+    # nvnMemoryPoolMapVirtual, through NvRmGpu's remap): a u64 (1), the GPU address space's index, the size
+    # of a request as an unaligned u64, the sync flag byte and the index of the sync event. The requests
+    # are in an A buffer, and the client gets a result byte for each in a B buffer and reads a u64 after the
+    # result: the requests carried out. A request (SPARSE_MAP_REQUEST) is the GPU address, the size, four
+    # bytes (the last the memory kind), a u32, the memory handle (0 unmaps), a u32 and the offset into the
+    # memory. siicl maps as command 211 does, and answers 0 for each request.
+    @command(216, "command 216 (execute sparse map requests)")
+    def ExecuteSparseMapRequests(self, call: Call) -> int:
+        _, space, size, sync, event = call.args("QIQB3xI")
+        data = call.in_buffer(0)
+        count = len(data) // size if size >= SPARSE_MAP_REQUEST.size else 0
+        memory = gpu_memory(self.process)
+        failed = bytearray(count)
+        for i in range(count):
+            address, length, kind, handle, offset = SPARSE_MAP_REQUEST.unpack_from(data, i * size)
+            if handle and (handle not in memory.handles or offset + length > memory.handles[handle][1]):
+                failed[i] = SPARSE_MAP_FAILED  # memory that is gone, or too small: the pages stay as they were
+            elif handle:
+                memory.map(space, address, length, handle, offset)
+            else:
+                memory.unmap(space, address, length)
+            if i < 4:
+                call.note(f"{address:#x}+{length:#x} to handle {handle} + {offset:#x}, kind {kind}")
+        call.note(f"space {space}, {count} requests, sync {sync}, event {event}")
+        results = call.out_buffer(0)
+        call.write(results, bytes(failed[: results.size]).ljust(results.size, b"\0"))
+        call.push("Q", count)
         self._signal(event)
         return 0
 
@@ -586,6 +807,53 @@ class DisplaySession(Service):
     def WatchDisplay269(self, call: Call) -> int:
         return self._watch(call)
 
+    # Sent by the SDK's `QueryDisplayVrrSupported`.
+    @command(271, "command 271 (watch display)")
+    def WatchDisplay271(self, call: Call) -> int:
+        return self._watch(call)
+
+    # The same arguments, sent by the SDK's `GetDisplayVsyncEvent`: the event of command 31 with the id
+    # is the display's vsync. siicl signals it 60 times a second of guest time from the first watch on.
+    @command(261, "command 261 (watch vsync)")
+    def WatchVsync(self, call: Call) -> int:
+        index = call.arg("I", 8)
+        watched = self.__dict__.setdefault("vsyncs", set())
+        if index not in watched:  # the display's vsync, at 60 Hz of guest time
+            watched.add(index)
+            event = self.events.setdefault(1000 + index, Event(f"vi2 event 31/{index}"))
+            self.__dict__.setdefault("timers", []).append(
+                self.process.every(1 / VSYNC_HZ, lambda: event.signal(self.process))
+            )
+        return self._watch(call)
+
+    def close(self) -> None:
+        for timer in self.__dict__.pop("timers", ()):
+            self.process.stop_timer(timer)
+        self.__dict__.pop("vsyncs", None)
+
+    # A u32 (the id of command 261) and a copy of the readable event of command 31 with that id. The
+    # client reads one handle, then the result, and `GetDisplayVsyncEvent` gives the handle to the game
+    # as its vsync event. siicl answers with the same event.
+    @command(32, "command 32 (duplicate event)")
+    def DuplicateEvent(self, call: Call) -> int:
+        call.note(f"{call.arg('I')}")
+        try:
+            readable = self.process.handles.get(call.in_handle(0))
+        except IndexError, KeyError:
+            return INVALID_HANDLE
+        call.move(readable)
+        return 0
+
+    # A display name and two u64s. The SDK's `SetDisplay120HzRefreshRateCapability` sends it with 0 and 2
+    # to turn the capability off, so they look like capability bits and the mask of the bits it changes.
+    # The client reads only the result.
+    @command(301, "command 301 (refresh rate capability)")
+    def RefreshRateCapability(self, call: Call) -> int:
+        name = call.payload[:8].split(b"\0", 1)[0].decode("ascii", "replace")
+        bits, mask = call.args("QQ", 8)
+        call.note(f"{name!r}, bits {bits:#x}, mask {mask:#x}")
+        return 0
+
     # A display name ("default" in the sample) and a u32 (1); the client reads only the result.
     @command(101, "command 101 (open display)")
     def OpenDisplay(self, call: Call) -> int:
@@ -700,6 +968,67 @@ class GraphicsSupervisor(Service):
     def Command101(self, call: Call) -> int:
         return 0
 
+    # No arguments; the client reads a u32 after the result, and sends command 120 next when it is 1.
+    # siicl answers 1 and accepts 120, the path on which `nn::gsv::BootWithRemoteMemory` boots.
+    @command(126, "command 126")
+    def Command126(self, call: Call) -> int:
+        call.push("I", 1)
+        return 0
+
+    # No arguments; the client reads only the result.
+    @command(120, "command 120")
+    def Command120(self, call: Call) -> int:
+        return 0
+
+    @command(901, "command 901 (video decoder)")
+    def VideoDecoder901(self, call: Call) -> int:
+        return 0
+
+    @command(906, "command 906 (video decoder session)")
+    def VideoDecoder906(self, call: Call) -> int:
+        call.note(call.payload[:16].hex())
+        call.move(Session(VideoDecoderSession(self.process)))
+        return 0
+
+    # Sent by the movie library's `VideoDecoderBuffer::CalculateBufferRequirement`: 64 bytes describing the
+    # decoder (the second u64 holds the width and height less one, 16 bits each), then a u32 at 72. The
+    # client reads the size of the decoder's buffer and its alignment, as u64s after the result. The size
+    # is siicl's own estimate: four frames of 12 bits a pixel.
+    @command(991, "command 991 (decoder buffer size)")
+    def DecoderBufferSize(self, call: Call) -> int:
+        dims = call.arg("Q", 8)
+        width, height = (dims & 0xFFFF) + 1, (dims >> 16 & 0xFFFF) + 1
+        frame = -(-width // 64) * 64 * (-(-height // 64) * 64) * 3 // 2
+        size = -(-frame * 4 // 0x10000) * 0x10000
+        call.note(f"{width}x{height}: {size:#x}")
+        call.push("QQ", size, 0x1000)
+        return 0
+
+    # Sent by `VideoDecoderBuffer::Initialize` after it binds the buffer's native memory (114): the 64 bytes
+    # of 991, a u32 and the native memory's number. The client reads a u32 after the result, the number
+    # it names the buffer by. siicl numbers them from 1.
+    @command(911, "command 911 (decoder buffer)")
+    def DecoderBuffer(self, call: Call) -> int:
+        value, memory = call.args("II", 64)
+        buffers = self.__dict__.setdefault("decoder_buffers", {})
+        number = len(buffers) + 1
+        buffers[number] = memory
+        call.note(f"{value}, native memory {memory} -> {number}")
+        call.push("I", number)
+        return 0
+
+    # Sent next by `nn::codec::video::detail::InitializeServerContext`, with no arguments; the client
+    # reads only the result.
+    @command(1001, "command 1001")
+    def Command1001(self, call: Call) -> int:
+        return 0
+
+    # No arguments; the client reads one handle and then the result.
+    @command(1002, "command 1002")
+    def Command1002(self, call: Call) -> int:
+        call.move(Session(Session1002(self.process)))
+        return 0
+
     @command(1501, "command 1501 (image context)")
     def ImageContext1(self, call: Call) -> int:
         return 0
@@ -809,6 +1138,18 @@ class GraphicsSupervisor(Service):
         kind = self.native_memory.get(number, (None,))[0]
         self.native_memory[number] = (kind, size, (address, handle, offset))
         call.note(f"{number}: {address:#x} + {size:#x}, handle {handle}, offset {offset:#x}")
+        return 0
+
+    # `nn::gs::sdk::CreateNativeMemory` creates a native memory object for a range of the game's own
+    # memory: 111 first, then 114 with the number from 111, the memory's address and size (two unaligned
+    # u64s), a u64 (2 when the client asks for uncached memory, 0 otherwise) and a zero u64. The response
+    # carries only the result.
+    @command(114, "command 114 (bind native memory to process memory)")
+    def BindNativeMemoryToProcess(self, call: Call) -> int:
+        number, address, size, cache = call.args("IQQQ")
+        kind = self.native_memory.get(number, (None,))[0]
+        self.native_memory[number] = (kind, size, (address, None, 0))
+        call.note(f"{number}: {address:#x} + {size:#x}, {cache}")
         return 0
 
     # `nn::gpu::sdk::CreateNativeImageArray` then makes the window image in that memory with 429: the

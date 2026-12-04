@@ -62,6 +62,20 @@ SEND_SIGNALING_PCAS_B, SEND_SIGNALING_PCAS2_B = 0x2BC, 0x2C0
 SET_INLINE_QMD_ADDRESS_A, SET_INLINE_QMD_ADDRESS_B = 0x318, 0x31C  # where the inline QMD is kept, >> 8
 LOAD_INLINE_QMD_DATA, QMD_WORDS = 0x320, 64  # loading the last word launches the inline QMD
 PCAS2_SCHEDULES = {2, 3, 9, 10, 11}  # PCAS_ACTION values that launch the grid
+# The QMD's three semaphore releases, which the GPU carries out when the grid has finished: the word
+# each starts at. It holds the address's low word, then its high byte and the flags (clc6c0qmd.h:
+# ENABLE 23, REDUCTION_ENABLE 26, PAYLOAD64B 29, STRUCTURE_SIZE 31:30), then the payload's two words.
+QMD_RELEASES = (24, 28, 52)
+QMD_RELEASE_FOUR_WORDS, QMD_RELEASE_ONE_WORD, QMD_RELEASE_TWO_WORDS = 0, 1, 2  # the structure sizes
+# A QMD in memory runs once it is scheduled and its dependence count (DEPENDENCE_COUNTER, bits 157:142)
+# is down to 0; DECREMENT_DEPENDENCE counts it down. When it has run, it can act on one dependent QMD
+# (DEPENDENT_QMD0: the pointer >> 8 in word 15, then ENABLE bit 0 and ACTION bits 3:1 of word 16).
+PCAS_DECREMENT_DEPENDENCE, PCAS_INCREMENT_DEPENDENCE = 7, 0xC
+QMD_DEPENDENCE_WORD, QMD_DEPENDENCE_SHIFT = 4, 14
+QMD_DEPENDENT_POINTER, QMD_DEPENDENT_CONTROL = 15, 16
+DEPENDENT_SCHEDULE, DEPENDENT_INVALIDATE_COPY_SCHEDULE, DEPENDENT_DECREMENT = 1, 3, 4
+DEPENDENT_INCREMENT = -1  # not a dependent action: siicl's name for PCAS_INCREMENT_DEPENDENCE
+QMD_LAUNCH_LIMIT = 1024  # launches one method may start, so that QMDs scheduling each other stop
 
 # Methods that only set state: stored, and not reported as unknown. Byte ranges, end excluded.
 KNOWN_3D = (
@@ -409,25 +423,105 @@ class EngineCompute(MacroEngine):
 
     def __init__(self, executor: Executor, klass: int) -> None:
         super().__init__(executor, klass)
-        self.actions[SEND_SIGNALING_PCAS_B] = lambda v: self._dispatch() if v >> 1 & 1 else None
+        self.actions[SEND_SIGNALING_PCAS_B] = lambda v: self._act(DEPENDENT_SCHEDULE) if v >> 1 & 1 else None
         self.actions[SEND_SIGNALING_PCAS2_B] = self._pcas2
         self.actions[LOAD_INLINE_QMD_DATA + 4 * (QMD_WORDS - 1)] = lambda v: self._launch_inline()
+        # The QMDs in memory that an action has named and that haven't run: address -> [the dependence
+        # count left, scheduled]. The count is read from the QMD when an action first names it.
+        self.waiting: dict[int, list] = {}
 
     def _pcas2(self, value: int) -> None:
         action = value & 0xF
         if action in PCAS2_SCHEDULES:
-            self._dispatch()
-        elif action:  # the dependence and put actions schedule nothing themselves: count them
+            self._act(DEPENDENT_SCHEDULE)
+        elif action == PCAS_DECREMENT_DEPENDENCE:
+            self._act(DEPENDENT_DECREMENT)
+        elif action == PCAS_INCREMENT_DEPENDENCE:
+            self._act(DEPENDENT_INCREMENT)
+        elif action:  # the invalidate, put, prefetch and reference count actions schedule nothing: count them
             self.executor.counts[f"PCAS action {action:#x}"] += 1
 
-    def _dispatch(self) -> None:
-        qmd = tuple(self.state(LOAD_INLINE_QMD_DATA + 4 * i) for i in range(QMD_WORDS))
-        self.executor.event(Dispatch(self.state(SEND_PCAS_A) << 8, qmd, regs=self.regs))
+    def _act(self, action: int, address: int | None = None, words: tuple[int, ...] | None = None) -> None:
+        """Schedule the QMD at the address SEND_PCAS_A names, or count it down, and run what that makes
+        ready, along with what the QMDs that run do to their dependents. `words` launches an inline QMD
+        instead, at once."""
+        todo = [(action, self.state(SEND_PCAS_A) << 8 if address is None else address)]
+        launches = 0
+        while todo:
+            action, address = todo.pop(0)
+            if words is None:
+                entry = self.waiting.get(address)
+                if entry is None:
+                    qmd = self._read_qmd(address)
+                    count = qmd[QMD_DEPENDENCE_WORD] >> QMD_DEPENDENCE_SHIFT & 0xFFFF if qmd else 0
+                    entry = self.waiting[address] = [count, False]
+                if action == DEPENDENT_DECREMENT:
+                    entry[0] = max(entry[0] - 1, 0)
+                elif action == DEPENDENT_INCREMENT:
+                    entry[0] = min(entry[0] + 1, 0xFFFF)
+                else:
+                    entry[1] = True
+                if entry[0] or not entry[1]:
+                    continue
+                del self.waiting[address]
+            if launches == QMD_LAUNCH_LIMIT:
+                self.executor.note(f"QMDs launched each other {QMD_LAUNCH_LIMIT} times: siicl stopped them")
+                return
+            launches += 1
+            qmd = self._launch(address, words)
+            words = None
+            if qmd is not None and qmd[QMD_DEPENDENT_CONTROL] & 1:
+                dependent = qmd[QMD_DEPENDENT_CONTROL] >> 1 & 7
+                if dependent in (DEPENDENT_SCHEDULE, DEPENDENT_INVALIDATE_COPY_SCHEDULE, DEPENDENT_DECREMENT):
+                    todo.append((dependent, qmd[QMD_DEPENDENT_POINTER] << 8))
+                else:
+                    self.executor.semaphores.skipped[f"QMD dependent action {dependent}"] += 1
+
+    def _read_qmd(self, address: int) -> tuple[int, ...] | None:
+        raw = self.executor.read(address, QMD_WORDS * 4)
+        return struct.unpack(f"<{QMD_WORDS}I", raw) if raw is not None and len(raw) >= QMD_WORDS * 4 else None
+
+    def _launch(self, address: int, inline: tuple[int, ...] | None) -> tuple[int, ...] | None:
+        """Run a QMD: the dispatch, then its releases, read when it runs. Returns its words."""
+        regs = tuple(self.state(LOAD_INLINE_QMD_DATA + 4 * i) for i in range(QMD_WORDS))
+        self.executor.event(Dispatch(address, regs, inline=inline is not None, regs=self.regs))
+        qmd = inline if inline is not None else self._read_qmd(address)
+        if qmd is None:
+            self.executor.note(f"the QMD at {address:#x} is not mapped: its semaphores are not released")
+        else:
+            self._release(qmd)
+        return qmd
 
     def _launch_inline(self) -> None:
         qmd = tuple(self.state(LOAD_INLINE_QMD_DATA + 4 * i) for i in range(QMD_WORDS))
         address = (self.state(SET_INLINE_QMD_ADDRESS_A) << 32 | self.state(SET_INLINE_QMD_ADDRESS_B)) << 8
-        self.executor.event(Dispatch(address, qmd, inline=True, regs=self.regs))
+        self._act(DEPENDENT_SCHEDULE, address, qmd)
+
+    def _release(self, qmd: tuple[int, ...]) -> None:
+        """The semaphore releases a launch's QMD asks for. siicl's work has finished by now, so they
+        are written with the submit's other releases."""
+        semaphores = self.executor.semaphores
+        for at in QMD_RELEASES:
+            low, flags, payload_low, payload_high = qmd[at : at + 4]
+            if not flags >> 23 & 1:
+                continue
+            if flags >> 26 & 1:
+                semaphores.skipped["QMD release reduction"] += 1
+                continue
+            data = (
+                struct.pack("<Q", payload_high << 32 | payload_low)
+                if flags >> 29 & 1
+                else struct.pack("<I", payload_low)
+            )
+            size = flags >> 30
+            if size == QMD_RELEASE_FOUR_WORDS:
+                data = data.ljust(8, b"\0") + struct.pack("<Q", semaphores.timestamp() & 0xFFFF_FFFF_FFFF_FFFF)
+            elif size == QMD_RELEASE_TWO_WORDS:
+                data = data.ljust(8, b"\0")
+            elif size != QMD_RELEASE_ONE_WORD:
+                semaphores.skipped[f"QMD release structure {size}"] += 1
+                continue
+            self.executor.releases.append(gpfifo.Release((flags & 0xFF) << 32 | low, data, "compute"))
 
 
 class EngineInline(Engine):
@@ -492,6 +586,15 @@ class Executor:
             else:
                 self.engine(klass).write(write.method, write.value)
         return self.releases
+
+    def use_macros(self, ram: mme.MacroRam) -> None:
+        """Run the macros of another RAM from now on, as a channel bound to another group does. The
+        engines keep their state, and the channel its own data RAM."""
+        ram.dram = self.ram.dram
+        self.ram = ram
+        for engine in self.engines.values():
+            if (caller := getattr(engine, "caller", None)) is not None:
+                caller.ram = ram
 
     def engine(self, klass: int) -> Engine:
         engine = self.engines.get(klass)
