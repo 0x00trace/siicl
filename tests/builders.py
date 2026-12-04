@@ -153,15 +153,18 @@ def build_nso(
     data: bytes = b"data",
     *,
     compress=True,
+    zbic=False,
     hashed=True,
     bss=0x1000,
     module_id=b"\x11" * 32,
 ) -> bytes:
     segs = [text, rodata, data]
-    stored = [lz4.compress_block(s) if compress else s for s in segs]
+    pack = zbic_compress if zbic else lz4.compress_block
+    stored = [pack(s) if compress else s for s in segs]
     header = bytearray(0x100)
     header[0:4] = b"NSO0"
-    struct.pack_into("<I", header, 0x0C, (0b111 if compress else 0) | (0b111000 if hashed else 0))
+    flags = (0b111 if compress else 0) | (0b111000 if hashed else 0) | (0x80 if zbic else 0)
+    struct.pack_into("<I", header, 0x0C, flags)
     file_off, mem_off = 0x100, 0
     for i, s in enumerate(segs):
         struct.pack_into("<III", header, 0x10 + i * 0x10, file_off, mem_off, len(s))
@@ -173,6 +176,206 @@ def build_nso(
     for i, s in enumerate(segs):
         header[0xA0 + i * 0x20 : 0xC0 + i * 0x20] = hashlib.sha256(s).digest()
     return bytes(header) + b"".join(stored)
+
+
+# ZBIC (NSO flag bit 7) is Zstandard whose FSE table descriptions use binary
+# interpolative coding. The tests build ZBIC frames by compressing with the
+# standard library's Zstandard and recoding each table description, with code
+# kept apart from siicl.zbic so that a misreading of the format there can't
+# cancel out here.
+
+
+class _Bits:
+    def __init__(self, data: bytes, pos: int):
+        self.value = int.from_bytes(data[pos : pos + 64], "little")
+        self.start = pos
+        self.bit = 0
+
+    def peek(self, n: int) -> int:
+        return (self.value >> self.bit) & ((1 << n) - 1)
+
+    def take(self, n: int) -> int:
+        v = self.peek(n)
+        self.bit += n
+        return v
+
+    def end(self) -> int:
+        return self.start + (self.bit + 7) // 8
+
+
+def read_zstd_counts(data: bytes, pos: int) -> tuple[list[int], int, int]:
+    """Read a standard FSE table description: (counts, table log, end position)."""
+    bits = _Bits(data, pos)
+    table_log = bits.take(4) + 5
+    remaining = (1 << table_log) + 1
+    threshold = 1 << table_log
+    nbits = table_log + 1
+    counts: list[int] = []
+    previous_zero = False
+    while remaining > 1:
+        if previous_zero:
+            while True:
+                repeat = bits.take(2)
+                counts += [0] * repeat
+                if repeat != 3:
+                    break
+        most = 2 * threshold - 1 - remaining
+        if bits.peek(nbits - 1) < most:
+            count = bits.take(nbits - 1)
+        else:
+            count = bits.take(nbits)
+            if count >= threshold:
+                count -= most
+        count -= 1
+        remaining -= abs(count)
+        counts.append(count)
+        previous_zero = count == 0
+        while remaining < threshold:
+            nbits -= 1
+            threshold >>= 1
+    return counts, table_log, bits.end()
+
+
+def _bic_traversal(lo: int, hi: int) -> list[tuple[int, int, int]]:
+    if hi - lo < 2:
+        return []
+    mid = (lo + hi) // 2
+    return [(mid, lo, hi), *_bic_traversal(mid, hi), *_bic_traversal(lo, mid)]
+
+
+def bic_counts(counts: list[int], table_log: int, low_prob: bool) -> bytes:
+    """Code normalized counts as a ZBIC table description."""
+    max_symbol = len(counts) - 1
+    assert 1 <= max_symbol <= 52 and sum(abs(c) for c in counts) == 1 << table_log
+    cum = [0]
+    for c in counts:
+        cum.append(cum[-1] + c + low_prob)
+    size = 1 << max_symbol.bit_length()
+    cum += [cum[-1]] * (size + 1 - len(cum))
+    total = cum[-1] - (max_symbol + 1 if low_prob else 0)
+    # Digits in the order the decoder takes them, each with its radix.
+    digits = [(max_symbol - 1, 52), (table_log - 5, 8), (total - 1, 1 << table_log)]
+    for mid, lo, hi in [*_bic_traversal(0, size), (0, 0, 1)]:
+        if cum[lo] != cum[hi]:
+            digits.append((cum[mid] - cum[lo], cum[hi] - cum[lo] + 1))
+    # Encoders write the digits backward, spilling a byte whenever the state
+    # would pass 2**48 + 2**32, as the encoder in Atmosphere's zstd does. That
+    # rule loses a few tables (the decoder refills differently), so check each
+    # result and try again from another final state, which the decoder ignores.
+    for final in (0, *range(1 << 40, (1 << 40) + 64)):
+        out = bytearray()
+        state = final
+        for digit, radix in reversed(digits):
+            while (digit + radix * state) >> 32 > 0x10000:
+                out.append(state & 0xFF)
+                state >>= 8
+            state = digit + radix * state
+        while state:
+            out.append(state & 0xFF)
+            state >>= 8
+        if len(out) < 128 and _read_digits(bytes(out), [r for _, r in digits]) == [d for d, _ in digits]:
+            return bytes([low_prob << 7 | len(out)]) + bytes(out)
+    raise ValueError(f"cannot code the counts {counts} at table log {table_log}")
+
+
+def _read_digits(body: bytes, radices: list[int]) -> list[int] | None:
+    """The digits a ZBIC decoder takes from a description's bytes, or None if bytes are left over."""
+    left = len(body)
+
+    def refill(value: int) -> int:
+        nonlocal left
+        while left and value < 1 << 40:
+            left -= 1
+            value = value << 8 | body[left]
+        return value
+
+    value = refill(0)
+    digits = []
+    for radix in radices:
+        digits.append(value % radix)
+        value = refill(value // radix)
+    return None if left else digits
+
+
+def _recode(data: bytes, pos: int, low_prob: bool, stats: dict) -> tuple[bytes, int]:
+    counts, table_log, end = read_zstd_counts(data, pos)
+    low_prob = low_prob or min(counts) < 0
+    stats["low_prob"] = stats.get("low_prob", 0) + low_prob
+    stats["zero_runs"] = stats.get("zero_runs", 0) + (0 in counts)
+    return bic_counts(counts, table_log, low_prob), end
+
+
+def _recode_block(b: bytes, stats: dict) -> bytes:
+    out = bytearray()
+    kind, fmt = b[0] & 3, (b[0] >> 2) & 3
+    if kind < 2:
+        head = (1, 2, 1, 3)[fmt]
+        regen = int.from_bytes(b[:head], "little") >> (3 if fmt in (0, 2) else 4)
+        pos = head + (regen if kind == 0 else 1)
+        out += b[:pos]
+    else:
+        head, width = ((3, 10), (3, 10), (4, 14), (5, 18))[fmt]
+        fields = int.from_bytes(b[:head], "little") >> 4
+        regen, comp = fields & ((1 << width) - 1), fields >> width
+        lits = b[head : head + comp]
+        pos = head + comp
+        if kind == 2 and lits[0] < 128:
+            table, end = _recode(lits, 1, False, stats)
+            stats["huffman"] = stats.get("huffman", 0) + 1
+            weights = table + lits[end : 1 + lits[0]]
+            assert len(weights) < 128
+            lits = bytes([len(weights)]) + weights + lits[1 + lits[0] :]
+        while fmt and max(regen, len(lits)) >= 1 << ((10, 10, 14, 18)[fmt]):
+            fmt += 1
+        head, width = ((3, 10), (3, 10), (4, 14), (5, 18))[fmt]
+        out += (kind | fmt << 2 | regen << 4 | len(lits) << (4 + width)).to_bytes(head, "little")
+        out += lits
+    nseq = b[pos]
+    if nseq == 0:
+        return bytes(out + b[pos:])
+    if nseq < 128:
+        head = 1
+    elif nseq < 255:
+        head, nseq = 2, ((nseq - 128) << 8) + b[pos + 1]
+    else:
+        head, nseq = 3, b[pos + 1] + (b[pos + 2] << 8) + 0x7F00
+    modes = b[pos + head]
+    out += b[pos : pos + head + 1]
+    pos += head + 1
+    for shift in (6, 4, 2):
+        mode = modes >> shift & 3
+        if mode == 1:
+            out += b[pos : pos + 1]
+            pos += 1
+        elif mode == 2:
+            table, pos = _recode(b, pos, nseq >= 2048, stats)
+            stats["sequence"] = stats.get("sequence", 0) + 1
+            out += table
+    return bytes(out + b[pos:])
+
+
+def zbic_compress(data: bytes, level: int = 3, stats: dict | None = None) -> bytes:
+    """Compress data as one ZBIC frame; stats counts the table descriptions recoded."""
+    stats = {} if stats is None else stats
+    src = zstd.compress(data, level)
+    fhd = src[4]
+    single = fhd & 0x20
+    pos = 5 + (not single) + (0, 1, 2, 4)[fhd & 3] + (1 if single else 0, 2, 4, 8)[fhd >> 6]
+    out = bytearray(b"ZBIC" + src[4:pos])
+    while True:
+        word = int.from_bytes(src[pos : pos + 3], "little")
+        last, kind, size = word & 1, word >> 1 & 3, word >> 3
+        body = src[pos + 3 : pos + 3 + (1 if kind == 1 else size)]
+        if kind == 2:
+            body = _recode_block(body, stats)
+            stats["blocks"] = stats.get("blocks", 0) + 1
+            out += (last | kind << 1 | len(body) << 3).to_bytes(3, "little") + body
+        else:  # raw or RLE: an RLE block's size is the size it regenerates
+            out += src[pos : pos + 3] + body
+        pos += 3 + (1 if kind == 1 else size)
+        if last:
+            break
+    return bytes(out + src[pos:])
 
 
 def kac_svcs(svcs) -> list[int]:

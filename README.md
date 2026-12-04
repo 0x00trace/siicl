@@ -74,6 +74,7 @@ git config core.hooksPath .githooks
 - [docs/roadmap.md](docs/roadmap.md): the milestones from the research tools to parity with the console, and the status of each stage. `uv run siicl roadmap` redraws its chart from the stage tables
 - [docs/nup-format.md](docs/nup-format.md): the NUP container, as worked out from a sample
 - [docs/vzip-format.md](docs/vzip-format.md): the VZIP archive in a NUP container's romfs
+- [docs/zbic-format.md](docs/zbic-format.md): ZBIC, the Zstandard variant that compresses some NSO segments
 - [docs/shader-format.md](docs/shader-format.md): the compiled GPU shader binaries in a VZIP archive
 - [docs/sass-decoder.md](docs/sass-decoder.md): the GPU instruction decoder and the encoding it reads
 - [docs/interpreter.md](docs/interpreter.md): the reference interpreter that runs compute programs on the CPU

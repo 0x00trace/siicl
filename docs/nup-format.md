@@ -110,5 +110,5 @@ Kinds seen: 1 (a copy of the NPDM), 3 (a JPEG image, probably the icon), 5 and 8
 
 ## Contents of the samples
 
-- The data is decrypted. The executables are `NSO0` files and the process descriptor is a standard `META` NPDM, so Switch 1 tools for those formats apply. In one sample, the main executable's segments use a compression other than LZ4 (flags 0x40 and 0x80 are set in its header), which siicl doesn't read yet: each segment starts with the magic `ZBIC` where a Zstandard frame has its magic, and the frame header and block headers that follow read as Zstandard's, but a standard Zstandard decoder refuses the blocks.
+- The data is decrypted. The executables are `NSO0` files and the process descriptor is a standard `META` NPDM, so Switch 1 tools for those formats apply. In one sample, the main executable's segments use ZBIC compression instead of LZ4 (flag 0x80 in its header; it also sets 0x40, an execute-only text segment). ZBIC is Zstandard with a different coding of its FSE table descriptions, described in [zbic-format.md](zbic-format.md).
 - In two samples the romfs holds one large file stored without compression: a VZIP archive, described in [vzip-format.md](vzip-format.md). In the third, the romfs is the game's own tree of files, each stored without compression.
