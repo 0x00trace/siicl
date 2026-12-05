@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Run siicl natively on Windows from WSL.
 #
-#   scripts/windows.sh sync          copy the checkout and the Windows DLLs to the Windows side
-#   scripts/windows.sh run ARGS...   sync, then run `siicl ARGS...` there with uv for Windows
-#   scripts/windows.sh test ARGS...  sync, then run `pytest ARGS...` there
+#   scripts/windows.sh sync                copy the checkout and the Windows DLLs to the Windows side
+#   scripts/windows.sh run ARGS...         sync, then run `siicl ARGS...` there with uv for Windows
+#   scripts/windows.sh test ARGS...        sync, then run `pytest ARGS...` there
+#   scripts/windows.sh exe ARGS...         cross-build the Rust siicl.exe in WSL, then run `siicl.exe ARGS...` there
+#   scripts/windows.sh cargo-test [ARGS]   cross-build the Rust test executables, then run each there
 #
 # The repository stays on WSL's disk: Windows reads WSL's files several times slower than WSL
 # copies them. So the script copies the files git tracks or doesn't ignore, and the DLLs that the MinGW build
@@ -20,6 +22,12 @@
 # at full speed.
 #
 # Needs uv for Windows (winget.exe install astral-sh.uv), which fetches Python and Unicorn.
+#
+# exe and cargo-test build the Rust workspace for x86_64-pc-windows-gnu with MinGW-w64 (pacman
+# package mingw-w64-gcc, and `rustup target add x86_64-pc-windows-gnu`). dynarmic is linked into
+# each program, so no DLL goes with them. cargo-test passes ARGS to `cargo test --no-run`
+# (--workspace when there are none), and what follows a -- to each test executable; it copies the
+# executables to rust-tests in the run folder, and siicl.exe goes to bin.
 set -euo pipefail
 
 repo=$(git -C "$(dirname "$0")/.." rev-parse --show-toplevel)
@@ -29,6 +37,7 @@ windows_env() {
 }
 
 dest=${SIICL_WINDOWS_DIR:-$(wslpath "$(windows_env USERPROFILE)")/siicl}
+target=x86_64-pc-windows-gnu
 
 uv_exe() {
     if command -v uv.exe >/dev/null; then
@@ -45,14 +54,20 @@ uv_exe() {
     exit 1
 }
 
-sync() {
-    local marker=$dest/.siicl-run-folder dll_marker=$dest/.siicl-run-folder-dlls all list f g dll name
-    local -A keep=() keep_folded=() built=() managed=([lz4.dll]=1 [siicl_dynarmic.dll]=1)
+# Refuse a run folder that this script didn't make.
+check_run_folder() {
+    local marker=$dest/.siicl-run-folder
     if [[ -d $dest && ! -e $marker && -n $(ls -A "$dest") ]]; then
         echo "$dest holds files this script did not copy. Choose a new folder with SIICL_WINDOWS_DIR, or," >&2
         echo "if an earlier version of this script made it, adopt it with: touch '$marker'" >&2
         exit 1
     fi
+}
+
+sync() {
+    local marker=$dest/.siicl-run-folder dll_marker=$dest/.siicl-run-folder-dlls all list f g dll name
+    local -A keep=() keep_folded=() built=() managed=([lz4.dll]=1 [siicl_dynarmic.dll]=1)
+    check_run_folder
     if [[ -L $marker || -L $dll_marker ]]; then
         echo "$dest: a list of copied files is a link; remove it" >&2
         exit 1
@@ -163,6 +178,77 @@ run_in_dest() {
     PYTHONUTF8=1 WSLENV="${WSLENV:+$WSLENV:}PYTHONUTF8" "$uv" run "$1" "${args[@]}"
 }
 
+# The executables that `cargo ARGS --message-format=json` builds for Windows, one path a line.
+# With --test-only, only test executables.
+cargo_executables() {
+    local filter=.
+    if [[ $1 == --test-only ]]; then
+        filter='"test":true'
+        shift
+    fi
+    (cd "$repo" && cargo "$@" --target "$target" --message-format=json) \
+        | grep '"reason":"compiler-artifact"' | grep -e "$filter" | grep -o '"executable":"[^"]*"' | cut -d'"' -f4 \
+        || true
+}
+
+# A folder of the run folder that holds only what this script copies there.
+script_folder() {
+    local dir=$dest/$1
+    check_run_folder
+    if [[ -L $dir ]] || ! in_run_folder "$1/x"; then
+        echo "$dir is a link; remove it" >&2
+        exit 1
+    fi
+    mkdir -p "$dir"
+    touch "$dest/.siicl-run-folder"
+}
+
+run_exe() {
+    local exe args
+    exe=$(cargo_executables build --release -p siicl | grep '/siicl\.exe$' | tail -n 1)
+    if [[ -z $exe ]]; then
+        echo "cargo built no siicl.exe" >&2
+        exit 1
+    fi
+    script_folder bin
+    # An unchanged siicl.exe stays: Windows can't replace one that is running.
+    cmp -s "$exe" "$dest/bin/siicl.exe" || cp -f "$exe" "$dest/bin/siicl.exe"
+    mapfile -t args < <(windows_args "$@")
+    cd "$dest"
+    ./bin/siicl.exe "${args[@]}"
+}
+
+cargo_test() {
+    local cargo_args=() test_args=() after=0 arg exes exe failed=0
+    for arg in "$@"; do
+        if ((after)); then
+            test_args+=("$arg")
+        elif [[ $arg == -- ]]; then
+            after=1
+        else
+            cargo_args+=("$arg")
+        fi
+    done
+    ((${#cargo_args[@]})) || cargo_args=(--workspace)
+    mapfile -t exes < <(cargo_executables --test-only test --no-run "${cargo_args[@]}")
+    if ((${#exes[@]} == 0)); then
+        echo "cargo built no test executables" >&2
+        exit 1
+    fi
+    script_folder rust-tests
+    rm -f -- "$dest"/rust-tests/*.exe
+    cp -f -- "${exes[@]}" "$dest/rust-tests/"
+    cd "$dest/rust-tests"
+    for exe in *.exe; do
+        echo "== $exe"
+        "./$exe" "${test_args[@]}" || failed=$((failed + 1))
+    done
+    if ((failed)); then
+        echo "$failed test executables failed" >&2
+        exit 1
+    fi
+}
+
 case ${1:-} in
 sync)
     sync
@@ -176,8 +262,14 @@ test)
     sync
     run_in_dest pytest "${@:2}"
     ;;
+exe)
+    run_exe "${@:2}"
+    ;;
+cargo-test)
+    cargo_test "${@:2}"
+    ;;
 *)
-    sed -n '4,6p' "$0" | sed 's/^# *//'
+    sed -n '4,8p' "$0" | sed 's/^# *//'
     exit 2
     ;;
 esac

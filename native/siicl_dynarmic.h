@@ -1,6 +1,7 @@
 /* C interface to dynarmic for siicl.
  *
- * siicl loads this library with ctypes (src/siicl/dynarmic.py). A machine holds the guest
+ * siicl loads this library with ctypes (src/siicl/dynarmic.py), and the Rust crate siicl-cpu links
+ * it into the siicl program as a static library (SD_STATIC). A machine holds the guest
  * address space and the exclusive monitor that its cores share; a core is one AArch64 CPU.
  * Guest memory is host memory that the caller owns and maps page by page.
  */
@@ -13,7 +14,9 @@
 extern "C" {
 #endif
 
-#ifdef _WIN32
+#if defined(SD_STATIC)
+#define SD_API
+#elif defined(_WIN32)
 #define SD_API __declspec(dllexport)
 #else
 #define SD_API __attribute__((visibility("default")))
