@@ -64,6 +64,7 @@
 //! These semantics follow Mesa's public MME64 simulator (MIT), which siicl only read.
 
 use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The register that reads zero; registers below it are general.
 pub const ZERO: u8 = 24;
@@ -407,13 +408,70 @@ impl Plan {
     }
 }
 
-/// The macro RAM of the 3D class, which the compute class shares: the instruction words, each
-/// slot's start, the data RAM, and the upload positions.
-pub struct MacroRam {
+/// The instructions and each slot's start address: the part of the macro RAM that the channels of
+/// a group share.
+pub struct MacroCode {
     words: Box<[u32; WORDS]>,
     plans: Box<[Plan; INSTRUCTIONS]>,
     /// Where each slot's macro starts, in instructions.
     pub starts: [u32; SLOTS],
+}
+
+impl fmt::Debug for MacroCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MacroCode").finish_non_exhaustive()
+    }
+}
+
+impl MacroCode {
+    fn new() -> Self {
+        let blank = Plan::new(&Instruction::decode(0, 0, 0));
+        MacroCode {
+            words: vec![0; WORDS].into_boxed_slice().try_into().unwrap(),
+            plans: vec![blank; INSTRUCTIONS]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+            starts: [0; SLOTS],
+        }
+    }
+
+    /// The instruction words.
+    pub fn words(&self) -> &[u32] {
+        &self.words[..]
+    }
+
+    /// Stores one word, and decodes again the instruction it belongs to.
+    fn store(&mut self, pointer: usize, word: u32) {
+        let index = pointer / 3;
+        self.words[pointer] = word;
+        let w = &self.words[index * 3..index * 3 + 3];
+        self.plans[index] = Plan::new(&Instruction::decode(w[0], w[1], w[2]));
+    }
+
+    /// The instruction at `index` (modulo the RAM's size).
+    pub fn instruction(&self, index: usize) -> Instruction {
+        let i = index % INSTRUCTIONS * 3;
+        Instruction::decode(self.words[i], self.words[i + 1], self.words[i + 2])
+    }
+}
+
+/// The code, locked. No lock is held while another is taken, so a panic is the only way to poison
+/// it, and the code is still whole after one.
+fn lock(code: &Mutex<MacroCode>) -> MutexGuard<'_, MacroCode> {
+    code.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn new_dram() -> Box<[u32; DATA_WORDS]> {
+    vec![0; DATA_WORDS].into_boxed_slice().try_into().unwrap()
+}
+
+/// A channel's macro RAM: the code (the instructions and each slot's start), which the channels of
+/// a group share (see [`MacroRam::sharing_code`]), and a data RAM and upload positions of its own.
+/// The 3D class uploads macros and the compute class of the same channel calls them.
+#[derive(Debug)]
+pub struct MacroRam {
+    code: Arc<Mutex<MacroCode>>,
     /// The data RAM that DREAD and DWRITE share across all macros.
     pub dram: Box<[u32; DATA_WORDS]>,
     /// Where the next instruction word goes, in words.
@@ -430,23 +488,33 @@ impl Default for MacroRam {
 
 impl MacroRam {
     pub fn new() -> Self {
-        let blank = Plan::new(&Instruction::decode(0, 0, 0));
         MacroRam {
-            words: vec![0; WORDS].into_boxed_slice().try_into().unwrap(),
-            plans: vec![blank; INSTRUCTIONS]
-                .into_boxed_slice()
-                .try_into()
-                .unwrap(),
-            starts: [0; SLOTS],
-            dram: vec![0; DATA_WORDS].into_boxed_slice().try_into().unwrap(),
+            code: Arc::new(Mutex::new(MacroCode::new())),
+            dram: new_dram(),
             pointer: 0,
             slot: 0,
         }
     }
 
-    /// The instruction words.
-    pub fn words(&self) -> &[u32] {
-        &self.words[..]
+    /// A RAM with this one's code, which an upload through either changes for both, and with a
+    /// data RAM and upload positions of its own.
+    pub fn sharing_code(&self) -> MacroRam {
+        MacroRam {
+            code: Arc::clone(&self.code),
+            dram: new_dram(),
+            pointer: 0,
+            slot: 0,
+        }
+    }
+
+    /// Whether the two RAMs share their code.
+    pub fn shares_code_with(&self, other: &MacroRam) -> bool {
+        Arc::ptr_eq(&self.code, &other.code)
+    }
+
+    /// The code, locked: release it before running a macro of this RAM.
+    pub fn code(&self) -> MutexGuard<'_, MacroCode> {
+        lock(&self.code)
     }
 
     /// LOAD_MME_INSTRUCTION_RAM_POINTER: `value` counts instructions.
@@ -456,10 +524,7 @@ impl MacroRam {
 
     /// LOAD_MME_INSTRUCTION_RAM: one word, and the instruction it belongs to decoded again.
     pub fn load(&mut self, word: u32) {
-        let index = self.pointer / 3;
-        self.words[self.pointer] = word;
-        let w = &self.words[index * 3..index * 3 + 3];
-        self.plans[index] = Plan::new(&Instruction::decode(w[0], w[1], w[2]));
+        lock(&self.code).store(self.pointer, word);
         self.pointer = (self.pointer + 1) % WORDS;
     }
 
@@ -470,7 +535,7 @@ impl MacroRam {
 
     /// LOAD_MME_START_ADDRESS_RAM.
     pub fn start_address(&mut self, value: u32) {
-        self.starts[self.slot] = value % INSTRUCTIONS as u32;
+        lock(&self.code).starts[self.slot] = value % INSTRUCTIONS as u32;
         self.slot = (self.slot + 1) % SLOTS;
     }
 
@@ -498,8 +563,7 @@ impl MacroRam {
 
     /// The instruction at `index` (modulo the RAM's size).
     pub fn instruction(&self, index: usize) -> Instruction {
-        let i = index % INSTRUCTIONS * 3;
-        Instruction::decode(self.words[i], self.words[i + 1], self.words[i + 2])
+        lock(&self.code).instruction(index)
     }
 
     /// Starts a call of `slot` with its first parameter.
@@ -564,13 +628,19 @@ pub struct MacroCall {
     loop_end: i64,
     method: u32,
     inc: u32,
+    /// The code the call began with: a channel that moves to another group's macros finishes the
+    /// call it is in with the code it started.
+    code: Option<Arc<Mutex<MacroCode>>>,
 }
 
 impl MacroCall {
     /// A call of `slot` from where the RAM's start address table points, with no parameters yet.
     pub fn new(ram: &MacroRam, slot: usize) -> Self {
         let slot = slot % SLOTS;
-        MacroCall::at(slot, ram.starts[slot])
+        MacroCall {
+            code: Some(Arc::clone(&ram.code)),
+            ..MacroCall::at(slot, ram.code().starts[slot])
+        }
     }
 
     /// A call of `slot` that starts at instruction `base`.
@@ -594,6 +664,7 @@ impl MacroCall {
             loop_end: 0,
             method: 0,
             inc: 0,
+            code: None,
         }
     }
 
@@ -612,7 +683,8 @@ impl MacroCall {
         &self.file[..usize::from(GENERAL_REGISTERS)]
     }
 
-    /// Gives the call its next parameter and runs it as far as it can go.
+    /// Gives the call its next parameter and runs it as far as it can go. The instructions come
+    /// from the code the call began with, and DREAD and DWRITE use `ram`'s data RAM.
     pub fn feed(
         &mut self,
         ram: &mut MacroRam,
@@ -628,7 +700,9 @@ impl MacroCall {
     }
 
     fn run(&mut self, ram: &mut MacroRam, host: &mut impl MacroHost) -> Result<(), MacroError> {
-        let MacroRam { plans, dram, .. } = ram;
+        let code = Arc::clone(self.code.as_ref().unwrap_or(&ram.code));
+        let code = lock(&code);
+        let (plans, dram) = (&code.plans, &mut ram.dram);
         loop {
             let p = &plans[(self.base + self.ip) as usize % INSTRUCTIONS];
             if self.used + usize::from(p.want0) + usize::from(p.want1) > self.params.len() {
@@ -900,75 +974,10 @@ impl Caller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit::*;
     use std::collections::HashMap;
 
     const M32: u32 = u32::MAX;
-    const A0: Alu = Alu {
-        op: ADD,
-        dst: ZERO,
-        src0: ZERO,
-        src1: ZERO,
-        imm: 0,
-    };
-    const O0: Out = Out { method: 0, emit: 0 };
-
-    fn alu(op: u8, dst: u8, src0: u8, src1: u8, imm: i64) -> Alu {
-        Alu {
-            op,
-            dst,
-            src0,
-            src1,
-            imm: (imm & 0xFFFF) as u16,
-        }
-    }
-
-    /// `alu(ADD, imm=...)`: an ALU that only puts its immediate in front of the outputs.
-    fn put(imm: i64) -> Alu {
-        alu(ADD, ZERO, ZERO, ZERO, imm)
-    }
-
-    fn out(method: u8, emit: u8) -> Out {
-        Out { method, emit }
-    }
-
-    fn inst(alu0: Alu, alu1: Alu, out0: Out, out1: Out) -> Instruction {
-        Instruction {
-            alu0,
-            alu1,
-            out0,
-            out1,
-            ..Instruction::default()
-        }
-    }
-
-    /// An instruction with ALU 0 only.
-    fn one(alu0: Alu) -> Instruction {
-        inst(alu0, A0, O0, O0)
-    }
-
-    fn ended(i: Instruction) -> Instruction {
-        Instruction {
-            end_next: true,
-            ..i
-        }
-    }
-
-    fn emit_method(method: u32, inc: u32) -> i64 {
-        i64::from(method >> 2 | inc << 12)
-    }
-
-    /// Words of a macro: the instructions and a NOP, with the last instruction marked so the macro
-    /// ends after the NOP.
-    fn program(insts: &[Instruction], end: bool) -> Vec<u32> {
-        let mut insts = insts.to_vec();
-        if end {
-            let last = insts.len() - 1;
-            insts[last].end_next = true;
-        }
-        insts.push(Instruction::default());
-        insts.iter().flat_map(|i| i.encode()).collect()
-    }
-
     #[derive(Default)]
     struct Host {
         state: HashMap<u32, u32>,
@@ -1037,16 +1046,6 @@ mod tests {
         fn values(&self) -> Vec<u32> {
             self.host.emits.iter().map(|e| e.1).collect()
         }
-    }
-
-    /// Emits register r to `method`: ALU0 = r + 0, method from imm1.
-    fn emit_reg(r: u8, method: u32) -> Instruction {
-        inst(
-            alu(ADD, ZERO, r, ZERO, 0),
-            put(emit_method(method, 0)),
-            out(OUT_IMM1, OUT_ALU0),
-            O0,
-        )
     }
 
     /// op(x, y) with x and y passed as parameters.
@@ -1591,8 +1590,8 @@ mod tests {
         assert!(ram.write(LOAD_MME_START_ADDRESS_RAM, 99));
         assert!(ram.write(LOAD_MME_START_ADDRESS_RAM, 5));
         assert!(!ram.write(0x200, 1));
-        assert_eq!(ram.words()[15..18], words[..3]);
-        assert_eq!(ram.starts[6..8], [99, 5]);
+        assert_eq!(ram.code().words()[15..18], words[..3]);
+        assert_eq!(ram.code().starts[6..8], [99, 5]);
         let mut host = Host::default();
         ram.begin(&mut host, 7, 0x55).unwrap();
         assert_eq!(host.emits, [(0x480, 0x55)]);

@@ -1518,7 +1518,7 @@ fn reserve(buffer: &mut Vec<u8>, len: usize) -> Result<(), String> {
 
 /// A buffer of `n` zero bytes, or Err where Python raises MemoryError. The allocator hands the
 /// memory over zeroed, so pages nothing writes are never touched.
-fn zeroed(n: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn zeroed(n: usize) -> Result<Vec<u8>, String> {
     if n == 0 {
         return Ok(Vec::new());
     }

@@ -535,6 +535,11 @@ pub enum Skipped {
     HostReduction,
     /// A 3D report of a counter siicl does not keep: it reads zero.
     Report3D(u32),
+    /// A QMD's dependent action other than schedule and decrement.
+    QmdDependentAction(u32),
+    QmdReleaseReduction,
+    /// A QMD release of a structure size siicl does not know.
+    QmdReleaseStructure(u32),
 }
 
 impl fmt::Display for Skipped {
@@ -545,6 +550,9 @@ impl fmt::Display for Skipped {
             }
             Skipped::HostReduction => f.write_str("host semaphore reduction"),
             Skipped::Report3D(counter) => write!(f, "3D report {counter}"),
+            Skipped::QmdDependentAction(action) => write!(f, "QMD dependent action {action}"),
+            Skipped::QmdReleaseReduction => f.write_str("QMD release reduction"),
+            Skipped::QmdReleaseStructure(size) => write!(f, "QMD release structure {size}"),
         }
     }
 }
@@ -593,7 +601,8 @@ impl Semaphores {
         });
     }
 
-    fn skip(&mut self, what: Skipped) {
+    /// Counts an operation siicl does not perform.
+    pub fn skip(&mut self, what: Skipped) {
         match self.skipped.iter_mut().find(|(k, _)| *k == what) {
             Some((_, n)) => *n += 1,
             None => self.skipped.push((what, 1)),

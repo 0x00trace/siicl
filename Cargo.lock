@@ -1295,6 +1295,9 @@ dependencies = [
 [[package]]
 name = "siicl-gpu"
 version = "0.1.0"
+dependencies = [
+ "siicl-gpu",
+]
 
 [[package]]
 name = "siicl-host"
