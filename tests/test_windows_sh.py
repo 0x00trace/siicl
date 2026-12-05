@@ -88,3 +88,15 @@ def test_copies_never_follow_a_link_out_of_the_run_folder(tmp_path):
     assert (out.returncode, out.stdout) == (0, "help\n"), out.stderr
     assert outside.read_text(encoding="utf-8") == "other build"
     assert not (run / "bin" / "siicl.exe").is_symlink()
+
+
+def test_lists_are_never_written_through_a_link(tmp_path):
+    run = tmp_path / "run"
+    (run / "rust-tests").mkdir(parents=True)
+    (run / ".siicl-run-folder").touch()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep", encoding="utf-8")
+    (run / "rust-tests" / ".siicl-rust-tests.new").symlink_to(outside)
+    assert windows(tmp_path, "cargo-test", exe=program(tmp_path / "build" / "a.exe")).returncode == 0
+    assert outside.read_text(encoding="utf-8") == "keep"
+    assert (run / "rust-tests" / ".siicl-rust-tests").read_text(encoding="utf-8") == "a.exe\n"

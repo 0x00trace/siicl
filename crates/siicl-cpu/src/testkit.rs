@@ -807,7 +807,7 @@ fn encode(program: &Program, index: usize, pc: u64, text: &str) -> Result<u32, S
                 | rz(*rd)?)
         }
         ("pacga", [R(rd), R(rn), R(rm)]) if rd.wide && rn.wide && rm.wide => {
-            let rm = if rm.sp { 31 } else { rz(*rm)? };
+            let rm = rsp(*rm)?;
             Ok(0x9AC03000 | rm << 16 | rz(*rn)? << 5 | rz(*rd)?)
         }
 

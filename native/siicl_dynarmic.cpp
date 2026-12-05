@@ -364,23 +364,24 @@ sd_machine* sd_machine_create(uint32_t address_bits, uint32_t cores) {
     if (address_bits < 13 || address_bits > 48 || cores == 0) {
         return nullptr;
     }
-    auto m = std::make_unique<sd_machine>();
-    m->address_bits = address_bits;
-    m->pages = size_t{1} << (address_bits - PAGE_BITS);
-    m->fast = reserve<void*>(m->pages);
-    m->host = reserve<uint8_t*>(m->pages);
-    m->perm = reserve<uint8_t>(m->pages);
-    if (!m->fast || !m->host || !m->perm) {
-        sd_machine_destroy(m.release());
-        return nullptr;
-    }
+    sd_machine* m = nullptr;
     try {
+        m = new sd_machine;
+        m->address_bits = address_bits;
+        m->pages = size_t{1} << (address_bits - PAGE_BITS);
+        m->fast = reserve<void*>(m->pages);
+        m->host = reserve<uint8_t*>(m->pages);
+        m->perm = reserve<uint8_t>(m->pages);
+        if (!m->fast || !m->host || !m->perm) {
+            sd_machine_destroy(m);
+            return nullptr;
+        }
         m->monitor = std::make_unique<Dynarmic::ExclusiveMonitor>(cores);
+        return m;
     } catch (...) {  // such as std::bad_alloc; no C++ exception may leave the C interface
-        sd_machine_destroy(m.release());
+        sd_machine_destroy(m);
         return nullptr;
     }
-    return m.release();
 }
 
 void sd_machine_destroy(sd_machine* m) {

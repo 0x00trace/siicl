@@ -326,6 +326,7 @@ fn refuses_what_it_does_not_know_with_the_line() {
         ("add xzr, x0, #1", "zero register"),
         ("orr xzr, x0, #1", "zero register"),
         ("stg xzr, [x1]", "zero register"),
+        ("pacga x0, x1, xzr", "zero register"),
         ("add x0, x0, #-9223372036854775808", "out of range"),
     ] {
         let err = try_assemble(source).unwrap_err();

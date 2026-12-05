@@ -140,6 +140,7 @@ sync() {
 
 # Replace a list in the run folder by renaming a copy made beside it, so a link is never followed.
 publish() {
+    rm -f -- "$2.new"
     cp "$1" "$2.new"
     mv -f -- "$2.new" "$2"
 }
@@ -246,8 +247,8 @@ cargo_test() {
     list=$(mktemp)
     cargo_build "$list" --test-only test --no-run "${cargo_args[@]}"
     mapfile -t exes <"$list"
-    rm -f "$list"
     if ((${#exes[@]} == 0)); then
+        rm -f "$list"
         echo "cargo built no test executables" >&2
         exit 1
     fi
@@ -264,8 +265,9 @@ cargo_test() {
     fi
     for exe in "${exes[@]}"; do
         basename "$exe"
-    done >"$marker.new"
-    mv -f -- "$marker.new" "$marker"
+    done >"$list"
+    publish "$list" "$marker"
+    rm -f "$list"
     for exe in "${exes[@]}"; do
         name=$(basename "$exe")
         rm -f -- "$dir/$name"  # never copy through a link
