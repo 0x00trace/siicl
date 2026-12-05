@@ -2,7 +2,7 @@
 //!
 //! The kernel keeps each kind of object in a list of its own, and an object is named by its index
 //! there (an id), so objects refer to each other without shared ownership. A port of the objects
-//! in the reference's \`siicl.kernel\`.
+//! in the reference's `siicl.kernel`.
 
 use std::collections::BTreeMap;
 use std::fmt;

@@ -1,6 +1,6 @@
 //! The boot log: where the modules and the main thread were placed, then a line for each thing the
 //! threads do, which a run of the same line from the same thread writes once and then counts. A
-//! port of the reference's \`siicl.boot.write_setup\` and \`siicl.kernel.Process.trace\`; see
+//! port of the reference's `siicl.boot.write_setup` and `siicl.kernel.Process.trace`; see
 //! docs/boot.md.
 
 use std::io::{self, Write};
@@ -59,7 +59,9 @@ pub fn write_setup(kernel: &Kernel, gpu: &str, log: &mut dyn Write) -> io::Resul
 /// line from the same thread is written once, then counted. Nothing else writes to the writer
 /// while the log has it, so a count always follows its line.
 ///
-/// A write that fails is kept and ends the log's writing; [\`BootLog::finish\`] returns it.
+/// A write that fails is kept and ends the log's writing; [`BootLog::finish`] returns it. Call
+/// `finish` on every path, a run that fails too: the reference writes the last line's count in a
+/// `finally`.
 pub struct BootLog<W: Write> {
     out: W,
     last: Option<(usize, String)>,

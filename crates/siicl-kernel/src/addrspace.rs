@@ -4,9 +4,9 @@
 //! instead of random ones, so every run places everything at the same address. The kernel reports
 //! these regions to the game through GetInfo, so the game finds them itself.
 //!
-//! Every mapping is backed by host memory that siicl allocates ([\`Memory\`]). The CPU maps the guest
+//! Every mapping is backed by host memory that siicl allocates ([`Memory`]). The CPU maps the guest
 //! pages straight onto it, so two guest ranges can share the same memory, as MapMemory and shared
-//! memory need. A port of the reference's \`siicl.addrspace\`.
+//! memory need. A port of the reference's `siicl.addrspace`.
 
 use std::fmt;
 use std::ptr::NonNull;
@@ -132,10 +132,10 @@ pub const LAYOUT_39BIT: Layout = Layout {
 };
 
 /// Zeroed host memory that backs guest pages, which ranges of guest addresses share through an
-/// \`Rc\`. The host commits its pages when they are first touched.
+/// `Rc`. The host commits its pages when they are first touched.
 ///
-/// The guest's code reads and writes it inside [\`siicl_cpu::Core::run\`], and the kernel only
-/// between runs, on the same thread: a \`Memory\` can't leave that thread, and its bytes are only
+/// The guest's code reads and writes it inside [`siicl_cpu::Core::run`], and the kernel only
+/// between runs, on the same thread: a `Memory` can't leave that thread, and its bytes are only
 /// copied in and out, never lent as a slice.
 pub struct Memory {
     _host: HostMemory,
@@ -171,7 +171,7 @@ impl Memory {
         end_of(offset, len as u64) <= u128::from(self.len)
     }
 
-    /// Copy out \`out.len()\` bytes from offset; false when they run past the end.
+    /// Copy out `out.len()` bytes from offset; false when they run past the end.
     pub fn read(&self, offset: u64, out: &mut [u8]) -> bool {
         if !self.holds(offset, out.len()) {
             return false;
@@ -301,7 +301,7 @@ impl From<siicl_cpu::Error> for AddressSpaceError {
 
 type Result<T> = std::result::Result<T, AddressSpaceError>;
 
-/// What [\`AddressSpace::update\`] changes; None leaves a field as it is.
+/// What [`AddressSpace::update`] changes; None leaves a field as it is.
 #[derive(Clone, Debug, Default)]
 pub struct Update {
     pub perm: Option<u32>,
@@ -310,7 +310,7 @@ pub struct Update {
     pub name: Option<String>,
 }
 
-/// The process's address space: the CPU's page tables (a [\`Machine\`]) and the blocks mapped in them.
+/// The process's address space: the CPU's page tables (a [`Machine`]) and the blocks mapped in them.
 pub struct AddressSpace {
     machine: Machine,
     pub layout: Layout,

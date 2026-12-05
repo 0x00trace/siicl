@@ -4,7 +4,7 @@
 //! of the code region, in this order: rtld, main, subsdk0 to subsdk9, sdk. In each module, .text is
 //! mapped read and execute, .rodata read-only, and .data with .bss after it read and write. The
 //! first module's first instruction is the process's entry point. rtld runs there first and
-//! relocates the other modules itself. A port of the reference's \`siicl.loader\`.
+//! relocates the other modules itself. A port of the reference's `siicl.loader`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -157,12 +157,14 @@ fn load_one(
             "{name}: segments are not in the order .text, .rodata, .data"
         )));
     }
-    let mut placed = Vec::with_capacity(3);
     for ((start, size), perm, state, label) in [
         (text, READ | EXECUTE, MemoryState::Code, ".text"),
         (rodata, READ, MemoryState::Code, ".rodata"),
         (data, READ | WRITE, MemoryState::CodeData, ".data"),
     ] {
+        if size == 0 {
+            continue; // nothing to map, wherever it is
+        }
         // Past 2**64 the reference's address space refuses a range as it refuses one past its end.
         let Ok(start) = u64::try_from(start) else {
             let reason = if start % u128::from(PAGE) != 0 || !size.is_multiple_of(PAGE) {
@@ -172,13 +174,15 @@ fn load_one(
             };
             return Err(AddressSpaceError(format!("{start:#x}+{size:#x} {reason}")).into());
         };
-        if size != 0 {
-            space.map(start, size, perm, state, &format!("{name} {label}"))?;
-        }
-        placed.push(Range::new(start, size));
+        space.map(start, size, perm, state, &format!("{name} {label}"))?;
     }
-    let [text, rodata, data] = placed[..] else {
-        unreachable!("three segments")
+    // Every segment that mapped is in the address space. The reference also loads a module whose
+    // segments are all empty with one of them past 2**64, which a Range can't hold.
+    let fit = |(start, size): (u128, u64)| u64::try_from(start).ok().map(|s| Range::new(s, size));
+    let (Some(text), Some(rodata), Some(data)) = (fit(text), fit(rodata), fit(data)) else {
+        return Err(LoaderError::Refused(format!(
+            "{name}: its empty segments start past the last address"
+        )));
     };
     for (seg, rng) in [("text", text), ("rodata", rodata), ("data", data)] {
         space.write(rng.start, &exe.segment_data(seg)?)?;

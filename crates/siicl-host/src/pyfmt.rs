@@ -1,6 +1,6 @@
 //! Values formatted as Python formats them, for output compared byte for byte with the Python
 //! reference: the repr of strings, bytes and floats, the format specifications the reference
-//! uses (\`,\`, \`g\`, \`.6f\`, \`#x\`), its rounding, and the order in which a \`collections.Counter\`
+//! uses (`,`, `g`, `.6f`, `#x`), its rounding, and the order in which a `collections.Counter`
 //! lists what it counted.
 
 use std::collections::HashMap;
@@ -11,7 +11,7 @@ mod unprintable;
 #[cfg(test)]
 mod vectors;
 
-/// \`format(n, ",")\`: the digits in groups of three, split by commas.
+/// `format(n, ",")`: the digits in groups of three, split by commas.
 pub fn commas(n: impl Into<i128>) -> String {
     let n = n.into();
     let digits = n.unsigned_abs().to_string();
@@ -28,21 +28,21 @@ pub fn commas(n: impl Into<i128>) -> String {
     out
 }
 
-/// \`format(n, "#x")\`: lowercase hex after \`0x\`, with a minus sign before it for a negative number.
+/// `format(n, "#x")`: lowercase hex after `0x`, with a minus sign before it for a negative number.
 pub fn hex(n: impl Into<i128>) -> String {
     let n = n.into();
     let sign = if n < 0 { "-" } else { "" };
     format!("{sign}0x{:x}", n.unsigned_abs())
 }
 
-/// \`format(n, "x")\`: lowercase hex, with a minus sign for a negative number.
+/// `format(n, "x")`: lowercase hex, with a minus sign for a negative number.
 pub fn hex_bare(n: impl Into<i128>) -> String {
     let n = n.into();
     let sign = if n < 0 { "-" } else { "" };
     format!("{sign}{:x}", n.unsigned_abs())
 }
 
-/// Python's \`str.isprintable()\` for one character.
+/// Python's `str.isprintable()` for one character.
 pub fn is_printable(c: char) -> bool {
     let c = u32::from(c);
     if c < 0x80 {
@@ -59,7 +59,7 @@ fn quote_for(has_single: bool, has_double: bool) -> char {
     if has_single && !has_double { '"' } else { '\'' }
 }
 
-/// \`repr(s)\` of a Python \`str\`.
+/// `repr(s)` of a Python `str`.
 pub fn repr_str(s: &str) -> String {
     let quote = quote_for(s.contains('\''), s.contains('"'));
     let mut out = String::with_capacity(s.len() + 2);
@@ -84,7 +84,7 @@ pub fn repr_str(s: &str) -> String {
     out
 }
 
-/// \`repr(b)\` of a Python \`bytes\`.
+/// `repr(b)` of a Python `bytes`.
 pub fn repr_bytes(b: &[u8]) -> String {
     let quote = quote_for(b.contains(&b'\''), b.contains(&b'"'));
     let mut out = String::with_capacity(b.len() + 3);
@@ -121,7 +121,7 @@ fn not_finite(x: f64) -> Option<&'static str> {
     }
 }
 
-/// A float's decimal digits and exponent, from Rust's \`{:e}\` (or \`{:.Ne}\`) form: \`d.ddde-5\` gives
+/// A float's decimal digits and exponent, from Rust's `{:e}` (or `{:.Ne}`) form: `d.ddde-5` gives
 /// the sign, the digits without the point, and the power of ten of the first digit.
 fn split_exp(text: &str) -> (bool, String, i32) {
     let (negative, text) = match text.strip_prefix('-') {
@@ -143,7 +143,7 @@ fn exponent(exp: i32) -> String {
     format!("e{sign}{:02}", exp.unsigned_abs())
 }
 
-/// \`repr(x)\` of a Python \`float\`: the shortest digits that read back as x, in fixed notation from
+/// `repr(x)` of a Python `float`: the shortest digits that read back as x, in fixed notation from
 /// 1e-4 up to below 1e16, else in exponent notation.
 pub fn repr_float(x: f64) -> String {
     if let Some(name) = not_finite(x) {
@@ -173,7 +173,7 @@ pub fn repr_float(x: f64) -> String {
     }
 }
 
-/// \`format(x, ".Nf")\`: x rounded to \`precision\` decimals, half to even on its exact value.
+/// `format(x, ".Nf")`: x rounded to `precision` decimals, half to even on its exact value.
 pub fn fixed(x: f64, precision: usize) -> String {
     match not_finite(x) {
         Some(name) => name.to_string(),
@@ -189,7 +189,7 @@ fn strip_fraction(text: &str) -> &str {
     text.trim_end_matches('0').trim_end_matches('.')
 }
 
-/// \`format(x, "g")\`: six significant digits, in fixed notation when the exponent is from -4 to 5,
+/// `format(x, "g")`: six significant digits, in fixed notation when the exponent is from -4 to 5,
 /// else in exponent notation, without zeros at the end of the fraction.
 pub fn format_g(x: f64) -> String {
     const PRECISION: i32 = 6;
@@ -207,13 +207,13 @@ pub fn format_g(x: f64) -> String {
     format!("{sign}{}{}", strip_fraction(&mantissa), exponent(exp))
 }
 
-/// \`round(x)\` of a Python float: the nearest integer, half to even. x must be finite, where Python
+/// `round(x)` of a Python float: the nearest integer, half to even. x must be finite, where Python
 /// raises; past the range of i128 the result saturates.
 pub fn round_half_even(x: f64) -> i128 {
     x.round_ties_even() as i128
 }
 
-/// What a \`collections.Counter\` keeps: a count for each key, in the order the keys came first.
+/// What a `collections.Counter` keeps: a count for each key, in the order the keys came first.
 #[derive(Debug, Clone)]
 pub struct Counter<K> {
     counts: Vec<(K, u64)>,
@@ -234,7 +234,7 @@ impl<K: Eq + Hash + Clone> Counter<K> {
         Self::default()
     }
 
-    /// \`counter[key] += n\`.
+    /// `counter[key] += n`.
     pub fn add(&mut self, key: K, n: u64) {
         match self.index.get(&key) {
             Some(&i) => self.counts[i].1 += n,
@@ -245,7 +245,7 @@ impl<K: Eq + Hash + Clone> Counter<K> {
         }
     }
 
-    /// \`counter[key]\`.
+    /// `counter[key]`.
     pub fn get(&self, key: &K) -> u64 {
         self.index.get(key).map_or(0, |&i| self.counts[i].1)
     }
@@ -263,7 +263,7 @@ impl<K: Eq + Hash + Clone> Counter<K> {
         self.counts.iter().map(|(k, n)| (k, *n))
     }
 
-    /// \`counter.most_common()\`: the largest count first; equal counts in the order their keys came.
+    /// `counter.most_common()`: the largest count first; equal counts in the order their keys came.
     pub fn most_common(&self) -> Vec<(&K, u64)> {
         let mut out: Vec<(&K, u64)> = self.iter().collect();
         out.sort_by_key(|&(_, n)| std::cmp::Reverse(n)); // a stable sort, as Python's

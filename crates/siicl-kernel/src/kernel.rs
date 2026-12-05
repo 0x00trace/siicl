@@ -1,6 +1,6 @@
 //! The process siicl runs a game in, as the system sets it up when it launches a game: it loads
 //! the modules, gives the main thread a stack and thread-local storage, and sets the registers the
-//! main thread starts with. A port of the setup in the reference's \`siicl.kernel.Process\`; the
+//! main thread starts with. A port of the setup in the reference's `siicl.kernel.Process`; the
 //! scheduler and the SVCs build on it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

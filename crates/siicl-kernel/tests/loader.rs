@@ -318,6 +318,27 @@ fn a_base_near_the_last_address_is_refused_as_the_reference_refuses_it() {
 }
 
 #[test]
+fn an_empty_segment_past_the_last_address_is_skipped_as_the_reference_skips_it() {
+    // Empty .text and .rodata, the latter past 2**64, and a .data after it.
+    let mut raw = NsoSpec {
+        rodata: b"",
+        data: b"data",
+        compress: false,
+        bss: 0,
+        ..NsoSpec::new(&[])
+    }
+    .build();
+    put_u32(&mut raw, 0x24, 0x1000); // .rodata memory offset
+    put_u32(&mut raw, 0x34, 0x2000); // .data memory offset
+    let mods = modules(vec![("rtld", raw)]);
+    let err = loader::load(&mut new_space(), &mods, Some(u64::MAX - 0xFFF)).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "0x10000000000001000+0x1000 is outside the address space"
+    );
+}
+
+#[test]
 fn a_mapping_cannot_reach_past_the_end_of_its_memory() {
     let mut space = new_space();
     let heap = space
