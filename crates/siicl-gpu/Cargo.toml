@@ -10,4 +10,11 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Builders of macro programs for tests.
+testkit = []
+
 [dependencies]
+
+[dev-dependencies]
+siicl-gpu = { path = ".", features = ["testkit"] }
