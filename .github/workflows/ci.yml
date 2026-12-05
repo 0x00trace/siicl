@@ -33,10 +33,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Install spirv-val, which the translator tests use
+      # spirv-val for the translator tests, binutils for the check of the test assembler, and Boost's
+      # headers and Ninja for siicl-cpu's build of dynarmic.
+      - name: Install the tools the tests and the build use
         run: |
           sudo apt-get update
-          sudo apt-get install -y spirv-tools
+          sudo apt-get install -y spirv-tools binutils-aarch64-linux-gnu libboost-dev ninja-build
+      - name: Check out dynarmic
+        run: git submodule update --init native/dynarmic
       - name: Format
         run: cargo fmt --check
       - name: Lint
@@ -80,10 +84,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
+      # Boost's headers and Ninja for siicl-cpu's build of dynarmic. MinGW with POSIX threads, as the
+      # reference host's MinGW-w64 has.
       - name: Install MinGW
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+          sudo apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 libboost-dev ninja-build
+          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
+          sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+      - name: Check out dynarmic
+        run: git submodule update --init native/dynarmic
       - name: Build the test executables
         run: |
           mkdir tests-windows

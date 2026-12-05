@@ -1,0 +1,27 @@
+[package]
+name = "siicl-cpu"
+description = "Runs the game's AArch64 code on dynarmic, through siicl's C interface in native/, linked into the program."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+links = "siicl_dynarmic"
+
+[features]
+# An assembler for the AArch64 programs that tests write (never game code; see CLAUDE.md).
+testkit = []
+
+[lints]
+workspace = true
+
+[dependencies]
+memmap2 = "0.9"
+
+[build-dependencies]
+cmake = "0.1"
+
+[dev-dependencies]
+crc32fast = "1"
+siicl-cpu = { path = ".", features = ["testkit"] }
+siicl-host = { path = "../siicl-host", features = ["testkit"] }

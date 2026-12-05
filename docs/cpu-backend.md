@@ -121,6 +121,8 @@ cmake --build build/native
 
 `siicl.dynarmic` loads `build/native/libsiicl_dynarmic.so`, or the file that `$SIICL_DYNARMIC` names. Its tests skip when the library isn't built.
 
+The Rust rewrite (stage 7 of milestone 4 in the [roadmap](roadmap.md)) uses the same C interface. The crate `siicl-cpu` runs this build with `-DSIICL_STATIC=ON` from its `build.rs`, which makes `siicl_dynarmic` a static library, and links it into the program with dynarmic's own libraries, for Linux and for Windows. A run borrows its machine, so that the compiler refuses code that maps or writes guest memory while a core runs. Its tests assemble their programs with an assembler of their own (`siicl_cpu::testkit`), which a test checks against binutils, so that they run on Windows too.
+
 ### For Windows
 
 The Windows build is cross-compiled on Linux with MinGW-w64 (pacman package `mingw-w64-gcc`). It also builds `lz4.dll` from the submodule `native/lz4`, since Windows has no system liblz4 for `siicl.lz4` to load:

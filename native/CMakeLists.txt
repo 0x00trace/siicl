@@ -11,6 +11,9 @@
 # For Windows, cross-compile on Linux with MinGW-w64 (cmake/mingw-w64.cmake says how). That build
 # also makes lz4.dll from the submodule native/lz4, since Windows has no system liblz4 for
 # siicl.lz4 to load (git submodule update --init native/lz4).
+#
+# With -DSIICL_STATIC=ON, siicl_dynarmic is a static library instead, which the Rust crate
+# siicl-cpu links into the siicl program (crates/siicl-cpu/build.rs runs this build).
 
 cmake_minimum_required(VERSION 3.16)
 project(siicl_native LANGUAGES C CXX)
@@ -45,14 +48,22 @@ set(DYNARMIC_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
 set(DYNARMIC_USE_PRECOMPILED_HEADERS OFF CACHE BOOL "" FORCE)
 add_subdirectory(dynarmic EXCLUDE_FROM_ALL)
 
-add_library(siicl_dynarmic SHARED siicl_dynarmic.cpp)
+option(SIICL_STATIC "Build siicl_dynarmic as a static library, for crates/siicl-cpu" OFF)
+if (SIICL_STATIC)
+    add_library(siicl_dynarmic STATIC siicl_dynarmic.cpp)
+    target_compile_definitions(siicl_dynarmic PUBLIC SD_STATIC)
+else()
+    add_library(siicl_dynarmic SHARED siicl_dynarmic.cpp)
+endif()
 target_link_libraries(siicl_dynarmic PRIVATE dynarmic)
 if (NOT MSVC)
     target_link_libraries(siicl_dynarmic PRIVATE atomic)
 endif()
 set_target_properties(siicl_dynarmic PROPERTIES C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden)
 
-if (WIN32)
+# The static library of the Rust build needs neither DLL name: the Rust siicl links siicl_dynarmic
+# into the program and decodes LZ4 itself.
+if (WIN32 AND NOT SIICL_STATIC)
     # siicl loads siicl_dynarmic.dll and lz4.dll by these names, without the "lib" MinGW adds.
     set_target_properties(siicl_dynarmic PROPERTIES PREFIX "")
     add_library(siicl_lz4 SHARED lz4/lib/lz4.c)
