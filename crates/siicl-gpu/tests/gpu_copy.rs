@@ -589,6 +589,48 @@ fn test_the_copy_engine_counts_what_it_skips() {
 }
 
 #[test]
+fn a_copy_source_larger_than_64_bits_of_bytes_is_not_mapped() {
+    // 2**31 lines of 2**31 four-byte elements: 2**64 bytes
+    let (mut executor, _, _) = run(&[
+        write(COPY, gpucopy::SET_REMAP_COMPONENTS, &[3 << 16]),
+        copy_lines(
+            0,
+            0x100,
+            1 << 31,
+            PITCH_COPY | 1 << 9 | 1 << 10,
+            1 << 31,
+            8,
+            8,
+        ),
+    ]);
+    assert_eq!(count(&executor, "copy source not mapped"), 1);
+    let stats = executor.stats();
+    assert!(
+        stats.contains("copy of 18446744073709551616 bytes from 0x100000000 not mapped"),
+        "{stats}"
+    );
+}
+
+#[test]
+fn an_inline_upload_whose_line_count_drops_to_zero_writes_no_rows() {
+    // The size is taken at the launch, the line count when the data is in, as the reference does.
+    let (executor, memory, _) = run(&[
+        write(INLINE, gpucopy::DST_BLOCK_SIZE, &[0, 64, 8, 1, 0, 0, 0]),
+        write(
+            INLINE,
+            gpucopy::LINE_LENGTH_IN,
+            &[4, 1, (BASE >> 32) as u32, (BASE + SURFACE) as u32, 0],
+        ),
+        write(INLINE, gpucopy::LAUNCH_DMA, &[0]),
+        write(INLINE, gpucopy::LINE_COUNT, &[0]),
+        write(INLINE, gpucopy::LOAD_INLINE_DATA, &[0x1122_3344]),
+    ]);
+    assert_eq!(count(&executor, "inline upload block-linear"), 1);
+    assert_eq!(count(&executor, "inline upload block-linear not mapped"), 0);
+    assert_eq!(at(&memory, SURFACE, 512), [0; 512]);
+}
+
+#[test]
 fn test_the_copy_engine_semaphore_is_still_released_once() {
     let semaphore = write(
         COPY,

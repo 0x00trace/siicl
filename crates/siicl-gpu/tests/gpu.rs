@@ -725,6 +725,70 @@ fn an_inline_qmd_address_keeps_the_high_bits_of_its_registers() {
 }
 
 #[test]
+fn a_macro_reads_registers_past_the_register_file_as_zero() {
+    // STATE names word 0x4364, byte method 0x10D90: past the register file, not 0xD90.
+    let macro_ = program(
+        &[
+            one(alu(mme::STATE, 1, ZERO, IMM, 0x4364)),
+            inst(
+                alu(mme::ADD, ZERO, 1, ZERO, 0),
+                put(emit_method(0x1A08, 0)),
+                out(OUT_IMM1, OUT_ALU0),
+                O0,
+            ),
+        ],
+        true,
+    );
+    let (mut executor, _) = run(&[
+        upload(5, &macro_, 0),
+        write(THREE_D, 0xD90, &[100]),
+        write(THREE_D, 0x1A08, &[7]),
+        call(5, &[0]),
+    ]);
+    assert_eq!(executor.engine(gpu::THREE_D).state(0x1A08), 0);
+}
+
+#[test]
+fn constant_loads_past_the_last_offset_are_refused_until_the_offset_is_written() {
+    let mut written = Written::default();
+    let select = write(
+        THREE_D,
+        gpu::SET_CONSTANT_BUFFER_SELECTOR_A,
+        &[0x100, 1, 0x200],
+    );
+    let load = |values: &[u32]| {
+        let mut words = vec![header(
+            NON_INCREASING,
+            THREE_D,
+            gpu::LOAD_CONSTANT_BUFFER,
+            values.len() as u32,
+        )];
+        words.extend_from_slice(values);
+        words
+    };
+    let (mut executor, _) = run_with(
+        &mut written,
+        &[
+            select,
+            write(THREE_D, gpu::LOAD_CONSTANT_BUFFER_OFFSET, &[0xFFFF_FFFC]),
+            load(&[0xAAAA_AAAA, 0xBBBB_BBBB]),
+        ],
+    );
+    // the offset runs on past 2**32, as the reference's does, instead of back to the start
+    assert!(written.0.is_empty(), "{:x?}", written.0);
+    let again = [
+        write(THREE_D, gpu::LOAD_CONSTANT_BUFFER_OFFSET, &[8]),
+        load(&[0xCCCC_CCCC]),
+    ]
+    .concat();
+    executor.run(&mut written, &again).unwrap();
+    assert_eq!(
+        written.0,
+        BTreeMap::from([(0x1_0000_0208, 0xCCCC_CCCCu32.to_le_bytes().to_vec())])
+    );
+}
+
+#[test]
 fn test_unknown_methods_are_logged_once() {
     let (mut executor, _) = run(&[
         write(THREE_D, 0x3000, &[1]),

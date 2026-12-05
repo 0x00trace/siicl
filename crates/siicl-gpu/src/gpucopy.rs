@@ -262,11 +262,17 @@ impl BlockLinear {
         let block_rows = (GOB_HEIGHT as u64) << bh;
         let blocks_y = self.height.max(1).div_ceil(block_rows);
         let row_bytes = u128::from(gobs_x) * ((GOB_SIZE as u128) << (bh + bd));
-        let (first, last) = (self.y / block_rows, (self.y + lines - 1) / block_rows);
+        // The rows of blocks from the first row to the last; none for no rows at the top.
+        let (first, end) = (self.y / block_rows, self.y + lines);
+        let blocks = if end == 0 {
+            0
+        } else {
+            (end - 1) / block_rows + 1 - first
+        };
         let rows_before = u128::from(self.layer >> bd) * u128::from(blocks_y) + u128::from(first);
         Some(Span {
             address: u128::from(self.address).saturating_add(rows_before.saturating_mul(row_bytes)),
-            blocks: last - first + 1,
+            blocks,
             row: self.y - first * block_rows,
             gobs_x,
         })
@@ -517,9 +523,11 @@ fn read_lines(
     length: u64,
     lines: u32,
 ) -> Option<Vec<u8>> {
-    let total = length * u64::from(lines);
+    let total = u128::from(length) * u128::from(lines);
     let data = if lines <= 1 || u64::from(pitch) == length {
-        ctx.read(address, total)
+        u64::try_from(total)
+            .ok()
+            .and_then(|total| ctx.read(address, total))
     } else {
         let mut data = Vec::new();
         let whole = (0..u64::from(lines)).all(|i| {

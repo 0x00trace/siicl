@@ -217,28 +217,33 @@ impl Regs {
         }
     }
 
+    /// The register of `method`, or None past the register file: a macro's STATE can name methods
+    /// up to 0x3FFFC, which read as never written.
     #[inline]
-    fn index(method: u32) -> usize {
-        (method >> 2) as usize & (REGS - 1)
+    fn index(method: u32) -> Option<usize> {
+        let i = (method >> 2) as usize;
+        (i < REGS).then_some(i)
     }
 
     /// The value last written to `method`, 0 for one never written.
     #[inline]
     pub fn get(&self, method: u32) -> u32 {
-        self.values[Self::index(method)]
+        Self::index(method).map_or(0, |i| self.values[i])
     }
 
+    /// Methods from the decoder and from macros are all below 0x10000.
     #[inline]
     pub fn set(&mut self, method: u32, value: u32) {
-        let i = Self::index(method);
+        let Some(i) = Self::index(method) else {
+            return;
+        };
         self.values[i] = value;
         self.written[i / 64] |= 1 << (i % 64);
     }
 
     /// Whether `method` has been written.
     pub fn contains(&self, method: u32) -> bool {
-        let i = Self::index(method);
-        self.written[i / 64] >> (i % 64) & 1 != 0
+        Self::index(method).is_some_and(|i| self.written[i / 64] >> (i % 64) & 1 != 0)
     }
 
     /// The methods written and their values, in method order.
@@ -816,6 +821,9 @@ struct ThreeD {
     inline: Vec<u32>,
     cbufs: Cbufs,
     upload: InlineUpload,
+    /// The constant load offset's bits above the register's 32, which the reference's integer
+    /// keeps: loads that run past 0xFFFF_FFFC go on being refused until the register is written.
+    offset_high: u64,
 }
 
 impl ThreeD {
@@ -884,7 +892,12 @@ impl ThreeD {
                 );
             }
             m if (LOAD_CONSTANT_BUFFER..LOAD_CONSTANT_BUFFER + 4 * 16).contains(&m) => {
-                load_constant(regs, ctx, value);
+                load_constant(regs, ctx, &mut self.offset_high, value);
+            }
+            // Not an action: a write of the offset replaces all of it.
+            LOAD_CONSTANT_BUFFER_OFFSET => {
+                self.offset_high = 0;
+                return false;
             }
             m if m >= BIND_GROUP_CONSTANT_BUFFER
                 && (m - BIND_GROUP_CONSTANT_BUFFER).is_multiple_of(32)
@@ -996,17 +1009,17 @@ fn selected(regs: &Regs) -> (u64, u32) {
 }
 
 /// A word written into the selected constant buffer at the load offset, which moves on.
-fn load_constant(regs: &mut Regs, ctx: &mut Ctx<'_>, value: u32) {
+fn load_constant(regs: &mut Regs, ctx: &mut Ctx<'_>, high: &mut u64, value: u32) {
     let (address, size) = selected(regs);
-    let offset = regs.get(LOAD_CONSTANT_BUFFER_OFFSET);
-    if u64::from(offset) + 4 > u64::from(size)
-        || !ctx.write(address + u64::from(offset), &value.to_le_bytes())
-    {
+    let offset = *high << 32 | u64::from(regs.get(LOAD_CONSTANT_BUFFER_OFFSET));
+    if offset + 4 > u64::from(size) || !ctx.write(address + offset, &value.to_le_bytes()) {
         ctx.once(&format!("constant load {address:#x}"), || {
             format!("constant buffer load at {address:#x}+{offset:#x} not written (size {size:#x})")
         });
     }
-    regs.set(LOAD_CONSTANT_BUFFER_OFFSET, offset.wrapping_add(4));
+    let next = offset + 4;
+    regs.set(LOAD_CONSTANT_BUFFER_OFFSET, next as u32);
+    *high = next >> 32;
 }
 
 /// The rectangle the clear rect and scissor 0 limit a clear to, or None for all of it.
