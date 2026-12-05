@@ -410,11 +410,11 @@ impl Plan {
 
 /// The instructions and each slot's start address: the part of the macro RAM that the channels of
 /// a group share.
-pub struct MacroCode {
+struct MacroCode {
     words: Box<[u32; WORDS]>,
     plans: Box<[Plan; INSTRUCTIONS]>,
     /// Where each slot's macro starts, in instructions.
-    pub starts: [u32; SLOTS],
+    starts: [u32; SLOTS],
 }
 
 impl fmt::Debug for MacroCode {
@@ -434,11 +434,6 @@ impl MacroCode {
                 .unwrap(),
             starts: [0; SLOTS],
         }
-    }
-
-    /// The instruction words.
-    pub fn words(&self) -> &[u32] {
-        &self.words[..]
     }
 
     /// Stores one word, and decodes again the instruction it belongs to.
@@ -512,9 +507,20 @@ impl MacroRam {
         Arc::ptr_eq(&self.code, &other.code)
     }
 
-    /// The code, locked: release it before running a macro of this RAM.
-    pub fn code(&self) -> MutexGuard<'_, MacroCode> {
+    /// The code, locked. Kept private: a caller holding the guard while it locks the code through a
+    /// RAM sharing it would wait on itself.
+    fn code(&self) -> MutexGuard<'_, MacroCode> {
         lock(&self.code)
+    }
+
+    /// The instruction words, copied.
+    pub fn words(&self) -> Vec<u32> {
+        self.code().words.to_vec()
+    }
+
+    /// Where each slot's macro starts, in instructions.
+    pub fn starts(&self) -> [u32; SLOTS] {
+        self.code().starts
     }
 
     /// LOAD_MME_INSTRUCTION_RAM_POINTER: `value` counts instructions.
@@ -1590,8 +1596,8 @@ mod tests {
         assert!(ram.write(LOAD_MME_START_ADDRESS_RAM, 99));
         assert!(ram.write(LOAD_MME_START_ADDRESS_RAM, 5));
         assert!(!ram.write(0x200, 1));
-        assert_eq!(ram.code().words()[15..18], words[..3]);
-        assert_eq!(ram.code().starts[6..8], [99, 5]);
+        assert_eq!(ram.words()[15..18], words[..3]);
+        assert_eq!(ram.starts()[6..8], [99, 5]);
         let mut host = Host::default();
         ram.begin(&mut host, 7, 0x55).unwrap();
         assert_eq!(host.emits, [(0x480, 0x55)]);

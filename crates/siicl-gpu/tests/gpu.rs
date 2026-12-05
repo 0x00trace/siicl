@@ -746,6 +746,10 @@ fn a_macro_reads_registers_past_the_register_file_as_zero() {
         call(5, &[0]),
     ]);
     assert_eq!(executor.engine(gpu::THREE_D).state(0x1A08), 0);
+    // nor does an address between registers read the one before it
+    let engine = executor.engine(gpu::THREE_D);
+    assert_eq!((engine.state(0xD90), engine.state(0xD91)), (100, 0));
+    assert!(!engine.regs().contains(0xD91));
 }
 
 #[test]
@@ -840,10 +844,13 @@ fn channels_of_a_group_share_macro_code_and_keep_data_of_their_own() {
     compute
         .run(&mut Pages::default(), &upload(4, &store_macro(), 80))
         .unwrap();
-    assert_eq!(graphics.ram.code().starts[4], 80);
+    assert_eq!(
+        (graphics.ram.starts()[4], compute.ram.starts()[4]),
+        (80, 80)
+    );
     // A channel that leaves the group keeps its data RAM, and runs macros of its own.
     compute.use_macros(MacroRam::new());
     assert!(!compute.ram.shares_code_with(&graphics.ram));
     assert_eq!(compute.ram.dram[10], 0x77);
-    assert_eq!(compute.ram.code().starts[4], 0);
+    assert_eq!((compute.ram.starts()[4], graphics.ram.starts()[4]), (0, 80));
 }

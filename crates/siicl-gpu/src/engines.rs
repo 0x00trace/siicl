@@ -217,12 +217,12 @@ impl Regs {
         }
     }
 
-    /// The register of `method`, or None past the register file: a macro's STATE can name methods
-    /// up to 0x3FFFC, which read as never written.
+    /// The register of `method`, or None for one past the register file (a macro's STATE can name
+    /// methods up to 0x3FFFC) or between registers: those read as never written.
     #[inline]
     fn index(method: u32) -> Option<usize> {
         let i = (method >> 2) as usize;
-        (i < REGS).then_some(i)
+        (i < REGS && method & 3 == 0).then_some(i)
     }
 
     /// The value last written to `method`, 0 for one never written.

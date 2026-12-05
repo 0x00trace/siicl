@@ -50,7 +50,8 @@ pub const INLINE_METHODS: [(u32, u32); 2] = [(0x180, 0x1B8), (0x1DC, 0x1E8)];
 pub const RELEASE_SEMAPHORE: u32 = 2;
 
 // Copy methods.
-pub const COPY_LAUNCH_DMA: u32 = 0x300;
+/// The method whose semaphore part gpfifo::Semaphores releases.
+pub const COPY_LAUNCH_DMA: u32 = gpfifo::DMA_LAUNCH;
 pub const OFFSET_IN_UPPER: u32 = 0x400;
 pub const OFFSET_IN_LOWER: u32 = 0x404;
 pub const COPY_OFFSET_OUT_UPPER: u32 = 0x408;
@@ -114,7 +115,8 @@ impl InlineUpload {
             ctx.count("inline upload cut short");
         }
         self.pending = Some(value);
-        self.data.clear();
+        // A new buffer, as the reference's: one large upload doesn't keep its memory for the next.
+        self.data = Vec::new();
         self.size = u64::from(regs.get(LINE_LENGTH_IN)) * u64::from(regs.get(LINE_COUNT));
         if self.size == 0 {
             self.finish(regs, ctx);
