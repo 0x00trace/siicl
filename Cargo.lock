@@ -1309,8 +1309,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "siicl-native"
+name = "siicl-kernel"
 version = "0.1.0"
+dependencies = [
+ "siicl-cpu",
+ "siicl-dump",
+ "siicl-host",
+]
 
 [[package]]
 name = "siicl-shader"

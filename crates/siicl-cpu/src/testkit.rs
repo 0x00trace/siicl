@@ -609,6 +609,12 @@ fn encode(program: &Program, index: usize, pc: u64, text: &str) -> Result<u32, S
             Ok(0xD5100000 | sysreg | rz(*rt)?)
         }
 
+        ("adr", [R(rd), _]) if rd.wide => {
+            let target = program.target(index, pc, raw.get(1).ok_or("missing target")?)?;
+            let imm = signed(target.wrapping_sub(pc) as i64, 21, "address offset")?;
+            Ok(0x10000000 | (imm & 3) << 29 | (imm >> 2) << 5 | rz(*rd)?)
+        }
+
         // Branches.
         ("b", [_]) => Ok(0x14000000 | signed(branch(0)?, 26, "branch offset")?),
         ("bl", [_]) => Ok(0x94000000 | signed(branch(0)?, 26, "branch offset")?),
