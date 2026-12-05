@@ -255,13 +255,16 @@ fn boot_log_counts_a_line_that_repeats_instead_of_writing_it_again() {
     ];
     lines.extend([(23_000_000, 0, "b"), (23_000_000, 0, "b")]);
     lines.extend((0..1200).map(|i| (30_000_000 + i, 3, "x")));
-    lines.push((123_456_789, 12, "end"));
+    lines.extend([
+        (123_456_789, 12, "end"),
+        (123_456_790, 12, "end"),
+        (123_456_790, 12, "end"),
+    ]);
     let seconds = |ticks: u64| ticks as f64 / kernel::TICK_HZ as f64;
     let mut log = BootLog::new(Vec::new());
     for (ticks, thread, text) in lines {
         log.trace(seconds(ticks), thread, text);
     }
-    log.flush_repeats(seconds(1 << 40));
     let expected = concat!(
         "   0.000000 t0  a\n",
         "   1.000000 t0  (the line above 2 more times)\n",
@@ -272,8 +275,13 @@ fn boot_log_counts_a_line_that_repeats_instead_of_writing_it_again() {
         "   1.562500 t3  x\n",
         "   6.430041 t3  (the line above 1,199 more times)\n",
         "   6.430041 t12 end\n",
+        // The count of the last line, which the end of the run writes.
+        "57266.230613 t12 (the line above 2 more times)\n",
     );
-    assert_eq!(String::from_utf8(log.finish().unwrap()).unwrap(), expected);
+    assert_eq!(
+        String::from_utf8(log.finish(seconds(1 << 40)).unwrap()).unwrap(),
+        expected
+    );
 }
 
 #[test]

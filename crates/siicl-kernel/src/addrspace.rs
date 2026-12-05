@@ -12,7 +12,7 @@ use std::fmt;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
-use siicl_cpu::{EXECUTE, HostMemory, Machine, PAGE, READ, WRITE};
+use siicl_cpu::{Core, EXECUTE, HostMemory, Machine, PAGE, READ, WRITE};
 
 pub const GIB: u64 = 1 << 30;
 
@@ -331,28 +331,24 @@ fn page_up(n: u64) -> u64 {
 }
 
 impl AddressSpace {
-    /// An empty address space on a machine with one core.
+    /// An empty address space on a machine for one core.
     pub fn new(layout: Layout) -> Result<AddressSpace> {
-        Ok(Self::with_machine(Machine::new(1, ADDRESS_BITS)?, layout))
-    }
-
-    /// An address space on a machine that has nothing mapped.
-    pub fn with_machine(machine: Machine, layout: Layout) -> AddressSpace {
-        AddressSpace {
-            machine,
+        Ok(AddressSpace {
+            machine: Machine::new(1, ADDRESS_BITS)?,
             layout,
             blocks: Vec::new(),
-        }
+        })
     }
 
-    /// The machine, which a core runs on. Its pages change only through the address space.
+    /// The machine, which a core runs on. Its pages change only through the address space, which
+    /// keeps them and its blocks in step: the blocks keep the memory the pages map alive.
     pub fn machine(&self) -> &Machine {
         &self.machine
     }
 
-    /// The machine, to make cores on it.
-    pub fn machine_mut(&mut self) -> &mut Machine {
-        &mut self.machine
+    /// A new core on the machine (see [`Machine::core`]).
+    pub fn new_core(&mut self, count_ticks: bool) -> std::result::Result<Core, siicl_cpu::Error> {
+        self.machine.core(count_ticks)
     }
 
     pub fn blocks(&self) -> &[Block] {

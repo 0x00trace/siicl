@@ -133,7 +133,7 @@ impl Kernel {
             .into());
         }
         let mut space = AddressSpace::new(layout)?;
-        let core = space.machine_mut().core(true)?;
+        let core = space.new_core(true)?;
         let blank = core.save_context();
         let loaded = loader::load(&mut space, modules, None)?;
         let caps = npdm.as_ref().map(|n| &n.caps);

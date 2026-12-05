@@ -289,6 +289,35 @@ fn ranges_the_game_names_past_the_last_address_are_refused_without_overflow() {
 }
 
 #[test]
+fn a_base_near_the_last_address_is_refused_as_the_reference_refuses_it() {
+    let mods = modules(vec![("rtld", nso(&[0; 4], b"ro", b"data", 0))]);
+    let err = loader::load(&mut new_space(), &mods, Some(u64::MAX - 0xFFF)).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "0xfffffffffffff000+0x1000 is outside the address space"
+    );
+    // An empty .text, and a .rodata that the header places past 2**64.
+    let mut raw = NsoSpec {
+        compress: false,
+        bss: 0,
+        ..NsoSpec::new(&[])
+    }
+    .build();
+    put_u32(&mut raw, 0x24, 0x1000); // .rodata memory offset
+    put_u32(&mut raw, 0x34, 0x2000); // .data memory offset
+    let err = loader::load(
+        &mut new_space(),
+        &modules(vec![("rtld", raw)]),
+        Some(u64::MAX - 0xFFF),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "0x10000000000000000+0x1000 is outside the address space"
+    );
+}
+
+#[test]
 fn a_mapping_cannot_reach_past_the_end_of_its_memory() {
     let mut space = new_space();
     let heap = space

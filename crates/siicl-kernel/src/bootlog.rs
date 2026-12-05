@@ -56,7 +56,8 @@ pub fn write_setup(kernel: &Kernel, gpu: &str, log: &mut dyn Write) -> io::Resul
 }
 
 /// The lines a run writes, each after the guest time and the thread's number. A run of the same
-/// line from the same thread is written once, then counted.
+/// line from the same thread is written once, then counted. Nothing else writes to the writer
+/// while the log has it, so a count always follows its line.
 ///
 /// A write that fails is kept and ends the log's writing; [\`BootLog::finish\`] returns it.
 pub struct BootLog<W: Write> {
@@ -74,11 +75,6 @@ impl<W: Write> BootLog<W> {
             repeats: 0,
             error: None,
         }
-    }
-
-    /// Write a line that isn't one of a thread's, such as the setup or the end of a run.
-    pub fn line(&mut self, text: &str) {
-        self.emit(format_args!("{text}\n"));
     }
 
     fn emit(&mut self, args: std::fmt::Arguments<'_>) {
@@ -121,13 +117,11 @@ impl<W: Write> BootLog<W> {
         self.repeats = 0;
     }
 
-    /// The writer, for lines that bypass the log's counting.
-    pub fn writer(&mut self) -> &mut W {
-        &mut self.out
-    }
-
-    /// Flush the writer and return it, or the first write that failed.
-    pub fn finish(mut self) -> io::Result<W> {
+    /// End the run's lines at the given guest time: write the count of the last line, as the
+    /// reference does when a run returns, flush the writer and return it for the lines that end the
+    /// log, or return the first write that failed.
+    pub fn finish(mut self, seconds: f64) -> io::Result<W> {
+        self.flush_repeats(seconds);
         if let Some(err) = self.error.take() {
             return Err(err);
         }

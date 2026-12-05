@@ -140,30 +140,46 @@ fn load_one(
             )));
         }
     }
+    // The starts as the reference's integers have them: past 2**64 for a base near the top.
     let range = |seg: &str, extra: u32| {
         let s = exe.segment(seg);
-        Range::new(
-            base + u64::from(s.memory_offset),
-            page_up(u64::from(s.size) + u64::from(extra)),
-        )
+        let start = u128::from(base) + u128::from(s.memory_offset);
+        (start, page_up(u64::from(s.size) + u64::from(extra)))
     };
-    let text = range("text", 0);
-    let rodata = range("rodata", 0);
-    let data = range("data", exe.bss_size);
-    if text.start != base || text.end() > rodata.start || rodata.end() > data.start {
+    let (text, rodata, data) = (
+        range("text", 0),
+        range("rodata", 0),
+        range("data", exe.bss_size),
+    );
+    let end = |(start, size): (u128, u64)| start + u128::from(size);
+    if text.0 != u128::from(base) || end(text) > rodata.0 || end(rodata) > data.0 {
         return Err(LoaderError::Refused(format!(
             "{name}: segments are not in the order .text, .rodata, .data"
         )));
     }
-    for (rng, perm, state, label) in [
+    let mut placed = Vec::with_capacity(3);
+    for ((start, size), perm, state, label) in [
         (text, READ | EXECUTE, MemoryState::Code, ".text"),
         (rodata, READ, MemoryState::Code, ".rodata"),
         (data, READ | WRITE, MemoryState::CodeData, ".data"),
     ] {
-        if rng.size != 0 {
-            space.map(rng.start, rng.size, perm, state, &format!("{name} {label}"))?;
+        // Past 2**64 the reference's address space refuses a range as it refuses one past its end.
+        let Ok(start) = u64::try_from(start) else {
+            let reason = if start % u128::from(PAGE) != 0 || !size.is_multiple_of(PAGE) {
+                "is not a whole number of pages"
+            } else {
+                "is outside the address space"
+            };
+            return Err(AddressSpaceError(format!("{start:#x}+{size:#x} {reason}")).into());
+        };
+        if size != 0 {
+            space.map(start, size, perm, state, &format!("{name} {label}"))?;
         }
+        placed.push(Range::new(start, size));
     }
+    let [text, rodata, data] = placed[..] else {
+        unreachable!("three segments")
+    };
     for (seg, rng) in [("text", text), ("rodata", rodata), ("data", data)] {
         space.write(rng.start, &exe.segment_data(seg)?)?;
     }
