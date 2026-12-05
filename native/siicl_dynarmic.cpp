@@ -374,7 +374,12 @@ sd_machine* sd_machine_create(uint32_t address_bits, uint32_t cores) {
         sd_machine_destroy(m.release());
         return nullptr;
     }
-    m->monitor = std::make_unique<Dynarmic::ExclusiveMonitor>(cores);
+    try {
+        m->monitor = std::make_unique<Dynarmic::ExclusiveMonitor>(cores);
+    } catch (...) {  // such as std::bad_alloc; no C++ exception may leave the C interface
+        sd_machine_destroy(m.release());
+        return nullptr;
+    }
     return m.release();
 }
 
@@ -479,8 +484,16 @@ sd_core* sd_core_create(sd_machine* m, uint32_t processor_id, int count_ticks) {
             return nullptr;
         }
     }
-    auto* c = new sd_core(m, processor_id, count_ticks != 0);
-    m->cores.push_back(c);
+    // The JIT reserves its code buffer here, and throws when it can't. No C++ exception may
+    // leave the C interface: the caller gets NULL instead.
+    sd_core* c = nullptr;
+    try {
+        c = new sd_core(m, processor_id, count_ticks != 0);
+        m->cores.push_back(c);
+    } catch (...) {
+        delete c;
+        return nullptr;
+    }
     return c;
 }
 

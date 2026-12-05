@@ -178,20 +178,27 @@ run_in_dest() {
     PYTHONUTF8=1 WSLENV="${WSLENV:+$WSLENV:}PYTHONUTF8" "$uv" run "$1" "${args[@]}"
 }
 
-# The executables that `cargo ARGS --message-format=json` builds for Windows, one path a line.
-# With --test-only, only test executables.
-cargo_executables() {
-    local filter=.
+# Build with `cargo ARGS --message-format=json` for Windows, and write the executables that cargo
+# made to the file OUT, one path a line: `cargo_build OUT [--test-only] ARGS...`. With --test-only,
+# only test executables. Stops the script when cargo fails, so that nothing runs a partial build.
+cargo_build() {
+    local out=$1 filter=. json
+    shift
     if [[ $1 == --test-only ]]; then
         filter='"test":true'
         shift
     fi
-    (cd "$repo" && cargo "$@" --target "$target" --message-format=json) \
-        | grep '"reason":"compiler-artifact"' | grep -e "$filter" | grep -o '"executable":"[^"]*"' | cut -d'"' -f4 \
-        || true
+    json=$(mktemp)
+    if ! (cd "$repo" && cargo "$@" --target "$target" --message-format=json) >"$json"; then
+        rm -f "$json"
+        echo "cargo failed; nothing was run" >&2
+        exit 1
+    fi
+    { grep '"reason":"compiler-artifact"' "$json" | grep -e "$filter" | grep -o '"executable":"[^"]*"' | cut -d'"' -f4; } >"$out" || true
+    rm -f "$json"
 }
 
-# A folder of the run folder that holds only what this script copies there.
+# A folder of the run folder that holds what this script copies there.
 script_folder() {
     local dir=$dest/$1
     check_run_folder
@@ -204,14 +211,19 @@ script_folder() {
 }
 
 run_exe() {
-    local exe args
-    exe=$(cargo_executables build --release -p siicl | grep '/siicl\.exe$' | tail -n 1)
+    local list exe args
+    list=$(mktemp)
+    cargo_build "$list" build --release -p siicl
+    exe=$(grep '/siicl\.exe$' "$list" | tail -n 1 || true)
+    rm -f "$list"
     if [[ -z $exe ]]; then
         echo "cargo built no siicl.exe" >&2
         exit 1
     fi
     script_folder bin
-    # An unchanged siicl.exe stays: Windows can't replace one that is running.
+    # Never copy through a link out of the run folder. An unchanged siicl.exe stays: Windows can't
+    # replace one that is running.
+    [[ ! -L $dest/bin/siicl.exe ]] || rm -f -- "$dest/bin/siicl.exe"
     cmp -s "$exe" "$dest/bin/siicl.exe" || cp -f "$exe" "$dest/bin/siicl.exe"
     mapfile -t args < <(windows_args "$@")
     cd "$dest"
@@ -219,7 +231,8 @@ run_exe() {
 }
 
 cargo_test() {
-    local cargo_args=() test_args=() after=0 arg exes exe failed=0
+    local cargo_args=() test_args=() after=0 arg list exes exe name failed=0
+    local dir=$dest/rust-tests marker=$dest/rust-tests/.siicl-rust-tests
     for arg in "$@"; do
         if ((after)); then
             test_args+=("$arg")
@@ -230,18 +243,39 @@ cargo_test() {
         fi
     done
     ((${#cargo_args[@]})) || cargo_args=(--workspace)
-    mapfile -t exes < <(cargo_executables --test-only test --no-run "${cargo_args[@]}")
+    list=$(mktemp)
+    cargo_build "$list" --test-only test --no-run "${cargo_args[@]}"
+    mapfile -t exes <"$list"
+    rm -f "$list"
     if ((${#exes[@]} == 0)); then
         echo "cargo built no test executables" >&2
         exit 1
     fi
     script_folder rust-tests
-    rm -f -- "$dest"/rust-tests/*.exe
-    cp -f -- "${exes[@]}" "$dest/rust-tests/"
-    cd "$dest/rust-tests"
-    for exe in *.exe; do
-        echo "== $exe"
-        "./$exe" "${test_args[@]}" || failed=$((failed + 1))
+    # Remove only the executables an earlier run copied, which the list in the folder names.
+    if [[ -L $marker ]]; then
+        echo "$marker is a link; remove it" >&2
+        exit 1
+    fi
+    if [[ -f $marker ]]; then
+        while IFS= read -r name; do
+            [[ -n $name && $name != */* ]] && rm -f -- "$dir/$name"
+        done <"$marker"
+    fi
+    for exe in "${exes[@]}"; do
+        basename "$exe"
+    done >"$marker.new"
+    mv -f -- "$marker.new" "$marker"
+    for exe in "${exes[@]}"; do
+        name=$(basename "$exe")
+        rm -f -- "$dir/$name"  # never copy through a link
+        cp -- "$exe" "$dir/$name"
+    done
+    cd "$dir"
+    for exe in "${exes[@]}"; do
+        name=$(basename "$exe")
+        echo "== $name"
+        "./$name" "${test_args[@]}" || failed=$((failed + 1))
     done
     if ((failed)); then
         echo "$failed test executables failed" >&2

@@ -303,6 +303,11 @@ fn branches_go_to_their_labels() {
     if let Some(theirs) = common::binutils(source) {
         assert_eq!(assemble(source), theirs);
     }
+    // A named label may start with a dot, as local labels do.
+    assert_eq!(
+        common::assemble(".Lloop: nop\nb .Lloop"),
+        [0xD503201Fu32, 0x17FFFFFF].map(u32::to_le_bytes).concat()
+    );
 }
 
 #[test]
@@ -317,6 +322,11 @@ fn refuses_what_it_does_not_know_with_the_line() {
         ("casp x1, x2, x4, x5, [x0]", "pairs"),
         ("mrs x0, foo_el0", "unknown system register"),
         ("a:\na: nop", "defined twice"),
+        ("add x0, xzr, #1", "zero register"),
+        ("add xzr, x0, #1", "zero register"),
+        ("orr xzr, x0, #1", "zero register"),
+        ("stg xzr, [x1]", "zero register"),
+        ("add x0, x0, #-9223372036854775808", "out of range"),
     ] {
         let err = try_assemble(source).unwrap_err();
         assert!(err.contains(want), "{source:?}: {err}");

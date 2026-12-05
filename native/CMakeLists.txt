@@ -61,20 +61,18 @@ if (NOT MSVC)
 endif()
 set_target_properties(siicl_dynarmic PROPERTIES C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden)
 
-if (WIN32)
+# The static library of the Rust build needs neither DLL name: the Rust siicl links siicl_dynarmic
+# into the program and decodes LZ4 itself.
+if (WIN32 AND NOT SIICL_STATIC)
     # siicl loads siicl_dynarmic.dll and lz4.dll by these names, without the "lib" MinGW adds.
-    if (NOT SIICL_STATIC)
-        set_target_properties(siicl_dynarmic PROPERTIES PREFIX "")
-    endif()
+    set_target_properties(siicl_dynarmic PROPERTIES PREFIX "")
     add_library(siicl_lz4 SHARED lz4/lib/lz4.c)
     target_compile_definitions(siicl_lz4 PRIVATE LZ4_DLL_EXPORT=1)
     set_target_properties(siicl_lz4 PROPERTIES PREFIX "" OUTPUT_NAME lz4)
     if (MINGW)
         # Link MinGW's C and C++ runtimes and its threads into each DLL, so that it imports only
         # Windows' own DLLs and needs none beside it.
-        if (NOT SIICL_STATIC)
-            target_link_options(siicl_dynarmic PRIVATE -static -static-libgcc -static-libstdc++ $<$<CONFIG:Release>:-s>)
-        endif()
+        target_link_options(siicl_dynarmic PRIVATE -static -static-libgcc -static-libstdc++ $<$<CONFIG:Release>:-s>)
         target_link_options(siicl_lz4 PRIVATE -static -static-libgcc $<$<CONFIG:Release>:-s>)
     endif()
 endif()

@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::assemble;
@@ -641,5 +642,40 @@ fn halt_and_check(c: &mut Core, m: &Machine) {
     assert!(
         stop.reason == Reason::Halted && start.elapsed() < Duration::from_secs(5),
         "{stop:?}"
+    );
+}
+
+/// A core whose code buffer can't be reserved is an error, not an abort: the C library catches the
+/// C++ exception that dynarmic throws. The test runs itself again with prlimit limiting its address
+/// space, which leaves room for a small machine but not for the core's code buffer.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_core_that_cannot_be_made_is_an_error() {
+    const NAME: &str = "a_core_that_cannot_be_made_is_an_error";
+    if std::env::var_os("SIICL_CPU_LOW_MEMORY").is_some() {
+        let mut m = Machine::new(1, 32).expect("make a machine");
+        match m.core(true) {
+            Err(Error::Core(0)) => println!("core refused"),
+            Ok(_) => println!("core made"),
+            Err(err) => panic!("{err}"),
+        }
+        return;
+    }
+    let exe = std::env::current_exe().expect("the test executable");
+    let Ok(out) = Command::new("prlimit")
+        .arg(format!("--as={}", 96 << 20))
+        .arg(&exe)
+        .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+        .env("SIICL_CPU_LOW_MEMORY", "1")
+        .output()
+    else {
+        eprintln!("skipped: prlimit (util-linux) is not installed");
+        return;
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("core refused"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }

@@ -4,7 +4,8 @@
 //! A [`Machine`] holds a guest address space and the exclusive monitor that its cores share. Each
 //! [`Core`] is one AArch64 CPU; cores of one machine can run at the same time on different host
 //! threads. A run borrows its machine, so that nothing maps, protects or writes guest memory while
-//! a core runs, as the C interface requires. Reading guest memory while a core runs is allowed.
+//! a core runs, as the C interface requires. Reading guest memory while a core runs is allowed, as
+//! in the C interface; a read that races a store by guest code may see part of the store.
 //!
 //! The instruction budget is counted in dynarmic's ticks, one for each instruction. dynarmic checks
 //! the budget between blocks of translated code, so a run can go past the budget to the end of a
@@ -244,8 +245,9 @@ impl Machine {
     ///
     /// # Safety
     ///
-    /// `host` must point to `size` bytes that stay allocated, and that nothing else frees or
-    /// reuses, while the pages are mapped or the machine lives.
+    /// `host` must point to `size` bytes of readable and writable memory that stay allocated, and
+    /// that nothing else frees or reuses, while the pages are mapped or the machine lives. Guest
+    /// code and [`Machine::write`] write through it whatever the guest permissions are.
     pub unsafe fn map_host(
         &mut self,
         address: u64,

@@ -86,6 +86,9 @@ impl<'a> Program<'a> {
     /// The address of a branch target, for the statement at \`index\`.
     fn target(&self, index: usize, pc: u64, text: &str) -> Result<u64, String> {
         let text = text.trim();
+        if let Some(&at) = self.named.get(text) {
+            return Ok(at as u64 * 4);
+        }
         if let Some(offset) = text.strip_prefix('.') {
             let offset = offset.trim();
             if offset.is_empty() {
@@ -941,10 +944,7 @@ fn encode(program: &Program, index: usize, pc: u64, text: &str) -> Result<u32, S
             if offset % 16 != 0 {
                 return Err("stg offset must be a multiple of 16".into());
             }
-            Ok(0xD9200800
-                | signed(offset / 16, 9, "offset")? << 12
-                | rsp(*base)? << 5
-                | rsp(*rt).or_else(|_| rz(*rt))?)
+            Ok(0xD9200800 | signed(offset / 16, 9, "offset")? << 12 | rsp(*base)? << 5 | rsp(*rt)?)
         }
 
         // SIMD and floating point.
@@ -1083,7 +1083,7 @@ fn mov_immediate(rd: Gp, value: i64) -> Result<u32, String> {
         return Ok(sf(rd) | 0x12800000 | hw << 21 | (imm as u32) << 5 | rz(rd)?);
     }
     if let Some(fields) = bitmask(value, rd.wide) {
-        return Ok(sf(rd) | 0x320003E0 | fields | rsp(rd).or_else(|_| rz(rd))?);
+        return Ok(sf(rd) | 0x320003E0 | fields | rsp(rd)?);
     }
     Err(format!("{value:#x} can't be moved in one instruction"))
 }
@@ -1100,7 +1100,7 @@ fn add_immediate(
     let (mut op, mut value) = (op, value);
     if value < 0 {
         op ^= 1;
-        value = -value;
+        value = value.checked_neg().ok_or("immediate out of range")?;
     }
     let (shift, imm) = match rest {
         [] if value < 4096 => (0, value),
@@ -1114,18 +1114,14 @@ fn add_immediate(
         [Operand::Shift { kind: 0, amount: 0 }] => (0, value),
         _ => return Err("immediate out of range".into()),
     };
-    let rd = if s == 1 {
-        rz(rd)?
-    } else {
-        rsp(rd).or_else(|_| rz(rd))?
-    };
+    let rd = if s == 1 { rz(rd)? } else { rsp(rd)? };
     Ok(sf(rn)
         | op << 30
         | s << 29
         | 0x11000000
         | shift << 22
         | bits(imm, 12, "immediate")? << 10
-        | rsp(rn).or_else(|_| rz(rn))? << 5
+        | rsp(rn)? << 5
         | rd)
 }
 
@@ -1159,11 +1155,7 @@ fn logical_immediate(opc: u32, rd: Gp, rn: Gp, value: i64) -> Result<u32, String
     same_width(&[rd, rn])?;
     let fields = bitmask(value as u64, rd.wide)
         .ok_or_else(|| format!("{value:#x} is not a logical immediate"))?;
-    let rd = if opc == 3 {
-        rz(rd)?
-    } else {
-        rsp(rd).or_else(|_| rz(rd))?
-    };
+    let rd = if opc == 3 { rz(rd)? } else { rsp(rd)? };
     Ok(sf(rn) | opc << 29 | 0x12000000 | fields | rz(rn)? << 5 | rd)
 }
 

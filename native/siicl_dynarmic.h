@@ -86,7 +86,8 @@ SD_API int sd_unmap(sd_machine* m, uint64_t address, uint64_t size);
 SD_API int sd_read(sd_machine* m, uint64_t address, void* out, uint64_t size);
 SD_API int sd_write(sd_machine* m, uint64_t address, const void* data, uint64_t size);
 
-/* processor_id must be below the machine's core count and unique among its cores.
+/* processor_id must be below the machine's core count and unique among its cores. Returns NULL
+ * otherwise, or if the core's code buffer can't be reserved.
  *
  * With count_ticks set, sd_run stops after its tick budget, and sd_halt has no effect while
  * the core runs code that loops without leaving its blocks. Without it, dynarmic counts no
