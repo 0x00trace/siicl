@@ -107,7 +107,7 @@ Stages 1 to 3 keep Unicorn as the default backend and leave the kernel as it is,
 | 3. A backend for `siicl boot` | Done. `siicl.dynarmic.Cpu` has the interface of `siicl.cpu.Cpu`: `run`, `map_host`, `read`, `write`, the registers and the saved contexts. `siicl boot --cpu dynarmic` chooses it. Counter reads go through `GetCNTPCT` instead of patched SVCs. | The sample boots on dynarmic to the same point as on Unicorn, 9.4 times faster inside the CPU. The two boot logs agree in 1,164 of 1,174 thread events. |
 | 4. Parallel cores and real time | One host thread for each guest core, with the shared exclusive monitor, and a scheduler for each core. A real-time mode that uses the host clock, beside the repeatable mode. It is written in Rust, with the kernel and the services, as milestone 4 of [roadmap.md](roadmap.md) decides. | The sample runs with its threads on several host threads, and two runs in the repeatable mode still give the same boot log. |
 
-The dynarmic fork and the C library become runtime dependencies besides Unicorn. The environment section of `CLAUDE.md` is updated when they are added.
+The dynarmic fork and the C library become runtime dependencies besides Unicorn. The environment section of `docs/development.md` is updated when they are added.
 
 ## Stage 1: the C library
 
