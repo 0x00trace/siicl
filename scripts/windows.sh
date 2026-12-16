@@ -131,7 +131,7 @@ sync() {
             [[ $dest/build/native/$name -ef $dest/build/native/$g ]] && continue 2
         done
         rm -f -- "$dest/build/native/$name"
-        echo "removed $name from the run folder: build/native-windows has none (see CLAUDE.md)" >&2
+        echo "removed $name from the run folder: build/native-windows has none (see docs/development.md)" >&2
     done
     printf '%s\n' "${!built[@]}" >"$all"
     publish "$all" "$dll_marker"
