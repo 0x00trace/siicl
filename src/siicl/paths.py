@@ -53,7 +53,7 @@ def native_library(stem: str, env: str) -> Path:
 
 
 def ensure_outside_repo(path: Path, root: Path | None = None) -> Path:
-    """Refuse an output folder inside the SIICL repository (see CLAUDE.md): the checkout siicl runs
+    """Refuse an output folder inside the SIICL repository (see AGENTS.md): the checkout siicl runs
     from, or any other, such as the main checkout around a worktree."""
     resolved = path.expanduser().resolve()
     root = root or project_root()

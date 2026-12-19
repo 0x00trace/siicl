@@ -1,6 +1,6 @@
 //! Synthetic dumps, NSO executables, ZBIC frames and NPDMs for tests, built as tests/builders.py builds
 //! them. Tests never use real game
-//! data (see CLAUDE.md); everything here is made up.
+//! data (see AGENTS.md); everything here is made up.
 
 use sha2::{Digest, Sha256};
 

@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// An output folder inside a SIICL checkout, which the tools refuse (see CLAUDE.md).
+/// An output folder inside a SIICL checkout, which the tools refuse (see AGENTS.md).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputPathError {
     pub path: PathBuf,
@@ -196,7 +196,7 @@ fn comparable(path: &Path) -> PathBuf {
     strip_verbatim(path).unwrap_or_else(|| path.to_path_buf())
 }
 
-/// Refuse an output folder inside the SIICL repository (see CLAUDE.md): the checkout siicl runs
+/// Refuse an output folder inside the SIICL repository (see AGENTS.md): the checkout siicl runs
 /// from (`root`, or [`project_root`] when `None`), or any other, such as the main checkout around a
 /// worktree. Returns the folder resolved.
 pub fn ensure_outside_repo(path: &Path, root: Option<&Path>) -> Result<PathBuf, OutputPathError> {

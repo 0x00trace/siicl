@@ -1,6 +1,6 @@
 # Developing siicl
 
-Every command, tool and platform detail. `CLAUDE.md` keeps the rules and the everyday commands.
+Every command, tool and platform detail. `AGENTS.md` keeps the rules and the everyday commands.
 
 ## Commands
 

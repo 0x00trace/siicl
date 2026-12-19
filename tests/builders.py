@@ -1,6 +1,6 @@
 """Build synthetic NUP, NSO and NPDM files for tests.
 
-Tests never use real game data (see CLAUDE.md); everything here is made up.
+Tests never use real game data (see AGENTS.md); everything here is made up.
 """
 
 from __future__ import annotations

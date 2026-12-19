@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Refuse a commit that would add game content to this repository.
 
-The rule in CLAUDE.md: no game files, nothing extracted from them, and no
+The rule in AGENTS.md: no game files, nothing extracted from them, and no
 screenshots, video or audio of a game. This hook checks every staged file by
 name, by size and by its first bytes. Enable it in each clone with:
 
@@ -87,7 +87,7 @@ def main():
         if reason:
             refused.append((path, reason))
     if refused:
-        print("pre-commit: refused. This repository must not contain game content (see CLAUDE.md).", file=sys.stderr)
+        print("pre-commit: refused. This repository must not contain game content (see AGENTS.md).", file=sys.stderr)
         for path, reason in refused:
             print(f"  {path}: {reason}", file=sys.stderr)
         print("Unstage these files with: git restore --staged <file>", file=sys.stderr)

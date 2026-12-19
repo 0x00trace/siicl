@@ -37,7 +37,7 @@ preview = true
 explicit-preview-rules = true
 
 [tool.ruff.lint.per-file-ignores]
-# The Python runtime is frozen at pyref-1 as the reference for the Rust rewrite (CLAUDE.md), so a rule
+# The Python runtime is frozen at pyref-1 as the reference for the Rust rewrite (AGENTS.md), so a rule
 # that a new ruff adds is turned off for it instead of changing the code. F402 flags src/siicl/cli.py.
 "src/siicl/**" = ["F402"]
 

@@ -6,7 +6,7 @@ the Rust port's example `shader_check` (crates/siicl-shader/examples/shader_chec
 
 The output is taken from a game dump, so it goes to shader-check in siicl's cache folder by default
 (paths.cache_dir(): %LOCALAPPDATA%\\siicl on Windows, $XDG_CACHE_HOME/siicl or ~/.cache/siicl elsewhere)
-and never inside the repository (see CLAUDE.md):
+and never inside the repository (see AGENTS.md):
 
     programs/<sha1>.bin   the bytes a case passes to the translator
     expected/<n>.spv      the SPIR-V of case n, when it has one

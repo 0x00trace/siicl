@@ -9,7 +9,7 @@ repository.workspace = true
 links = "siicl_dynarmic"
 
 [features]
-# An assembler for the AArch64 programs that tests write (never game code; see CLAUDE.md).
+# An assembler for the AArch64 programs that tests write (never game code; see AGENTS.md).
 testkit = []
 
 [lints]
