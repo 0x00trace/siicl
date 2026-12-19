@@ -9,7 +9,7 @@ dist/
 *.egg-info/
 
 # Game content, and anything taken from it, must never be committed.
-# See CLAUDE.md. The pre-commit hook in .githooks/ enforces this.
+# See AGENTS.md. The pre-commit hook in .githooks/ enforces this.
 *.nup
 *.nsp
 *.nsz

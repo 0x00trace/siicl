@@ -63,7 +63,7 @@ cmake --build build/native
 
 ## No game content in this repository
 
-Game files, anything extracted from them, and screenshots or recordings of a game must never be committed. See [CLAUDE.md](CLAUDE.md) for the full rule. After cloning, enable the pre-commit hook that enforces it:
+Game files, anything extracted from them, and screenshots or recordings of a game must never be committed. See [AGENTS.md](AGENTS.md) for the full rule. After cloning, enable the pre-commit hook that enforces it:
 
 ```sh
 git config core.hooksPath .githooks

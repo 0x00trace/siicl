@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-# Builders of synthetic dumps for tests (never real game data; see CLAUDE.md).
+# Builders of synthetic dumps for tests (never real game data; see AGENTS.md).
 testkit = []
 
 [lints]
